@@ -1670,7 +1670,9 @@ typedef struct {
     uint16_t node_id;
     bool     emitted_begin_node;
     bool     emitted_push_clip;
+    bool     emitted_push_mask;
     bool     clip_geom_only;
+    bool     in_mask_def;
     uint8_t  clip_rule;
     bool     skip_render;
     bool     hidden;
@@ -3057,6 +3059,9 @@ static bool compile_xml_fragment(
                 float child_tx = stack[sp].text_x;
                 float child_ty = stack[sp].text_y;
                 bool was_in_text = stack[sp].in_text;
+                if (stack[sp].emitted_push_mask) {
+                    if (!emit_u8(ctx, IR_OP_POP_MASK)) return false;
+                }
                 if (stack[sp].emitted_push_clip) {
                     if (!emit_u8(ctx, IR_OP_POP_CLIP)) return false;
                 }
@@ -3083,12 +3088,14 @@ static bool compile_xml_fragment(
         svg_state_t cur = stack[sp];
         cur.emitted_begin_node = false;
         cur.emitted_push_clip = false;
+        cur.emitted_push_mask = false;
         bool was_use_root = is_use_root;
         is_use_root = false;
 
         if (is_non_rendering_container(tag_start, tag_len) &&
             !(was_use_root && STREQ_CI_LIT(tag_start, tag_len, "symbol")) &&
-            !(cur.clip_geom_only && STREQ_CI_LIT(tag_start, tag_len, "clipPath"))) {
+            !(cur.clip_geom_only && STREQ_CI_LIT(tag_start, tag_len, "clipPath")) &&
+            !(cur.in_mask_def && STREQ_CI_LIT(tag_start, tag_len, "mask"))) {
             cur.skip_render = true;
             if (!self_closing && sp + 1 < IR_MAX_PATH_DEPTH) {
                 stack[++sp] = cur;
@@ -3277,6 +3284,7 @@ static bool compile_xml_fragment(
                     clip_st.clip_rule = IR_FILL_NONZERO;
                     clip_st.emitted_begin_node = false;
                     clip_st.emitted_push_clip = false;
+                    clip_st.emitted_push_mask = false;
                     clip_st.skip_render = false;
                     clip_st.hidden = false;
                     stack[sp + 1] = clip_st;
@@ -3296,6 +3304,94 @@ static bool compile_xml_fragment(
                         }
                         cur.emitted_push_clip = true;
                         opened_clip = true;
+                    }
+                }
+            }
+        }
+
+        /* 任意図形マスク: mask="url(#id)" 解決 (属性または style 内) */
+        bool opened_mask = false;
+        if (!cur.clip_geom_only && use_depth < SVG_MAX_USE_DEPTH && sp + 1 < IR_MAX_PATH_DEPTH) {
+            const xml_attr_t *mk_attr = find_attr(attrs, attr_count, "mask");
+            const char *mk_val = mk_attr ? mk_attr->val : NULL;
+            size_t mk_vlen = mk_attr ? mk_attr->val_len : 0u;
+            if (!mk_val) {
+                const xml_attr_t *st_attr = find_attr(attrs, attr_count, "style");
+                if (st_attr && st_attr->val_len > 0) {
+                    const char *sp_p = st_attr->val;
+                    const char *sp_e = st_attr->val + st_attr->val_len;
+                    while (sp_p < sp_e) {
+                        const char *semi = (const char *)memchr(sp_p, ';', (size_t)(sp_e - sp_p));
+                        const char *seg_e = semi ? semi : sp_e;
+                        const char *colon = (const char *)memchr(sp_p, ':', (size_t)(seg_e - sp_p));
+                        if (colon) {
+                            const char *ks = sp_p, *ke = colon;
+                            while (ks < ke && isspace((unsigned char)*ks)) ks++;
+                            while (ke > ks && isspace((unsigned char)ke[-1])) ke--;
+                            if (STREQ_CI_LIT(ks, (size_t)(ke - ks), "mask")) {
+                                mk_val = colon + 1;
+                                mk_vlen = (size_t)(seg_e - mk_val);
+                                break;
+                            }
+                        }
+                        sp_p = semi ? (semi + 1) : sp_e;
+                    }
+                }
+            }
+            const char *mref_id = NULL;
+            size_t mref_len = 0;
+            if (mk_val && extract_url_ref_id(mk_val, mk_vlen, &mref_id, &mref_len)) {
+                const svg_def_elem_t *mk_def = find_def_elem(defs, mref_id, mref_len);
+                if (mk_def) {
+                    size_t mask_hdr_off = ctx->out_len;
+                    if (!emit_u8(ctx, IR_OP_PUSH_MASK) || !emit_u16(ctx, 0u)) return false;
+                    size_t mask_body_start = ctx->out_len;
+
+                    svg_state_t mask_st = cur;
+                    mask_st.fill_rgba = 0x000000FFu;
+                    mask_st.has_fill = true;
+                    mask_st.fill_grad_idx = -1;
+                    mask_st.stroke_rgba = 0u;
+                    mask_st.has_stroke = false;
+                    mask_st.opacity = 1.0f;
+                    mask_st.fill_opacity = 1.0f;
+                    mask_st.stroke_opacity = 1.0f;
+                    mask_st.emitted_begin_node = false;
+                    mask_st.emitted_push_clip = false;
+                    mask_st.emitted_push_mask = false;
+                    mask_st.clip_geom_only = false;
+                    mask_st.in_mask_def = true;
+                    mask_st.skip_render = false;
+                    mask_st.hidden = false;
+                    stack[sp + 1] = mask_st;
+
+                    uint8_t saved_cap = ctx->last_stroke_cap;
+                    uint8_t saved_join = ctx->last_stroke_join;
+                    q16_16_t saved_ml = ctx->last_miter_limit;
+                    ctx->last_stroke_cap = IR_LINECAP_BUTT;
+                    ctx->last_stroke_join = IR_LINEJOIN_MITER;
+                    ctx->last_miter_limit = FLOAT_TO_Q16_16(4.0f);
+
+                    if (!compile_xml_fragment(ctx, grads, defs,
+                                              mk_def->elem_start, mk_def->elem_len,
+                                              stack, sp + 1,
+                                              io_vb_w, io_vb_h, io_vb_diag,
+                                              (uint8_t)(use_depth + 1u),
+                                              active_use_ids, active_use_count)) {
+                        return false;
+                    }
+                    ctx->last_stroke_cap = saved_cap;
+                    ctx->last_stroke_join = saved_join;
+                    ctx->last_miter_limit = saved_ml;
+
+                    size_t mask_body_len = ctx->out_len - mask_body_start;
+                    if (mask_body_len > 0u && mask_body_len <= 0xFFFFu) {
+                        uint16_t ml16 = (uint16_t)mask_body_len;
+                        memcpy(ctx->out_buf + mask_hdr_off + 1u, &ml16, 2u);
+                        cur.emitted_push_mask = true;
+                        opened_mask = true;
+                    } else {
+                        ctx->out_len = mask_hdr_off;
                     }
                 }
             }
@@ -3339,6 +3435,9 @@ static bool compile_xml_fragment(
                     }
                 }
             }
+            if (opened_mask) {
+                if (!emit_u8(ctx, IR_OP_POP_MASK)) return false;
+            }
             if (opened_clip) {
                 if (!emit_u8(ctx, IR_OP_POP_CLIP)) return false;
             }
@@ -3348,6 +3447,7 @@ static bool compile_xml_fragment(
             if (!self_closing && sp + 1 < IR_MAX_PATH_DEPTH) {
                 cur.emitted_begin_node = false;
                 cur.emitted_push_clip = false;
+                cur.emitted_push_mask = false;
                 cur.skip_render = true;
                 stack[++sp] = cur;
             }
@@ -3363,10 +3463,17 @@ static bool compile_xml_fragment(
             }
             continue;
         }
+        if (cur.in_mask_def && STREQ_CI_LIT(tag_start, tag_len, "mask")) {
+            if (!self_closing && sp + 1 < IR_MAX_PATH_DEPTH) {
+                stack[++sp] = cur;
+            }
+            continue;
+        }
 
         if (STREQ_CI_LIT(tag_start, tag_len, "g") ||
             (was_use_root && STREQ_CI_LIT(tag_start, tag_len, "symbol"))) {
             if (self_closing) {
+                if (opened_mask && !emit_u8(ctx, IR_OP_POP_MASK)) return false;
                 if (opened_clip && !emit_u8(ctx, IR_OP_POP_CLIP)) return false;
                 if (opened_dynamic_node && !emit_u8(ctx, IR_OP_END_NODE)) return false;
             } else if (sp + 1 < IR_MAX_PATH_DEPTH) {
@@ -3389,6 +3496,7 @@ static bool compile_xml_fragment(
             cur.text_y += attr_length(attrs, attr_count, "dy", vb_h, 0.0f);
 
             if (self_closing) {
+                if (opened_mask && !emit_u8(ctx, IR_OP_POP_MASK)) return false;
                 if (opened_clip && !emit_u8(ctx, IR_OP_POP_CLIP)) return false;
                 if (opened_dynamic_node && !emit_u8(ctx, IR_OP_END_NODE)) return false;
             } else if (sp + 1 < IR_MAX_PATH_DEPTH) {
@@ -3516,6 +3624,9 @@ static bool compile_xml_fragment(
 
         cur.opacity = saved_opacity;
         if (is_shape) {
+            if (opened_mask) {
+                if (!emit_u8(ctx, IR_OP_POP_MASK)) return false;
+            }
             if (opened_clip) {
                 if (!emit_u8(ctx, IR_OP_POP_CLIP)) return false;
             }
@@ -3525,17 +3636,22 @@ static bool compile_xml_fragment(
             if (!self_closing && sp + 1 < IR_MAX_PATH_DEPTH) {
                 cur.emitted_begin_node = false;
                 cur.emitted_push_clip = false;
+                cur.emitted_push_mask = false;
                 stack[++sp] = cur;
             }
         } else if (!self_closing && sp + 1 < IR_MAX_PATH_DEPTH) {
             stack[++sp] = cur;
         } else if (self_closing) {
-            if (opened_clip && !emit_u8(ctx, IR_OP_POP_CLIP)) return false;
+            if (opened_mask && !emit_u8(ctx, IR_OP_POP_MASK)) return false;
+                if (opened_clip && !emit_u8(ctx, IR_OP_POP_CLIP)) return false;
             if (opened_dynamic_node && !emit_u8(ctx, IR_OP_END_NODE)) return false;
         }
     }
 
     while (sp > base_sp) {
+        if (stack[sp].emitted_push_mask) {
+            if (!emit_u8(ctx, IR_OP_POP_MASK)) return false;
+        }
         if (stack[sp].emitted_push_clip) {
             if (!emit_u8(ctx, IR_OP_POP_CLIP)) return false;
         }

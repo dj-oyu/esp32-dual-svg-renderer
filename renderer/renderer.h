@@ -16,6 +16,8 @@ extern "C" {
 #define SVG_RENDER_MAX_BAND_PATHS 2048u
 #define SVG_RENDER_MAX_CLIP_EDGES 512u
 #define SVG_RENDER_MAX_CLIP_DEPTH 4u
+#define SVG_RENDER_MASK_STRIP_H   8u
+#define SVG_RENDER_MAX_MASK_DEPTH 2u
 
 typedef struct {
     float  x0, y0;
@@ -147,6 +149,11 @@ typedef struct {
 
     /* Issue #21: linearGradient 256-entry RGBA8888 LUT (未使用時 0 オーバーヘッド) */
     uint32_t          grad_lut[256];
+
+    /* 任意図形マスク (<mask>) 用ゼロヒープ・ストリップバッファ (未使用時 0 オーバーヘッド) */
+    uint16_t          mask_scratch_fb[SVG_RENDER_MASK_STRIP_H * SVG_RENDER_MAX_WIDTH];
+    uint8_t           mask_stack[SVG_RENDER_MAX_MASK_DEPTH][SVG_RENDER_MASK_STRIP_H * SVG_RENDER_MAX_WIDTH];
+    uint8_t           mask_depth;
 } svg_renderer_ctx_t;
 
 void svg_renderer_init(svg_renderer_ctx_t *ctx, uint16_t *fb, uint16_t width, uint16_t height);

@@ -2016,6 +2016,73 @@ static void test_radial_gradient_and_color_features(void) {
            max_dr5, max_dg6, max_db5);
 }
 
+
+static void test_svg_mask_arbitrary_shapes(void) {
+    static uint8_t ir[16384];
+    static uint16_t fb_a[200 * 120];
+    static uint16_t fb_band[200 * 120];
+
+    /* 1. 白地 + 黒丸くり抜きマスク + グラデーションソフトフェードマスク */
+    const char *svg_mask =
+        "<svg viewBox='0 0 200 120'>"
+        "  <defs>"
+        "    <mask id='cutout'>"
+        "      <rect x='10' y='10' width='80' height='100' fill='#ffffff'/>"
+        "      <circle cx='50' cy='60' r='22' fill='#000000'/>"
+        "    </mask>"
+        "    <linearGradient id='fade' x1='0' y1='0' x2='1' y2='0'>"
+        "      <stop offset='0' stop-color='#ffffff'/>"
+        "      <stop offset='1' stop-color='#000000'/>"
+        "    </linearGradient>"
+        "    <mask id='soft'>"
+        "      <rect x='110' y='10' width='80' height='100' fill='url(#fade)'/>"
+        "    </mask>"
+        "  </defs>"
+        "  <rect x='0' y='0' width='200' height='120' fill='#ff0000' mask='url(#cutout)'/>"
+        "  <rect x='110' y='10' width='80' height='100' fill='#00ff00' style='mask: url(#soft)'/>"
+        "</svg>";
+
+    svg_interpreter_ctx_t interp;
+    g_forbid_heap = true;
+    svg_interpreter_init(&interp, ir, sizeof(ir));
+    assert(svg_interpreter_compile_svg(&interp, svg_mask, strlen(svg_mask)));
+
+    for (int aa = 0; aa <= 1; ++aa) {
+        svg_renderer_init(&g_rend, fb_a, 200, 120);
+        svg_renderer_set_antialias(&g_rend, aa != 0);
+        assert(svg_renderer_render_ir(&g_rend, ir, interp.out_len, 0x0000u));
+
+        /* cutout: 白領域 (20, 20) は赤、黒丸内 (50, 60) とマスク外 (5, 60) は黒 */
+        assert(fb_a[20 * 200 + 20] == pack_rgb565(255u, 0u, 0u));
+        assert(fb_a[60 * 200 + 50] == 0x0000u);
+        assert(fb_a[60 * 200 + 5]  == 0x0000u);
+
+        /* soft fade: 左端 (112, 60) は明るい緑、中央 (150, 60) は中間緑、右端 (188, 60) は暗い緑 */
+        uint8_t r1, g1, b1, r2, g2, b2, r3, g3, b3;
+        rgb565_to_rgb888(fb_a[60 * 200 + 112], &r1, &g1, &b1);
+        rgb565_to_rgb888(fb_a[60 * 200 + 150], &r2, &g2, &b2);
+        rgb565_to_rgb888(fb_a[60 * 200 + 188], &r3, &g3, &b3);
+        assert(g1 > 220 && g2 > 95 && g2 < 160 && g3 < 35);
+
+        /* バンド描画とのビット完全一致 (band_h=12 > STRIP_H=8 も含めて検証) */
+        for (uint16_t by = 0; by < 120; by = (uint16_t)(by + 12u)) {
+            uint16_t bh = (uint16_t)((by + 12u <= 120u) ? 12u : (120u - by));
+            assert(svg_renderer_render_ir_band(&g_rend, ir, interp.out_len,
+                                               fb_band + (size_t)by * 200u, by, bh, 200u, 0x0000u));
+        }
+        assert(memcmp(fb_a, fb_band, sizeof(fb_a)) == 0);
+    }
+
+    /* 2. 不正 IR ガード: PUSH_MASK 切り詰め・長さ超過 */
+    uint8_t bad_m1[] = { IR_OP_PUSH_MASK, 0x10 };
+    assert(!svg_renderer_render_ir(&g_rend, bad_m1, sizeof(bad_m1), 0x0000u));
+    uint8_t bad_m2[] = { IR_OP_PUSH_MASK, 0xFF, 0x00, 0x00 };
+    assert(!svg_renderer_render_ir(&g_rend, bad_m2, sizeof(bad_m2), 0x0000u));
+    g_forbid_heap = false;
+
+    printf("[PASS] 21. Arbitrary-shape <mask> (cutout/gradient-fade/style, AA+bands+zero-heap) verified.\n");
+}
+
 int main(void) {
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
@@ -2038,6 +2105,7 @@ int main(void) {
     test_issue_19_clip_path();
     test_issue_21_linear_gradient();
     test_radial_gradient_and_color_features();
+    test_svg_mask_arbitrary_shapes();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }
