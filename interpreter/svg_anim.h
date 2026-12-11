@@ -45,12 +45,15 @@ typedef struct {
     uint32_t base_fill_rgba;  /* 要素本来の色（opacity 乗算前） */
     uint32_t base_stroke_rgba;/* 要素本来の線色（opacity 乗算前） */
     float    base_stroke_width;
-    float    base_opacity;
+    float    parent_opacity; /* 静的祖先から引き継いだ未出力透明度 */
+    float    base_opacity;   /* 要素自身の opacity 属性値 */
     float    base_fill_opacity;
     float    base_stroke_opacity;
     float    base_pos_x;
     float    base_pos_y;
     float    stroke_scale;
+    uint16_t anim_style_mask;/* 実際にトラックが付いたスタイル属性マスク */
+    bool     is_group;       /* <g>/<use>/<symbol> 等コンテナノード */
     bool     has_fill;
     bool     has_stroke;
     bool     base_visible;

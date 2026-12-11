@@ -1716,6 +1716,8 @@ typedef struct {
     bool     skip_render;
     bool     in_use_body;
     bool     hidden;
+    bool     fill_explicit;
+    bool     stroke_explicit;
 } svg_state_t;
 
 static bool is_non_rendering_container(const char *tag, size_t len) {
@@ -1749,6 +1751,7 @@ static void apply_style_kv(
             st->fill_rgba = st->color_rgba;
             st->has_fill = true;
             st->fill_grad_idx = -1;
+            st->fill_explicit = true;
         } else {
             uint32_t rgba = 0;
             bool is_none = false;
@@ -1757,18 +1760,21 @@ static void apply_style_kv(
                 st->fill_rgba = rgba;
                 st->has_fill = !is_none;
                 st->fill_grad_idx = is_none ? -1 : gidx;
+                st->fill_explicit = true;
             }
         }
     } else if (STREQ_CI_LIT(k, k_len, "stroke")) {
         if (STREQ_CI_LIT(v, v_len, "currentColor")) {
             st->stroke_rgba = st->color_rgba;
             st->has_stroke = true;
+            st->stroke_explicit = true;
         } else {
             uint32_t rgba = 0;
             bool is_none = false;
             if (parse_paint(v, v_len, grads, &rgba, &is_none)) {
                 st->stroke_rgba = rgba;
                 st->has_stroke = !is_none;
+                st->stroke_explicit = true;
             }
         }
     } else if (STREQ_CI_LIT(k, k_len, "stroke-width")) {
@@ -1938,9 +1944,12 @@ static bool emit_paint_state(
             if (!emit_u32(ctx, apply_alpha_scale(ge->stop_rgba[si], fa))) return false;
         }
     } else {
+        uint8_t rule_byte = (uint8_t)(st->fill_rule & 1u);
+        if (st->fill_explicit)   rule_byte |= IR_FILL_FLAG_EXPLICIT;
+        if (st->stroke_explicit) rule_byte |= IR_FILL_FLAG_STROKE_EXPLICIT;
         if (!emit_u8(ctx, IR_OP_SET_FILL)) return false;
         if (!emit_u32(ctx, fill_rgba)) return false;
-        if (!emit_u8(ctx, st->fill_rule)) return false;
+        if (!emit_u8(ctx, rule_byte)) return false;
     }
 
     if (!emit_u8(ctx, IR_OP_SET_STROKE)) return false;
@@ -2529,7 +2538,9 @@ static bool is_anim_tag(const char *tag, size_t len) {
 }
 
 /* 開きタグ直後から閉じタグまでを軽量走査し、直下に <animate*>/<set> 子要素があるか判定 */
-static bool element_has_direct_anim_child(const char *p, const char *end) {
+static bool element_has_direct_anim_child(const char *p, const char *end, bool *out_has_opacity) {
+    if (out_has_opacity) *out_has_opacity = false;
+    bool found_any = false;
     int depth = 0;
     while (p < end) {
         const char *lt = (const char *)memchr(p, '<', (size_t)(end - p));
@@ -2561,6 +2572,7 @@ static bool element_has_direct_anim_child(const char *p, const char *end) {
         const char *ts = p;
         while (p < end && !isspace((unsigned char)*p) && *p != '>' && *p != '/') p++;
         size_t tlen = (size_t)(p - ts);
+        const char *attr_s = p;
 
         /* タグ終端 '>' を引用符考慮で探す */
         bool self_close = false;
@@ -2578,19 +2590,33 @@ static bool element_has_direct_anim_child(const char *p, const char *end) {
             }
             p++;
         }
+        const char *attr_e = p;
         if (p < end && *p == '>') p++;
 
         if (closing) {
-            if (depth == 0) return false; /* 自身の閉じタグ到達 */
+            if (depth == 0) return found_any; /* 自身の閉じタグ到達 */
             depth--;
         } else {
             if (depth == 0 && is_anim_tag(ts, tlen)) {
-                return true;
+                found_any = true;
+                if (out_has_opacity && !*out_has_opacity) {
+                    const char *q = attr_s;
+                    while (q + 9 <= attr_e) {
+                        if ((q[0] == '"' || q[0] == '\'') &&
+                            STREQ_CI_LIT(q + 1, 7, "opacity") &&
+                            q[8] == q[0]) {
+                            *out_has_opacity = true;
+                            break;
+                        }
+                        q++;
+                    }
+                }
+                if (!out_has_opacity || *out_has_opacity) return true;
             }
             if (!self_close) depth++;
         }
     }
-    return false;
+    return found_any;
 }
 
 static bool parse_anim_time_ms(const char *s, size_t len, float *out_ms) {
@@ -2739,7 +2765,9 @@ static void get_anim_base_value(
 }
 
 /* Issue #43: 静的 id 付き要素が <animate>/<animateTransform>/<set> の href="#id" 対象か確認 */
-static bool svg_has_anim_href_for_id(const char *xml, size_t xml_len, const char *id, size_t id_len) {
+static bool svg_has_anim_href_for_id(const char *xml, size_t xml_len, const char *id, size_t id_len, bool *out_has_opacity) {
+    if (out_has_opacity) *out_has_opacity = false;
+    bool found = false;
     if (!xml || !id || id_len == 0u || xml_len < id_len + 8u) return false;
     const char *p = xml;
     const char *end = xml + xml_len;
@@ -2758,9 +2786,22 @@ static bool svg_has_anim_href_for_id(const char *xml, size_t xml_len, const char
         const char *ts = lt + 1;
         const char *te = ts;
         while (te < h && !cc_is_tag_end(*te)) te++;
-        if (is_anim_tag(ts, (size_t)(te - ts))) return true;
+        if (is_anim_tag(ts, (size_t)(te - ts))) {
+            found = true;
+            if (out_has_opacity && !*out_has_opacity) {
+                const char *gt = (const char *)memchr(te, '>', (size_t)(end - te));
+                const char *ae = gt ? gt : end;
+                for (const char *q = te; q + 9 <= ae; ++q) {
+                    if ((q[0] == '"' || q[0] == '\'') && STREQ_CI_LIT(q + 1, 7, "opacity") && q[8] == q[0]) {
+                        *out_has_opacity = true;
+                        break;
+                    }
+                }
+            }
+            if (!out_has_opacity || *out_has_opacity) return true;
+        }
     }
-    return false;
+    return found;
 }
 
 static int16_t register_anim_node(
@@ -2769,10 +2810,13 @@ static int16_t register_anim_node(
     const fmat2d_t *parent_xf,
     const fmat2d_t *local_xf,
     const svg_state_t *st,
+    float parent_opacity,
+    float own_opacity,
     float stroke_scale,
     float base_x,
     float base_y,
-    bool base_visible
+    bool base_visible,
+    bool is_group
 ) {
     if (!tl || node_id == 0u) return -1;
     for (size_t i = 0; i < tl->node_count; ++i) {
@@ -2795,7 +2839,9 @@ static int16_t register_anim_node(
     nd->base_fill_rgba      = st->fill_rgba;
     nd->base_stroke_rgba    = st->stroke_rgba;
     nd->base_stroke_width   = st->stroke_width;
-    nd->base_opacity        = st->opacity;
+    nd->parent_opacity      = parent_opacity;
+    nd->base_opacity        = own_opacity;
+    nd->is_group            = is_group;
     nd->base_fill_opacity   = st->fill_opacity;
     nd->base_stroke_opacity = st->stroke_opacity;
     nd->base_pos_x          = base_x;
@@ -3077,6 +3123,30 @@ static void parse_anim_element(
         nd->has_xform_anim = true;
     } else {
         nd->has_style_anim = true;
+        switch (prop) {
+            case SVG_ANIM_ATTR_FILL:
+            case SVG_ANIM_ATTR_FILL_OPACITY:
+                nd->anim_style_mask |= IR_STYLE_MASK_FILL;
+                if (nd->is_group) nd->anim_style_mask |= IR_STYLE_MASK_FILL_INHERIT;
+                break;
+            case SVG_ANIM_ATTR_STROKE:
+            case SVG_ANIM_ATTR_STROKE_OPACITY:
+                nd->anim_style_mask |= IR_STYLE_MASK_STROKE;
+                if (nd->is_group) nd->anim_style_mask |= IR_STYLE_MASK_STROKE_INHERIT;
+                break;
+            case SVG_ANIM_ATTR_STROKE_WIDTH:
+                nd->anim_style_mask |= IR_STYLE_MASK_STROKE_WIDTH;
+                if (nd->is_group) nd->anim_style_mask |= IR_STYLE_MASK_STROKE_INHERIT;
+                break;
+            case SVG_ANIM_ATTR_OPACITY:
+                nd->anim_style_mask |= IR_STYLE_MASK_OPACITY;
+                break;
+            case SVG_ANIM_ATTR_VISIBILITY:
+                nd->anim_style_mask |= IR_STYLE_MASK_VISIBILITY;
+                break;
+            default:
+                break;
+        }
     }
     tl->tracks[tl->track_count++] = tr;
 }
@@ -3221,9 +3291,11 @@ static bool compile_xml_fragment(
             continue;
         }
 
+        bool has_opacity_anim = false;
         bool has_anim_child = (ctx->anim_timeline != NULL && !self_closing && use_depth == 0)
-                              ? element_has_direct_anim_child(p, end)
+                              ? element_has_direct_anim_child(p, end, &has_opacity_anim)
                               : false;
+        float parent_opacity = cur.opacity;
 
         for (size_t i = 0; i < attr_count; ++i) {
             if (streq_ci(attrs[i].name, attrs[i].name_len, "style")) {
@@ -3320,10 +3392,15 @@ static bool compile_xml_fragment(
                 cur.xform = fmat_identity();
                 cur.emitted_begin_node = true;
                 opened_dynamic_node = true;
-                if (ctx->anim_timeline &&
+                bool href_has_op = false;
+                bool is_anim_target = (ctx->anim_timeline != NULL) &&
                     (has_anim_child ||
                      (id_attr && id_attr->val_len > 0 &&
-                      svg_has_anim_href_for_id(root_xml, root_xml_len, id_attr->val, id_attr->val_len)))) {
+                      svg_has_anim_href_for_id(root_xml, root_xml_len, id_attr->val, id_attr->val_len, &href_has_op)));
+                bool is_group_elem = STREQ_CI_LIT(tag_start, tag_len, "g") ||
+                                     STREQ_CI_LIT(tag_start, tag_len, "use") ||
+                                     STREQ_CI_LIT(tag_start, tag_len, "symbol");
+                if (is_anim_target) {
                     float bx = 0.0f, by = 0.0f;
                     if (STREQ_CI_LIT(tag_start, tag_len, "circle") || STREQ_CI_LIT(tag_start, tag_len, "ellipse")) {
                         bx = attr_length(attrs, attr_count, "cx", vb_w, 0.0f);
@@ -3332,11 +3409,20 @@ static bool compile_xml_fragment(
                         bx = attr_length(attrs, attr_count, "x", vb_w, 0.0f);
                         by = attr_length(attrs, attr_count, "y", vb_h, 0.0f);
                     }
+                    float own_opacity = (parent_opacity > 1e-6f) ? (cur.opacity / parent_opacity) : 1.0f;
                     float s_scale = fmat_avg_scale(&cur.xform);
                     if (s_scale < 1e-4f) s_scale = 1.0f;
                     cur.anim_node_idx = register_anim_node(
                         ctx->anim_timeline, nid, &anim_parent_xf, &local_xf,
-                        &cur, s_scale, bx, by, !anim_initially_hidden);
+                        &cur, parent_opacity, own_opacity, s_scale, bx, by,
+                        !anim_initially_hidden, is_group_elem);
+                    if (has_opacity_anim || href_has_op) {
+                        cur.opacity = 1.0f;
+                    }
+                    if (is_group_elem) {
+                        cur.fill_explicit = false;
+                        cur.stroke_explicit = false;
+                    }
                 }
             }
         } else {
@@ -3495,11 +3581,8 @@ static bool compile_xml_fragment(
             }
         }
 
-        /* 初期非表示だが <animate>/<set> で再表示される要素は初期透明度 0 で幾何だけ出力 */
+        /* 初期非表示でも IR_STYLE_MASK_VISIBILITY で制御するため子の色/透明度は保持する */
         float saved_opacity = cur.opacity;
-        if (anim_initially_hidden) {
-            cur.opacity = 0.0f;
-        }
 
         /* Issue #18: <use href="#id" x=".." y=".."/> */
         if (STREQ_CI_LIT(tag_start, tag_len, "use")) {
@@ -3903,6 +3986,9 @@ size_t svg_interpreter_build_node_style_packet(
     payload.fill_rgba = fill_rgba;
     payload.stroke_rgba = stroke_rgba;
     payload.stroke_width = stroke_width;
+    payload.opacity_u8 = 255u;
+    payload.visible = 1u;
+    payload.reserved = 0u;
     return ir_packet_pack(out_buf, out_cap, IR_PKT_NODE_STYLE, 0u, (const uint8_t *)&payload, sizeof(payload));
 }
 

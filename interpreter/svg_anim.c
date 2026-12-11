@@ -281,23 +281,30 @@ bool svg_anim_eval_node(
     }
 
     if (out_style) {
+        memset(out_style, 0, sizeof(*out_style));
+        uint16_t smask = nd->anim_style_mask;
+        /* opacity アニメ時は IR_STYLE_MASK_OPACITY で乗算適用するため、fill/stroke 側には重複乗算しない */
+        float paint_op = (smask & IR_STYLE_MASK_OPACITY) ? 1.0f : (nd->parent_opacity * opacity);
         uint32_t eff_fill = 0u;
-        if (visible && has_fill) {
+        if (has_fill) {
             uint8_t base_a = (uint8_t)(fill_rgba & 0xFFu);
-            uint8_t eff_a = clamp_u8((float)base_a * opacity * fill_opacity);
+            uint8_t eff_a = clamp_u8((float)base_a * paint_op * fill_opacity);
             eff_fill = (fill_rgba & 0xFFFFFF00u) | (uint32_t)eff_a;
         }
         uint32_t eff_stroke = 0u;
-        if (visible && has_stroke) {
+        if (has_stroke) {
             uint8_t base_a = (uint8_t)(stroke_rgba & 0xFFu);
-            uint8_t eff_a = clamp_u8((float)base_a * opacity * stroke_opacity);
+            uint8_t eff_a = clamp_u8((float)base_a * paint_op * stroke_opacity);
             eff_stroke = (stroke_rgba & 0xFFFFFF00u) | (uint32_t)eff_a;
         }
         out_style->node_id = nd->node_id;
-        out_style->mask = IR_STYLE_MASK_FILL | IR_STYLE_MASK_STROKE | IR_STYLE_MASK_STROKE_WIDTH;
+        out_style->mask = smask;
         out_style->fill_rgba = eff_fill;
         out_style->stroke_rgba = eff_stroke;
         out_style->stroke_width = anim_clamp_q16(stroke_width * nd->stroke_scale);
+        out_style->opacity_u8 = clamp_u8(nd->parent_opacity * opacity * 255.0f);
+        out_style->visible = visible ? 1u : 0u;
+        out_style->reserved = 0u;
     }
     return true;
 }
