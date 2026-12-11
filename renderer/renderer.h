@@ -17,7 +17,8 @@ extern "C" {
 typedef struct {
     float  x0, y0;
     float  x1, y1;
-    int8_t dir; /* +1: downward, -1: upward */
+    float  dxdy; /* (x1 - x0) / (y1 - y0) precomputed in pb_add_segment */
+    int8_t dir;  /* +1: downward, -1: upward */
 } svg_render_edge_t;
 
 typedef struct {
@@ -71,6 +72,7 @@ typedef struct {
 
     /* ゼロヒープ・省スタック用スクラッチ領域 (スタック消費 < 1KB を保証) */
     svg_render_edge_t     edges[SVG_RENDER_MAX_EDGES];
+    uint16_t              active_edges[SVG_RENDER_MAX_EDGES];
     svg_render_crossing_t crossings[SVG_RENDER_MAX_CROSSINGS];
     svg_render_seg_t      stroke_segs[SVG_RENDER_MAX_SEGMENTS];
     union {

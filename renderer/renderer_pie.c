@@ -16,6 +16,27 @@ static inline uint16_t pie_rgba_to_rgb565(uint32_t rgba) {
     return (uint16_t)(((r & 0xF8u) << 8) | ((g & 0xFCu) << 3) | (b >> 3));
 }
 
+static inline uint16_t pie_blend_native_precomp(
+    uint16_t dst,
+    uint32_t sr_a,
+    uint32_t sg_a,
+    uint32_t sb_a,
+    uint32_t inv
+) {
+    uint32_t dr = (((uint32_t)(dst >> 11) & 0x1Fu) * 16847u) >> 11;
+    uint32_t dg = (((uint32_t)(dst >> 5)  & 0x3Fu) * 8290u)  >> 11;
+    uint32_t db = (((uint32_t)(dst)       & 0x1Fu) * 16847u) >> 11;
+
+    uint32_t xr = sr_a + dr * inv;
+    uint32_t xg = sg_a + dg * inv;
+    uint32_t xb = sb_a + db * inv;
+
+    uint32_t or_ = ((xr >> 8) + xr + 1u) >> 8;
+    uint32_t og  = ((xg >> 8) + xg + 1u) >> 8;
+    uint32_t ob  = ((xb >> 8) + xb + 1u) >> 8;
+    return (uint16_t)(((or_ & 0xF8u) << 8) | ((og & 0xFCu) << 3) | (ob >> 3));
+}
+
 static inline uint16_t pie_blend_native_scalar(
     uint16_t dst,
     uint32_t sr,
@@ -27,15 +48,7 @@ static inline uint16_t pie_blend_native_scalar(
     if (sa == 255u) {
         return (uint16_t)(((sr & 0xF8u) << 8) | ((sg & 0xFCu) << 3) | (sb >> 3));
     }
-    uint32_t dr = ((dst >> 11) & 0x1Fu) * 255u / 31u;
-    uint32_t dg = ((dst >> 5)  & 0x3Fu) * 255u / 63u;
-    uint32_t db = (dst & 0x1Fu) * 255u / 31u;
-
-    uint32_t inv = 255u - sa;
-    uint32_t or_ = (sr * sa + dr * inv + 127u) / 255u;
-    uint32_t og  = (sg * sa + dg * inv + 127u) / 255u;
-    uint32_t ob  = (sb * sa + db * inv + 127u) / 255u;
-    return (uint16_t)(((or_ & 0xF8u) << 8) | ((og & 0xFCu) << 3) | (ob >> 3));
+    return pie_blend_native_precomp(dst, sr * sa + 127u, sg * sa + 127u, sb * sa + 127u, 255u - sa);
 }
 
 static inline uint16_t pie_blend_pixel_scalar(
@@ -594,8 +607,18 @@ void svg_pie_blend_const_rgb565(uint16_t *dst, size_t count, uint32_t src_rgba, 
     }
 #endif
 
-    for (size_t i = 0u; i < count; ++i) {
-        dst[i] = pie_blend_pixel_scalar(dst[i], sr, sg, sb, sa, swap);
+    uint32_t sr_a = sr * sa + 127u;
+    uint32_t sg_a = sg * sa + 127u;
+    uint32_t sb_a = sb * sa + 127u;
+    uint32_t inv_a_u32 = 255u - sa;
+    if (!swap) {
+        for (size_t i = 0u; i < count; ++i) {
+            dst[i] = pie_blend_native_precomp(dst[i], sr_a, sg_a, sb_a, inv_a_u32);
+        }
+    } else {
+        for (size_t i = 0u; i < count; ++i) {
+            dst[i] = pie_bswap16(pie_blend_native_precomp(pie_bswap16(dst[i]), sr_a, sg_a, sb_a, inv_a_u32));
+        }
     }
 }
 
@@ -657,10 +680,28 @@ void svg_pie_blend_alpha_rgb565(
     }
 #endif
 
-    for (size_t i = 0u; i < count; ++i) {
-        uint32_t sa = alpha[i];
-        if (sa != 0u) {
-            dst[i] = pie_blend_pixel_scalar(dst[i], sr, sg, sb, sa, swap);
+    uint16_t solid = pie_encode_pixel(
+        (uint16_t)(((sr & 0xF8u) << 8) | ((sg & 0xFCu) << 3) | (sb >> 3)), swap);
+    if (!swap) {
+        for (size_t i = 0u; i < count; ++i) {
+            uint32_t sa = alpha[i];
+            if (sa == 0u) continue;
+            if (sa == 255u) {
+                dst[i] = solid;
+            } else {
+                dst[i] = pie_blend_native_precomp(dst[i], sr * sa + 127u, sg * sa + 127u, sb * sa + 127u, 255u - sa);
+            }
+        }
+    } else {
+        for (size_t i = 0u; i < count; ++i) {
+            uint32_t sa = alpha[i];
+            if (sa == 0u) continue;
+            if (sa == 255u) {
+                dst[i] = solid;
+            } else {
+                dst[i] = pie_bswap16(pie_blend_native_precomp(
+                    pie_bswap16(dst[i]), sr * sa + 127u, sg * sa + 127u, sb * sa + 127u, 255u - sa));
+            }
         }
     }
 }
