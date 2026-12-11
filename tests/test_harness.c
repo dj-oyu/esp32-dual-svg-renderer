@@ -1587,6 +1587,93 @@ static void test_issue_29_svg_animate(void) {
     printf("[PASS] 16. Issue #29 SVG animation tags (<animate>/<animateTransform>/<set>, keySplines, freeze, additive, dirty-rect & zero-heap) verified.\n");
 }
 
+/* =========================================================================
+ * 17. Issue #20: stroke-linecap (butt/square/round) & stroke-linejoin (miter/bevel/round)
+ * ========================================================================= */
+static void test_issue_20_stroke_cap_join(void) {
+    static uint8_t ir_a[4096], ir_b[4096];
+    static uint16_t fb_a[320 * 240], fb_b[320 * 240], fb_band[320 * 240];
+    svg_interpreter_ctx_t interp;
+
+    /* 1. SVG デフォルト (未指定時は butt + miter + miterlimit=4、IR_OP_SET_STROKE_STYLE 0 発行) */
+    const char *svg_def =
+        "<svg viewBox='0 0 320 240'>"
+        "  <path d='M25 100L55 30L85 100' fill='none' stroke='#fff' stroke-width='14'/>"
+        "</svg>";
+    svg_interpreter_init(&interp, ir_a, sizeof(ir_a));
+    assert(svg_interpreter_compile_svg(&interp, svg_def, strlen(svg_def)));
+    for (size_t i = 0; i < interp.out_len; ++i) {
+        assert(ir_a[i] != IR_OP_SET_STROKE_STYLE);
+    }
+
+    svg_renderer_init(&g_rend, fb_a, 320, 240);
+    svg_renderer_set_antialias(&g_rend, true);
+    g_forbid_heap = true;
+    assert(svg_renderer_render_ir(&g_rend, ir_a, interp.out_len, 0x0000u));
+    g_forbid_heap = false;
+    /* miter 頂点: 鋭角の先端が y=30 より上に鋭く突き出す (55, 18) が白 */
+    assert(fb_a[18 * 320 + 55] != 0x0000u);
+    /* butt 端: (25, 100) から線方向延長上の (22, 107) は黒 */
+    assert(fb_a[107 * 320 + 22] == 0x0000u);
+
+    /* 2. stroke-miterlimit='1.5' による bevel フォールバックが明示 bevel と一致すること */
+    const char *svg_ml =
+        "<svg viewBox='0 0 320 240'>"
+        "  <path d='M25 100L55 30L85 100' fill='none' stroke='#fff' stroke-width='14' stroke-linejoin='miter' stroke-miterlimit='1.5'/>"
+        "</svg>";
+    const char *svg_bev =
+        "<svg viewBox='0 0 320 240'>"
+        "  <path d='M25 100L55 30L85 100' fill='none' stroke='#fff' stroke-width='14' stroke-linejoin='bevel'/>"
+        "</svg>";
+    svg_interpreter_init(&interp, ir_a, sizeof(ir_a));
+    assert(svg_interpreter_compile_svg(&interp, svg_ml, strlen(svg_ml)));
+    size_t len_a = interp.out_len;
+    svg_interpreter_init(&interp, ir_b, sizeof(ir_b));
+    assert(svg_interpreter_compile_svg(&interp, svg_bev, strlen(svg_bev)));
+    size_t len_b = interp.out_len;
+
+    svg_renderer_init(&g_rend, fb_a, 320, 240);
+    svg_renderer_set_antialias(&g_rend, true);
+    assert(svg_renderer_render_ir(&g_rend, ir_a, len_a, 0x0000u));
+    svg_renderer_init(&g_rend, fb_b, 320, 240);
+    svg_renderer_set_antialias(&g_rend, true);
+    assert(svg_renderer_render_ir(&g_rend, ir_b, len_b, 0x0000u));
+    assert(fb_a[18 * 320 + 55] == 0x0000u); /* miter 超過で bevel にフォールバック */
+    assert(memcmp(fb_a, fb_b, sizeof(fb_a)) == 0);
+
+    /* 3. butt / square / round の 3 種 linecap 形状検証 */
+    const char *svg_caps =
+        "<svg viewBox='0 0 320 240'>"
+        "  <line x1='40' y1='40'  x2='120' y2='40'  stroke='#fff' stroke-width='16' stroke-linecap='butt'/>"
+        "  <line x1='40' y1='90'  x2='120' y2='90'  stroke='#fff' stroke-width='16' stroke-linecap='square'/>"
+        "  <line x1='40' y1='140' x2='120' y2='140' stroke='#fff' stroke-width='16' stroke-linecap='round'/>"
+        "  <path d='M180 180 L230 80 L280 180 Z' fill='none' stroke='#00ff00' stroke-width='12' stroke-linejoin='round'/>"
+        "</svg>";
+    svg_interpreter_init(&interp, ir_a, sizeof(ir_a));
+    assert(svg_interpreter_compile_svg(&interp, svg_caps, strlen(svg_caps)));
+    svg_renderer_init(&g_rend, fb_a, 320, 240);
+    svg_renderer_set_antialias(&g_rend, true);
+    g_forbid_heap = true;
+    assert(svg_renderer_render_ir(&g_rend, ir_a, interp.out_len, 0x0000u));
+    for (uint16_t by = 0; by < 240; by = (uint16_t)(by + 24u)) {
+        assert(svg_renderer_render_ir_band(&g_rend, ir_a, interp.out_len,
+                                           fb_band + (size_t)by * 320u, by, 24u, 320u, 0x0000u));
+    }
+    g_forbid_heap = false;
+    assert(memcmp(fb_a, fb_band, sizeof(fb_a)) == 0);
+
+    /* butt: x=38 は黒, x=42 は白 */
+    assert(fb_a[40 * 320 + 38] == 0x0000u);
+    assert(fb_a[40 * 320 + 42] != 0x0000u);
+    /* square: 隅 (34, 84) が白 */
+    assert(fb_a[84 * 320 + 34] != 0x0000u);
+    /* round: 中心延長 (34, 140) は白だが、半径外隅 (33, 133) は黒 */
+    assert(fb_a[140 * 320 + 34] != 0x0000u);
+    assert(fb_a[133 * 320 + 33] == 0x0000u);
+
+    printf("[PASS] 17. Issue #20 stroke-linecap (butt/square/round) & stroke-linejoin (miter+miterlimit/bevel/round) verified.\n");
+}
+
 int main(void) {
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
@@ -1605,6 +1692,7 @@ int main(void) {
     test_issue_10_dirty_rect_changes();
     test_issue_14_text_ir_compression();
     test_issue_29_svg_animate();
+    test_issue_20_stroke_cap_join();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }

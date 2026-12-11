@@ -27,9 +27,13 @@ typedef struct {
     int8_t dir;
 } svg_render_crossing_t;
 
+#define SVG_SEG_FLAG_SUBPATH_START (1u << 0)
+#define SVG_SEG_FLAG_SUBPATH_CLOSE (1u << 1)
+
 typedef struct {
-    float x0, y0;
-    float x1, y1;
+    float   x0, y0;
+    float   x1, y1;
+    uint8_t flags;
 } svg_render_seg_t;
 
 typedef struct {

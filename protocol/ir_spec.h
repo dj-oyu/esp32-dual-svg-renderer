@@ -39,6 +39,19 @@ typedef enum {
     IR_FILL_EVENODD = 1u
 } ir_fill_rule_t;
 
+/* Issue #20: ストローク端・角スタイル (SVG 初期値: butt / miter / 4.0) */
+typedef enum {
+    IR_LINECAP_BUTT   = 0u,
+    IR_LINECAP_ROUND  = 1u,
+    IR_LINECAP_SQUARE = 2u
+} ir_linecap_t;
+
+typedef enum {
+    IR_LINEJOIN_MITER = 0u,
+    IR_LINEJOIN_ROUND = 1u,
+    IR_LINEJOIN_BEVEL = 2u
+} ir_linejoin_t;
+
 /* 2D アフィン変換行列 [a c tx; b d ty; 0 0 1] */
 typedef struct __attribute__((packed)) {
     q16_16_t a;
@@ -63,7 +76,8 @@ typedef enum {
     IR_OP_BEGIN_NODE    = 0x10, /* node_id (uint16_t) + 初期行列 (ir_matrix2d_t) */
     IR_OP_END_NODE      = 0x11,
     IR_OP_SET_FILL      = 0x20, /* RGBA8888 (uint32_t) + fill_rule (uint8_t) */
-    IR_OP_SET_STROKE    = 0x21, /* RGBA8888 (uint32_t) + width (q16_16_t) */
+    IR_OP_SET_STROKE       = 0x21, /* RGBA8888 (uint32_t) + width (q16_16_t) */
+    IR_OP_SET_STROKE_STYLE = 0x22, /* linecap (u8) + linejoin (u8) + miter_limit (q16_16_t) */
     IR_OP_MOVE_TO       = 0x30, /* x, y (q16_16_t x 2) */
     IR_OP_LINE_TO       = 0x31, /* x, y (q16_16_t x 2) */
     IR_OP_CUBIC_TO      = 0x32, /* x1, y1, x2, y2, x, y (q16_16_t x 6) */

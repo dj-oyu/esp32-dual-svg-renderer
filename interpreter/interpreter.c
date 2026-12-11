@@ -1497,6 +1497,9 @@ typedef struct {
     uint32_t stroke_rgba;
     bool     has_stroke;
     float    stroke_width;
+    uint8_t  stroke_linecap;
+    uint8_t  stroke_linejoin;
+    float    stroke_miterlimit;
     float    dash_array[16];
     uint8_t  dash_count;
     float    dash_offset;
@@ -1554,6 +1557,20 @@ static void apply_style_kv(
         float w = 1.0f;
         if (parse_float_token(&p, v + v_len, &w) && w >= 0.0f) {
             st->stroke_width = w;
+        }
+    } else if (STREQ_CI_LIT(k, k_len, "stroke-linecap")) {
+        if (STREQ_CI_LIT(v, v_len, "butt"))        st->stroke_linecap = IR_LINECAP_BUTT;
+        else if (STREQ_CI_LIT(v, v_len, "round"))  st->stroke_linecap = IR_LINECAP_ROUND;
+        else if (STREQ_CI_LIT(v, v_len, "square")) st->stroke_linecap = IR_LINECAP_SQUARE;
+    } else if (STREQ_CI_LIT(k, k_len, "stroke-linejoin")) {
+        if (STREQ_CI_LIT(v, v_len, "miter"))       st->stroke_linejoin = IR_LINEJOIN_MITER;
+        else if (STREQ_CI_LIT(v, v_len, "round"))  st->stroke_linejoin = IR_LINEJOIN_ROUND;
+        else if (STREQ_CI_LIT(v, v_len, "bevel"))  st->stroke_linejoin = IR_LINEJOIN_BEVEL;
+    } else if (STREQ_CI_LIT(k, k_len, "stroke-miterlimit")) {
+        const char *p = v;
+        float ml = 0.0f;
+        if (parse_float_token(&p, v + v_len, &ml) && ml >= 1.0f) {
+            st->stroke_miterlimit = ml;
         }
     } else if (STREQ_CI_LIT(k, k_len, "stroke-dasharray")) {
         if (STREQ_CI_LIT(v, v_len, "none")) {
@@ -1677,6 +1694,22 @@ static bool emit_paint_state(svg_interpreter_ctx_t *ctx, const svg_state_t *st, 
     if (!emit_u8(ctx, IR_OP_SET_STROKE)) return false;
     if (!emit_u32(ctx, stroke_rgba)) return false;
     if (!emit_q16(ctx, stroke_w)) return false;
+
+    q16_16_t ml_q16 = clamp_f_to_q16(st->stroke_miterlimit);
+    if (stroke_w > 0 &&
+        (st->stroke_linecap != ctx->last_stroke_cap ||
+         st->stroke_linejoin != ctx->last_stroke_join ||
+         ml_q16 != ctx->last_miter_limit)) {
+        if (!emit_u8(ctx, IR_OP_SET_STROKE_STYLE) ||
+            !emit_u8(ctx, st->stroke_linecap) ||
+            !emit_u8(ctx, st->stroke_linejoin) ||
+            !emit_q16(ctx, ml_q16)) {
+            return false;
+        }
+        ctx->last_stroke_cap = st->stroke_linecap;
+        ctx->last_stroke_join = st->stroke_linejoin;
+        ctx->last_miter_limit = ml_q16;
+    }
     return true;
 }
 
@@ -2099,6 +2132,9 @@ void svg_interpreter_init(svg_interpreter_ctx_t *ctx, uint8_t *out_buf, size_t o
     ctx->id_count = 0;
     ctx->glyph_cache_count = 0;
     ctx->anim_timeline = NULL;
+    ctx->last_stroke_cap = IR_LINECAP_BUTT;
+    ctx->last_stroke_join = IR_LINEJOIN_MITER;
+    ctx->last_miter_limit = FLOAT_TO_Q16_16(4.0f);
 }
 
 void svg_interpreter_set_anim_timeline(
@@ -2731,7 +2767,10 @@ static bool compile_xml_fragment(
 
         /* Issue #29: <animate> / <animateTransform> / <set> はスタイル適用前にタイムラインへ抽出 */
         if (is_anim_tag(tag_start, tag_len)) {
-            if (ctx->anim_timeline) {
+            ctx->last_stroke_cap = IR_LINECAP_BUTT;
+    ctx->last_stroke_join = IR_LINEJOIN_MITER;
+    ctx->last_miter_limit = FLOAT_TO_Q16_16(4.0f);
+    if (ctx->anim_timeline) {
                 parse_anim_element(ctx, &stack[sp], grads, tag_start, tag_len,
                                    attrs, attr_count, *io_vb_w, *io_vb_h);
             }
@@ -3113,6 +3152,9 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
     stack[0].stroke_rgba = 0u;
     stack[0].has_stroke = false;
     stack[0].stroke_width = 1.0f;
+    stack[0].stroke_linecap = IR_LINECAP_BUTT;
+    stack[0].stroke_linejoin = IR_LINEJOIN_MITER;
+    stack[0].stroke_miterlimit = 4.0f;
     stack[0].opacity = 1.0f;
     stack[0].anim_node_idx = -1;
     stack[0].fill_opacity = 1.0f;

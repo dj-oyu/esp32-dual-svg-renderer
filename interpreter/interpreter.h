@@ -84,6 +84,11 @@ typedef struct {
 
     /* Issue #29: 任意の SVG アニメーションタイムライン抽出先 (NULL なら無効) */
     svg_anim_timeline_t *anim_timeline;
+
+    /* Issue #20: 直近発行済みストローク端・角スタイル (SVG デフォルト時は 0 バイト出力) */
+    uint8_t  last_stroke_cap;
+    uint8_t  last_stroke_join;
+    q16_16_t last_miter_limit;
 } svg_interpreter_ctx_t;
 
 void svg_interpreter_init(svg_interpreter_ctx_t *ctx, uint8_t *out_buf, size_t out_cap);
