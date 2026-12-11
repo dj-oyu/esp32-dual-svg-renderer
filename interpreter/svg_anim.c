@@ -1,0 +1,360 @@
+#include "svg_anim.h"
+#include "ir_framing.h"
+#include <string.h>
+#include <math.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+static q16_16_t anim_clamp_q16(float f) {
+    if (f > 32767.0f) f = 32767.0f;
+    if (f < -32767.0f) f = -32767.0f;
+    return FLOAT_TO_Q16_16(f);
+}
+
+static uint8_t clamp_u8(float f) {
+    if (f <= 0.0f) return 0u;
+    if (f >= 255.0f) return 255u;
+    return (uint8_t)(f + 0.5f);
+}
+
+static void mat_mul(const float A[6], const float B[6], float out[6]) {
+    float r[6];
+    r[0] = A[0] * B[0] + A[2] * B[1];
+    r[1] = A[1] * B[0] + A[3] * B[1];
+    r[2] = A[0] * B[2] + A[2] * B[3];
+    r[3] = A[1] * B[2] + A[3] * B[3];
+    r[4] = A[0] * B[4] + A[2] * B[5] + A[4];
+    r[5] = A[1] * B[4] + A[3] * B[5] + A[5];
+    memcpy(out, r, sizeof(r));
+}
+
+static void mat_to_ir(const float m[6], ir_matrix2d_t *out) {
+    out->a  = anim_clamp_q16(m[0]);
+    out->b  = anim_clamp_q16(m[1]);
+    out->c  = anim_clamp_q16(m[2]);
+    out->d  = anim_clamp_q16(m[3]);
+    out->tx = anim_clamp_q16(m[4]);
+    out->ty = anim_clamp_q16(m[5]);
+}
+
+/* 3次ベジェイージング (0,0)-(x1,y1)-(x2,y2)-(1,1) の Bx(s)=t を Newton-Raphson + 二分法で解く */
+static float eval_cubic_spline(float t, float x1, float y1, float x2, float y2) {
+    if (t <= 0.0f) return 0.0f;
+    if (t >= 1.0f) return 1.0f;
+    float s = t;
+    float lo = 0.0f, hi = 1.0f;
+    for (int i = 0; i < 8; ++i) {
+        float inv = 1.0f - s;
+        float bx = 3.0f * inv * inv * s * x1 + 3.0f * inv * s * s * x2 + s * s * s;
+        float err = bx - t;
+        if (fabsf(err) < 1e-5f) break;
+        if (err < 0.0f) lo = s; else hi = s;
+        float dbx = 3.0f * inv * inv * x1 + 6.0f * inv * s * (x2 - x1) + 3.0f * s * s * (1.0f - x2);
+        if (fabsf(dbx) > 1e-5f) {
+            float ns = s - err / dbx;
+            if (ns > lo && ns < hi) {
+                s = ns;
+                continue;
+            }
+        }
+        s = 0.5f * (lo + hi);
+    }
+    float inv = 1.0f - s;
+    return 3.0f * inv * inv * s * y1 + 3.0f * inv * s * s * y2 + s * s * s;
+}
+
+static bool eval_track(const svg_anim_track_t *tr, float t_ms, float out_v[4]) {
+    if (!tr || tr->key_count == 0u) return false;
+    if (t_ms < tr->begin_ms) return false;
+
+    float elapsed = t_ms - tr->begin_ms;
+    if (tr->is_set) {
+        if (tr->dur_ms <= 0.0f || elapsed < tr->dur_ms || tr->fill_freeze) {
+            memcpy(out_v, tr->vals[0], sizeof(float) * 4u);
+            return true;
+        }
+        return false;
+    }
+
+    if (tr->dur_ms <= 0.0f) return false;
+
+    float u = 0.0f;
+    if (!tr->repeat_indefinite) {
+        float active_dur = tr->dur_ms * tr->repeat_count;
+        if (active_dur <= 0.0f) return false;
+        if (elapsed >= active_dur) {
+            if (!tr->fill_freeze) return false;
+            float frac_rep = fmodf(tr->repeat_count, 1.0f);
+            u = (frac_rep < 1e-5f || frac_rep > 1.0f - 1e-5f) ? 1.0f : frac_rep;
+        } else {
+            u = fmodf(elapsed, tr->dur_ms) / tr->dur_ms;
+        }
+    } else {
+        u = fmodf(elapsed, tr->dur_ms) / tr->dur_ms;
+    }
+
+    if (tr->key_count == 1u) {
+        memcpy(out_v, tr->vals[0], sizeof(float) * 4u);
+        return true;
+    }
+
+    if (u <= tr->key_times[0]) {
+        memcpy(out_v, tr->vals[0], sizeof(float) * 4u);
+        return true;
+    }
+    uint8_t last = (uint8_t)(tr->key_count - 1u);
+    if (u >= tr->key_times[last]) {
+        memcpy(out_v, tr->vals[last], sizeof(float) * 4u);
+        return true;
+    }
+
+    uint8_t seg = 0u;
+    for (uint8_t i = 0u; i < last; ++i) {
+        if (u >= tr->key_times[i] && u <= tr->key_times[i + 1u]) {
+            seg = i;
+            break;
+        }
+    }
+
+    if (tr->calc_mode == SVG_ANIM_CALC_DISCRETE) {
+        memcpy(out_v, tr->vals[seg], sizeof(float) * 4u);
+        return true;
+    }
+
+    float t0 = tr->key_times[seg];
+    float t1 = tr->key_times[seg + 1u];
+    float span = t1 - t0;
+    float frac = (span > 1e-6f) ? ((u - t0) / span) : 1.0f;
+    if (frac < 0.0f) frac = 0.0f;
+    if (frac > 1.0f) frac = 1.0f;
+
+    if (tr->calc_mode == SVG_ANIM_CALC_SPLINE) {
+        frac = eval_cubic_spline(frac,
+                                 tr->splines[seg][0], tr->splines[seg][1],
+                                 tr->splines[seg][2], tr->splines[seg][3]);
+    }
+
+    for (int k = 0; k < 4; ++k) {
+        out_v[k] = tr->vals[seg][k] + (tr->vals[seg + 1u][k] - tr->vals[seg][k]) * frac;
+    }
+    return true;
+}
+
+static void build_xform_from_track(const svg_anim_track_t *tr, const float v[4], float out[6]) {
+    out[0] = 1.0f; out[1] = 0.0f; out[2] = 0.0f; out[3] = 1.0f; out[4] = 0.0f; out[5] = 0.0f;
+    switch (tr->prop) {
+        case SVG_ANIM_XFORM_TRANSLATE:
+            out[4] = v[0];
+            out[5] = (tr->val_arity >= 2u) ? v[1] : 0.0f;
+            break;
+        case SVG_ANIM_XFORM_ROTATE: {
+            float rad = v[0] * (float)(M_PI / 180.0);
+            float c = cosf(rad), s = sinf(rad);
+            out[0] = c;  out[1] = s;
+            out[2] = -s; out[3] = c;
+            if (tr->val_arity >= 3u) {
+                float cx = v[1], cy = v[2];
+                out[4] = cx - c * cx + s * cy;
+                out[5] = cy - s * cx - c * cy;
+            }
+            break;
+        }
+        case SVG_ANIM_XFORM_SCALE:
+            out[0] = v[0];
+            out[3] = (tr->val_arity >= 2u) ? v[1] : v[0];
+            break;
+        case SVG_ANIM_XFORM_SKEWX:
+            out[2] = tanf(v[0] * (float)(M_PI / 180.0));
+            break;
+        case SVG_ANIM_XFORM_SKEWY:
+            out[1] = tanf(v[0] * (float)(M_PI / 180.0));
+            break;
+        default:
+            break;
+    }
+}
+
+void svg_anim_timeline_reset(svg_anim_timeline_t *tl) {
+    if (!tl) return;
+    tl->node_count = 0u;
+    tl->track_count = 0u;
+    tl->packet_seq = 0u;
+}
+
+bool svg_anim_eval_node(
+    const svg_anim_timeline_t *tl,
+    size_t node_idx,
+    float t_ms,
+    ir_matrix2d_t *out_xform,
+    ir_node_style_payload_t *out_style
+) {
+    if (!tl || node_idx >= tl->node_count) return false;
+    const svg_anim_node_t *nd = &tl->nodes[node_idx];
+
+    float local_m[6];
+    memcpy(local_m, nd->local_xform, sizeof(local_m));
+    float pos_dx = 0.0f, pos_dy = 0.0f;
+
+    uint32_t fill_rgba = nd->base_fill_rgba;
+    uint32_t stroke_rgba = nd->base_stroke_rgba;
+    float    stroke_width = nd->base_stroke_width;
+    float    opacity = nd->base_opacity;
+    float    fill_opacity = nd->base_fill_opacity;
+    float    stroke_opacity = nd->base_stroke_opacity;
+    bool     has_fill = nd->has_fill;
+    bool     has_stroke = nd->has_stroke;
+    bool     visible = nd->base_visible;
+
+    for (size_t i = 0; i < tl->track_count; ++i) {
+        const svg_anim_track_t *tr = &tl->tracks[i];
+        if ((size_t)tr->node_idx != node_idx) continue;
+
+        float v[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        if (!eval_track(tr, t_ms, v)) continue;
+
+        switch (tr->prop) {
+            case SVG_ANIM_XFORM_TRANSLATE:
+            case SVG_ANIM_XFORM_ROTATE:
+            case SVG_ANIM_XFORM_SCALE:
+            case SVG_ANIM_XFORM_SKEWX:
+            case SVG_ANIM_XFORM_SKEWY: {
+                float am[6];
+                build_xform_from_track(tr, v, am);
+                if (tr->additive_sum) {
+                    mat_mul(local_m, am, local_m);
+                } else {
+                    memcpy(local_m, am, sizeof(local_m));
+                }
+                break;
+            }
+            case SVG_ANIM_ATTR_X:
+                pos_dx = tr->additive_sum ? (pos_dx + v[0]) : (v[0] - nd->base_pos_x);
+                break;
+            case SVG_ANIM_ATTR_Y:
+                pos_dy = tr->additive_sum ? (pos_dy + v[0]) : (v[0] - nd->base_pos_y);
+                break;
+            case SVG_ANIM_ATTR_FILL: {
+                uint8_t r = clamp_u8(v[0]), g = clamp_u8(v[1]), b = clamp_u8(v[2]), a = clamp_u8(v[3]);
+                fill_rgba = ((uint32_t)r << 24) | ((uint32_t)g << 16) | ((uint32_t)b << 8) | (uint32_t)a;
+                has_fill = true;
+                break;
+            }
+            case SVG_ANIM_ATTR_STROKE: {
+                uint8_t r = clamp_u8(v[0]), g = clamp_u8(v[1]), b = clamp_u8(v[2]), a = clamp_u8(v[3]);
+                stroke_rgba = ((uint32_t)r << 24) | ((uint32_t)g << 16) | ((uint32_t)b << 8) | (uint32_t)a;
+                has_stroke = true;
+                break;
+            }
+            case SVG_ANIM_ATTR_STROKE_WIDTH:
+                stroke_width = (v[0] < 0.0f) ? 0.0f : v[0];
+                break;
+            case SVG_ANIM_ATTR_OPACITY:
+                opacity = (v[0] < 0.0f) ? 0.0f : ((v[0] > 1.0f) ? 1.0f : v[0]);
+                break;
+            case SVG_ANIM_ATTR_FILL_OPACITY:
+                fill_opacity = (v[0] < 0.0f) ? 0.0f : ((v[0] > 1.0f) ? 1.0f : v[0]);
+                break;
+            case SVG_ANIM_ATTR_STROKE_OPACITY:
+                stroke_opacity = (v[0] < 0.0f) ? 0.0f : ((v[0] > 1.0f) ? 1.0f : v[0]);
+                break;
+            case SVG_ANIM_ATTR_VISIBILITY:
+                visible = (v[0] >= 0.5f);
+                break;
+            default:
+                break;
+        }
+    }
+
+    if (out_xform) {
+        if (pos_dx != 0.0f || pos_dy != 0.0f) {
+            float tm[6] = { 1.0f, 0.0f, 0.0f, 1.0f, pos_dx, pos_dy };
+            mat_mul(local_m, tm, local_m);
+        }
+        float final_m[6];
+        mat_mul(nd->parent_xform, local_m, final_m);
+        mat_to_ir(final_m, out_xform);
+    }
+
+    if (out_style) {
+        uint32_t eff_fill = 0u;
+        if (visible && has_fill) {
+            uint8_t base_a = (uint8_t)(fill_rgba & 0xFFu);
+            uint8_t eff_a = clamp_u8((float)base_a * opacity * fill_opacity);
+            eff_fill = (fill_rgba & 0xFFFFFF00u) | (uint32_t)eff_a;
+        }
+        uint32_t eff_stroke = 0u;
+        if (visible && has_stroke) {
+            uint8_t base_a = (uint8_t)(stroke_rgba & 0xFFu);
+            uint8_t eff_a = clamp_u8((float)base_a * opacity * stroke_opacity);
+            eff_stroke = (stroke_rgba & 0xFFFFFF00u) | (uint32_t)eff_a;
+        }
+        out_style->node_id = nd->node_id;
+        out_style->mask = IR_STYLE_MASK_FILL | IR_STYLE_MASK_STROKE | IR_STYLE_MASK_STROKE_WIDTH;
+        out_style->fill_rgba = eff_fill;
+        out_style->stroke_rgba = eff_stroke;
+        out_style->stroke_width = anim_clamp_q16(stroke_width * nd->stroke_scale);
+    }
+    return true;
+}
+
+int svg_anim_step(
+    svg_anim_timeline_t *tl,
+    float t_ms,
+    bool force_all,
+    bool send_commit,
+    uint8_t *pkt_scratch,
+    size_t pkt_scratch_cap,
+    svg_anim_packet_sink_fn sink,
+    void *user_arg
+) {
+    if (!tl || !pkt_scratch || pkt_scratch_cap < sizeof(ir_packet_header_t) + sizeof(ir_node_xform_payload_t) || !sink) {
+        return -1;
+    }
+
+    int sent = 0;
+    for (size_t i = 0; i < tl->node_count; ++i) {
+        svg_anim_node_t *nd = &tl->nodes[i];
+        ir_matrix2d_t xf;
+        ir_node_style_payload_t st;
+        if (!svg_anim_eval_node(tl, i, t_ms, &xf, &st)) return -1;
+
+        if (nd->has_xform_anim) {
+            if (force_all || !nd->has_emitted_xform || memcmp(&xf, &nd->last_xform, sizeof(xf)) != 0) {
+                ir_node_xform_payload_t payload;
+                payload.node_id = nd->node_id;
+                payload.reserved = 0u;
+                payload.transform = xf;
+                size_t plen = ir_packet_pack(pkt_scratch, pkt_scratch_cap,
+                                             IR_PKT_NODE_XFORM, tl->packet_seq++,
+                                             (const uint8_t *)&payload, sizeof(payload));
+                if (plen == 0u || !sink(pkt_scratch, plen, user_arg)) return -1;
+                nd->last_xform = xf;
+                nd->has_emitted_xform = true;
+                sent++;
+            }
+        }
+
+        if (nd->has_style_anim) {
+            if (force_all || !nd->has_emitted_style || memcmp(&st, &nd->last_style, sizeof(st)) != 0) {
+                size_t plen = ir_packet_pack(pkt_scratch, pkt_scratch_cap,
+                                             IR_PKT_NODE_STYLE, tl->packet_seq++,
+                                             (const uint8_t *)&st, sizeof(st));
+                if (plen == 0u || !sink(pkt_scratch, plen, user_arg)) return -1;
+                nd->last_style = st;
+                nd->has_emitted_style = true;
+                sent++;
+            }
+        }
+    }
+
+    if (send_commit && (sent > 0 || force_all)) {
+        size_t plen = ir_packet_pack(pkt_scratch, pkt_scratch_cap,
+                                     IR_PKT_FRAME_COMMIT, tl->packet_seq++,
+                                     NULL, 0u);
+        if (plen == 0u || !sink(pkt_scratch, plen, user_arg)) return -1;
+        sent++;
+    }
+    return sent;
+}
