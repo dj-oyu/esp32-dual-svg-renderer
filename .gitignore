@@ -21,3 +21,6 @@ Thumbs.db
 
 # Quint / Apalache output
 _apalache-out/
+
+# Local-only Claude Code hooks
+.claude/hooks/*.local.sh

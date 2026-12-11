@@ -29,6 +29,12 @@ make test   # オラクルハーネス + プロパティ/ファズテスト（�
 make spec   # Quint 形式仕様: シミュレーション + Apalache 有界モデル検査（要 quint / Java）
 ```
 
+Windows では MSYS2 の UCRT64 gcc で動く。MSYS 版 `make`（`usr/bin/make`）は gcc の一時ファイル指定を壊すため `mingw32-make` を使う:
+
+```bash
+PATH=/c/msys64/ucrt64/bin:$PATH mingw32-make test CC=gcc SHELL=sh
+```
+
 `-Wl,--wrap=malloc/calloc/realloc` により、Renderer 描画フェーズ中のヒープ確保が物理的に0回であることを自動検証し、`build/preview_800x480.ppm` と `build/preview_320x240.ppm` を出力します。
 
 ## ESP-IDF プロジェクトへの組み込み
