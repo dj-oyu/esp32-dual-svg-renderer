@@ -662,6 +662,49 @@ static void test_fast_svg_scanner_edge_cases(void) {
     printf("[PASS] 9. Fast SVG scanner (BMH gradient bypass, comment/quote '>' & integer float parser) verified.\n");
 }
 
+static void test_issue_16_hsl_colors(void) {
+    svg_interpreter_ctx_t interp_hsl, interp_hex;
+    static uint8_t ir_hsl[4096], ir_hex[4096];
+
+    /* 1. hsl(120,80%,60%) == #47EB47, hsla(240,100%,50%,0.5) == #0000FF80, 負の角度 hsl(-120,100%,50%) == #0000FF */
+    const char *svg_hsl =
+        "<svg viewBox=\"0 0 100 100\">"
+        "  <rect x=\"0\" y=\"0\" width=\"50\" height=\"50\" fill=\"hsl(120,80%,60%)\"/>"
+        "  <rect x=\"50\" y=\"0\" width=\"50\" height=\"50\" fill=\"hsla(240, 100%, 50%, 0.5)\"/>"
+        "  <rect x=\"0\" y=\"50\" width=\"50\" height=\"50\" fill=\"hsl(-120deg 100% 50% / 100%)\"/>"
+        "</svg>";
+    const char *svg_hex =
+        "<svg viewBox=\"0 0 100 100\">"
+        "  <rect x=\"0\" y=\"0\" width=\"50\" height=\"50\" fill=\"#47EB47\"/>"
+        "  <rect x=\"50\" y=\"0\" width=\"50\" height=\"50\" fill=\"#0000FF80\"/>"
+        "  <rect x=\"0\" y=\"50\" width=\"50\" height=\"50\" fill=\"#0000FF\"/>"
+        "</svg>";
+
+    svg_interpreter_init(&interp_hsl, ir_hsl, sizeof(ir_hsl));
+    svg_interpreter_init(&interp_hex, ir_hex, sizeof(ir_hex));
+    assert(svg_interpreter_compile_svg(&interp_hsl, svg_hsl, strlen(svg_hsl)));
+    assert(svg_interpreter_compile_svg(&interp_hex, svg_hex, strlen(svg_hex)));
+    assert(interp_hsl.out_len == interp_hex.out_len);
+    assert(memcmp(ir_hsl, ir_hex, interp_hsl.out_len) == 0);
+
+    /* 2. 不正な色指定は黒にせず親の色 (#FF0000) を引き継ぐ */
+    const char *svg_bad_color =
+        "<svg viewBox=\"0 0 100 100\">"
+        "  <g fill=\"#FF0000\">"
+        "    <rect x=\"0\" y=\"0\" width=\"100\" height=\"100\" fill=\"hsl(120,80,60)\"/>"
+        "  </g>"
+        "</svg>";
+    svg_interpreter_init(&interp_hsl, ir_hsl, sizeof(ir_hsl));
+    assert(svg_interpreter_compile_svg(&interp_hsl, svg_bad_color, strlen(svg_bad_color)));
+    svg_renderer_init(&g_rend, g_fb_128, 128, 128);
+    g_forbid_heap = true;
+    assert(svg_renderer_render_ir(&g_rend, ir_hsl, interp_hsl.out_len, 0x0000u));
+    g_forbid_heap = false;
+    assert(g_fb_128[64 * 128 + 64] == 0xF800u); /* Red inherited */
+
+    printf("[PASS] 10. Issue #16 hsl()/hsla() IR equivalence with #rrggbb & invalid-color inheritance verified.\n");
+}
+
 int main(void) {
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
@@ -673,6 +716,7 @@ int main(void) {
     test_issue_5_antialias_and_bands();
     test_pie_simd_kernels();
     test_fast_svg_scanner_edge_cases();
+    test_issue_16_hsl_colors();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }
