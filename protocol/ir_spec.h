@@ -80,7 +80,8 @@ typedef enum {
     IR_OP_SET_FILL      = 0x20, /* RGBA8888 (uint32_t) + fill_rule (uint8_t) */
     IR_OP_SET_STROKE       = 0x21, /* RGBA8888 (uint32_t) + width (q16_16_t) */
     IR_OP_SET_STROKE_STYLE = 0x22, /* linecap (u8) + linejoin (u8) + miter_limit (q16_16_t) */
-    IR_OP_SET_FILL_GRAD    = 0x23, /* fill_rule (u8), x0,y0,x1,y1 (q16_16_t x 4), stop_count (u8), [offset (q16_16_t), rgba (u32)] x N */
+    IR_OP_SET_FILL_GRAD        = 0x23, /* flags (u8: bit0=fill_rule, bits1..2=spread), x0,y0,x1,y1 (q16_16_t x 4), stop_count (u8), [offset, rgba] x N */
+    IR_OP_SET_FILL_RADIAL_GRAD = 0x24, /* flags (u8), cx,cy,fx,fy,ax,ay,bx,by (q16_16_t x 8), stop_count (u8), [offset, rgba] x N */
     IR_OP_MOVE_TO       = 0x30, /* x, y (q16_16_t x 2) */
     IR_OP_LINE_TO       = 0x31, /* x, y (q16_16_t x 2) */
     IR_OP_CUBIC_TO      = 0x32, /* x1, y1, x2, y2, x, y (q16_16_t x 6) */
@@ -116,7 +117,10 @@ typedef struct __attribute__((packed)) {
 #define IR_STYLE_MASK_STROKE       (1u << 1)
 #define IR_STYLE_MASK_STROKE_WIDTH (1u << 2)
 
-#define IR_MAX_GRAD_STOPS 8u
+#define IR_MAX_GRAD_STOPS      8u
+#define IR_GRAD_SPREAD_PAD     0u
+#define IR_GRAD_SPREAD_REFLECT 1u
+#define IR_GRAD_SPREAD_REPEAT  2u
 
 /* 動的ノードスタイルパケットペイロード (16 bytes) */
 typedef struct __attribute__((packed)) {

@@ -329,19 +329,29 @@ static const uint8_t *ensure_clip_row(svg_renderer_ctx_t *ctx, int32_t y, const 
     return ctx->clip_row;
 }
 
-/* Issue #21: linearGradient 用レンダラ状態・LUT 構築・スパン塗りつぶし (単色パス 0 オーバーヘッド) */
+/* Issue #21 + 放射グラデーション: linear/radialGradient 用状態・LUT・スパン描画 (単色パス 0 オーバーヘッド) */
 typedef struct {
     bool     active;
-    q16_16_t x0, y0, x1, y1;
+    bool     is_radial;
+    uint8_t  spread;
+    q16_16_t x0, y0, x1, y1;         /* linear: (x0,y0)-(x1,y1), radial: (cx,cy)-(fx,fy) */
+    q16_16_t ax, ay, bx, by;         /* radial: 単位円基底ベクトル 2 本 */
     uint8_t  stop_count;
     float    stop_off[IR_MAX_GRAD_STOPS];
     uint32_t stop_rgba[IR_MAX_GRAD_STOPS];
 } fill_grad_t;
 
 typedef struct {
+    bool            is_radial;
+    uint8_t         spread;
+    bool            degenerate;
     float           x0, y0;
     float           dx_norm, dy_norm;
-    bool            degenerate;
+    /* radial: スクリーン座標 -> 単位円空間 (u, v) 変換行列 + 焦点 (fu, fv) */
+    float           im00, im01, im10, im11;
+    float           fu, fv;
+    float           neg_c;
+    float           inv_neg_c;
     const uint32_t *lut;
 } screen_grad_t;
 
@@ -352,23 +362,60 @@ static void build_screen_grad(
     const viewport_xform_t *vp,
     screen_grad_t *out
 ) {
-    float sx0, sy0, sx1, sy1;
-    transform_to_screen(m, vp, fg->x0, fg->y0, &sx0, &sy0);
-    transform_to_screen(m, vp, fg->x1, fg->y1, &sx1, &sy1);
-    float dx = sx1 - sx0;
-    float dy = sy1 - sy0;
-    float len_sq = dx * dx + dy * dy;
-    out->x0 = sx0;
-    out->y0 = sy0;
-    if (len_sq < 1e-8f) {
-        out->degenerate = true;
-        out->dx_norm = 0.0f;
-        out->dy_norm = 0.0f;
+    memset(out, 0, sizeof(*out));
+    out->is_radial = fg->is_radial;
+    out->spread = fg->spread;
+
+    if (!fg->is_radial) {
+        float sx0, sy0, sx1, sy1;
+        transform_to_screen(m, vp, fg->x0, fg->y0, &sx0, &sy0);
+        transform_to_screen(m, vp, fg->x1, fg->y1, &sx1, &sy1);
+        float dx = sx1 - sx0;
+        float dy = sy1 - sy0;
+        float len_sq = dx * dx + dy * dy;
+        out->x0 = sx0;
+        out->y0 = sy0;
+        if (len_sq < 1e-8f) {
+            out->degenerate = true;
+        } else {
+            float inv = 1.0f / len_sq;
+            out->dx_norm = dx * inv;
+            out->dy_norm = dy * inv;
+        }
     } else {
-        float inv = 1.0f / len_sq;
-        out->degenerate = false;
-        out->dx_norm = dx * inv;
-        out->dy_norm = dy * inv;
+        float scx, scy, sfx, sfy, spx, spy, sqx, sqy;
+        transform_to_screen(m, vp, fg->x0, fg->y0, &scx, &scy);
+        transform_to_screen(m, vp, fg->x1, fg->y1, &sfx, &sfy);
+        transform_to_screen(m, vp, fg->x0 + fg->ax, fg->y0 + fg->ay, &spx, &spy);
+        transform_to_screen(m, vp, fg->x0 + fg->bx, fg->y0 + fg->by, &sqx, &sqy);
+        float a00 = spx - scx, a10 = spy - scy;
+        float a01 = sqx - scx, a11 = sqy - scy;
+        float det = a00 * a11 - a01 * a10;
+        out->x0 = scx;
+        out->y0 = scy;
+        if (fabsf(det) < 1e-8f) {
+            out->degenerate = true;
+        } else {
+            float idet = 1.0f / det;
+            out->im00 =  a11 * idet;
+            out->im01 = -a01 * idet;
+            out->im10 = -a10 * idet;
+            out->im11 =  a00 * idet;
+            float dfx = sfx - scx, dfy = sfy - scy;
+            float fu = out->im00 * dfx + out->im01 * dfy;
+            float fv = out->im10 * dfx + out->im11 * dfy;
+            float f2 = fu * fu + fv * fv;
+            if (f2 >= 0.998f) {
+                float s = 0.999f / sqrtf(f2);
+                fu *= s;
+                fv *= s;
+                f2 = fu * fu + fv * fv;
+            }
+            out->fu = fu;
+            out->fv = fv;
+            out->neg_c = 1.0f - f2;
+            out->inv_neg_c = 1.0f / out->neg_c;
+        }
     }
 
     uint8_t n = fg->stop_count;
@@ -407,6 +454,18 @@ static inline uint16_t pack_rgba_to_rgb565(uint32_t rgba, bool swap) {
     return swap ? (uint16_t)((c >> 8) | (c << 8)) : c;
 }
 
+static inline float apply_grad_spread(float t, uint8_t spread) {
+    if (spread == IR_GRAD_SPREAD_REPEAT) {
+        t -= floorf(t);
+    } else if (spread == IR_GRAD_SPREAD_REFLECT) {
+        t -= 2.0f * floorf(t * 0.5f);
+        if (t > 1.0f) t = 2.0f - t;
+    }
+    if (t <= 0.0f) return 0.0f;
+    if (t >= 1.0f) return 1.0f;
+    return t;
+}
+
 static void fill_grad_span(
     uint16_t *row,
     int32_t x0,
@@ -418,20 +477,53 @@ static void fill_grad_span(
     const uint8_t *cm
 ) {
     if (x0 > x1 || cov8 == 0u) return;
-    float t = sg->degenerate ? 1.0f :
-              (((float)x0 + 0.5f - sg->x0) * sg->dx_norm +
-               ((float)y  + 0.5f - sg->y0) * sg->dy_norm);
-    float dt = sg->degenerate ? 0.0f : sg->dx_norm;
-    for (int32_t x = x0; x <= x1; ++x, t += dt) {
-        if (cm && !cm[x]) continue;
-        float tc = (t <= 0.0f) ? 0.0f : ((t >= 1.0f) ? 1.0f : t);
-        uint32_t rgba = sg->lut[(uint32_t)(tc * 255.0f + 0.5f)];
-        uint32_t sa = rgba & 0xFFu;
-        uint8_t eff_a = (cov8 == 255u) ? (uint8_t)sa : (uint8_t)div255_exact(sa * (uint32_t)cov8 + 127u);
-        if (eff_a == 255u) {
-            row[x] = pack_rgba_to_rgb565(rgba, swap);
-        } else if (eff_a > 0u) {
-            row[x] = blend_pixel(row[x], (rgba & 0xFFFFFF00u) | (uint32_t)eff_a, swap);
+    if (!sg->is_radial) {
+        float t = sg->degenerate ? 1.0f :
+                  (((float)x0 + 0.5f - sg->x0) * sg->dx_norm +
+                   ((float)y  + 0.5f - sg->y0) * sg->dy_norm);
+        float dt = sg->degenerate ? 0.0f : sg->dx_norm;
+        for (int32_t x = x0; x <= x1; ++x, t += dt) {
+            if (cm && !cm[x]) continue;
+            float tc = apply_grad_spread(t, sg->spread);
+            uint32_t rgba = sg->lut[(uint32_t)(tc * 255.0f + 0.5f)];
+            uint32_t sa = rgba & 0xFFu;
+            uint8_t eff_a = (cov8 == 255u) ? (uint8_t)sa : (uint8_t)div255_exact(sa * (uint32_t)cov8 + 127u);
+            if (eff_a == 255u) {
+                row[x] = pack_rgba_to_rgb565(rgba, swap);
+            } else if (eff_a > 0u) {
+                row[x] = blend_pixel(row[x], (rgba & 0xFFFFFF00u) | (uint32_t)eff_a, swap);
+            }
+        }
+    } else {
+        float px = (float)x0 + 0.5f - sg->x0;
+        float py = (float)y  + 0.5f - sg->y0;
+        float u = sg->im00 * px + sg->im01 * py;
+        float v = sg->im10 * px + sg->im11 * py;
+        float du_step = sg->im00;
+        float dv_step = sg->im10;
+        for (int32_t x = x0; x <= x1; ++x, u += du_step, v += dv_step) {
+            if (cm && !cm[x]) continue;
+            float t;
+            if (sg->degenerate) {
+                t = 1.0f;
+            } else {
+                float du = u - sg->fu;
+                float dv = v - sg->fv;
+                float a = du * du + dv * dv;
+                float b = sg->fu * du + sg->fv * dv;
+                float disc = b * b + a * sg->neg_c;
+                if (disc < 0.0f) disc = 0.0f;
+                t = (b + sqrtf(disc)) * sg->inv_neg_c;
+            }
+            float tc = apply_grad_spread(t, sg->spread);
+            uint32_t rgba = sg->lut[(uint32_t)(tc * 255.0f + 0.5f)];
+            uint32_t sa = rgba & 0xFFu;
+            uint8_t eff_a = (cov8 == 255u) ? (uint8_t)sa : (uint8_t)div255_exact(sa * (uint32_t)cov8 + 127u);
+            if (eff_a == 255u) {
+                row[x] = pack_rgba_to_rgb565(rgba, swap);
+            } else if (eff_a > 0u) {
+                row[x] = blend_pixel(row[x], (rgba & 0xFFFFFF00u) | (uint32_t)eff_a, swap);
+            }
         }
     }
 }
@@ -2057,18 +2149,27 @@ static bool render_ir_rect_with(
                 fill_grad.active = false;
                 break;
             }
-            case IR_OP_SET_FILL_GRAD: {
+            case IR_OP_SET_FILL_GRAD:
+            case IR_OP_SET_FILL_RADIAL_GRAD: {
                 if (geom_active) geom_clean = false;
-                if (pos + 18u > ir_len) return false;
-                fill_rule = ir_buf[pos++];
-                q16_16_t qg[4];
-                memcpy(qg, ir_buf + pos, 16u); pos += 16u;
+                bool is_rad = (op == IR_OP_SET_FILL_RADIAL_GRAD);
+                size_t hdr_bytes = is_rad ? 34u : 18u;
+                if (pos + hdr_bytes > ir_len) return false;
+                uint8_t flags = ir_buf[pos++];
+                fill_rule = flags & 1u;
+                fill_grad.spread = (flags >> 1) & 3u;
+                fill_grad.is_radial = is_rad;
+                q16_16_t qg[8];
+                memcpy(qg, ir_buf + pos, is_rad ? 32u : 16u);
+                pos += is_rad ? 32u : 16u;
                 uint8_t scnt = ir_buf[pos++];
                 if (scnt < 2u || scnt > IR_MAX_GRAD_STOPS || pos + (size_t)scnt * 8u > ir_len) return false;
-                fill_grad.x0 = qg[0];
-                fill_grad.y0 = qg[1];
-                fill_grad.x1 = qg[2];
-                fill_grad.y1 = qg[3];
+                fill_grad.x0 = qg[0]; fill_grad.y0 = qg[1];
+                fill_grad.x1 = qg[2]; fill_grad.y1 = qg[3];
+                if (is_rad) {
+                    fill_grad.ax = qg[4]; fill_grad.ay = qg[5];
+                    fill_grad.bx = qg[6]; fill_grad.by = qg[7];
+                }
                 fill_grad.stop_count = scnt;
                 for (uint8_t si = 0; si < scnt; ++si) {
                     q16_16_t qoff;
@@ -2528,11 +2629,13 @@ static bool compute_node_bboxes(
                 memcpy(&fill_rgba, ir_buf + pos, 4); pos += 5u;
                 break;
             }
-            case IR_OP_SET_FILL_GRAD: {
-                if (pos + 18u > ir_len) return false;
-                uint8_t scnt = ir_buf[pos + 17u];
-                if (scnt < 2u || scnt > IR_MAX_GRAD_STOPS || pos + 18u + (size_t)scnt * 8u > ir_len) return false;
-                pos += 18u + (size_t)scnt * 8u;
+            case IR_OP_SET_FILL_GRAD:
+            case IR_OP_SET_FILL_RADIAL_GRAD: {
+                size_t hdr = (op == IR_OP_SET_FILL_RADIAL_GRAD) ? 34u : 18u;
+                if (pos + hdr > ir_len) return false;
+                uint8_t scnt = ir_buf[pos + hdr - 1u];
+                if (scnt < 2u || scnt > IR_MAX_GRAD_STOPS || pos + hdr + (size_t)scnt * 8u > ir_len) return false;
+                pos += hdr + (size_t)scnt * 8u;
                 fill_rgba = 0xFFFFFFFFu;
                 break;
             }
