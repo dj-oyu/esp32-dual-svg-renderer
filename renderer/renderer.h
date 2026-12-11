@@ -11,8 +11,9 @@ extern "C" {
 
 #define SVG_RENDER_MAX_EDGES     2048u
 #define SVG_RENDER_MAX_CROSSINGS 256u
-#define SVG_RENDER_MAX_SEGMENTS  2048u
-#define SVG_RENDER_MAX_WIDTH     1024u
+#define SVG_RENDER_MAX_SEGMENTS   2048u
+#define SVG_RENDER_MAX_WIDTH      1024u
+#define SVG_RENDER_MAX_BAND_PATHS 2048u
 
 typedef struct {
     float  x0, y0;
@@ -30,6 +31,13 @@ typedef struct {
     float x0, y0;
     float x1, y1;
 } svg_render_seg_t;
+
+typedef struct {
+    uint32_t start_off;
+    uint32_t end_off;
+    int16_t  y_min;
+    int16_t  y_max;
+} svg_band_path_entry_t;
 
 /* 動的アニメーション用ノード変換・スタイル上書き表（A/B スロットごとに1枚）。
  * node_id はコンパイルごとに 1 から振り直されるため、シーンをまたいで共有しない。 */
@@ -80,6 +88,16 @@ typedef struct {
         uint8_t cov[SVG_RENDER_MAX_WIDTH];
     } SVG_PIE_ALIGN16 aa_row;
     uint8_t SVG_PIE_ALIGN16 aa_alpha[SVG_RENDER_MAX_WIDTH];
+
+    /* Issue #12: バンド描画用パス Y 範囲キャッシュ (band_y == 0 で構築、後続帯でスキップ) */
+    uint32_t                       scene_gen;
+    bool                           band_cache_valid;
+    const uint8_t                 *band_cache_ir;
+    size_t                         band_cache_len;
+    const svg_render_node_table_t *band_cache_nt;
+    uint32_t                       band_cache_gen;
+    size_t                         band_cache_count;
+    svg_band_path_entry_t          band_paths[SVG_RENDER_MAX_BAND_PATHS];
 } svg_renderer_ctx_t;
 
 void svg_renderer_init(svg_renderer_ctx_t *ctx, uint16_t *fb, uint16_t width, uint16_t height);

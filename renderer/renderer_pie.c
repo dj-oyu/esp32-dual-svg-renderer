@@ -565,8 +565,22 @@ void svg_pie_fill_u16(uint16_t *dst, size_t count, uint16_t val) {
     }
 #endif
 
-    for (size_t i = 0u; i < count; ++i) {
-        dst[i] = val;
+    while (count > 0u && (((uintptr_t)dst) & 7u) != 0u) {
+        *dst++ = val;
+        count--;
+    }
+    if (count >= 4u) {
+        uint32_t v32 = ((uint32_t)val << 16) | (uint32_t)val;
+        uint64_t v64 = ((uint64_t)v32 << 32) | (uint64_t)v32;
+        while (count >= 4u) {
+            memcpy(dst, &v64, sizeof(v64));
+            dst += 4;
+            count -= 4u;
+        }
+    }
+    while (count > 0u) {
+        *dst++ = val;
+        count--;
     }
 }
 
