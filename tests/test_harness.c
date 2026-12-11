@@ -10,6 +10,7 @@
 #include "interpreter.h"
 #include "svg_ttf_provider.h"
 #include "renderer.h"
+#include "renderer_pie.h"
 
 /* =========================================================================
  * リンカレベル ゼロヒープ・オラクル (-Wl,--wrap=malloc/calloc/realloc)
@@ -528,6 +529,105 @@ static void test_issue_5_antialias_and_bands(void) {
            mid_on);
 }
 
+static uint16_t ref_blend_rgb565_native(uint16_t dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa) {
+    if (sa == 0u) return dst;
+    if (sa == 255u) {
+        return (uint16_t)((((uint32_t)sr & 0xF8u) << 8) | (((uint32_t)sg & 0xFCu) << 3) | ((uint32_t)sb >> 3));
+    }
+    uint32_t dr = ((dst >> 11) & 0x1Fu) * 255u / 31u;
+    uint32_t dg = ((dst >> 5)  & 0x3Fu) * 255u / 63u;
+    uint32_t db = (dst & 0x1Fu) * 255u / 31u;
+    uint32_t inv = 255u - sa;
+    uint32_t or_ = ((uint32_t)sr * sa + dr * inv + 127u) / 255u;
+    uint32_t og  = ((uint32_t)sg * sa + dg * inv + 127u) / 255u;
+    uint32_t ob  = ((uint32_t)sb * sa + db * inv + 127u) / 255u;
+    return (uint16_t)(((or_ & 0xF8u) << 8) | ((og & 0xFCu) << 3) | (ob >> 3));
+}
+
+static void test_pie_simd_kernels(void) {
+    /* 1. PIE 固定小数点演算 (SAR=11, 16847/8290, 2パスQACC>>8) のビット完全一致検証 */
+    uint32_t prng = 0x12345678u;
+    const uint8_t edge_alphas[] = { 0u, 1u, 2u, 127u, 128u, 253u, 254u, 255u };
+    for (size_t ai = 0; ai < sizeof(edge_alphas); ++ai) {
+        uint8_t sa = edge_alphas[ai];
+        for (uint32_t c = 0; c < 64u; ++c) {
+            uint16_t dst = (uint16_t)(((c & 31u) << 11) | (c << 5) | (c & 31u));
+            uint8_t sr = (uint8_t)(c * 4u);
+            uint8_t sg = (uint8_t)(255u - c * 4u);
+            uint8_t sb = (uint8_t)((c * 7u) & 0xFFu);
+            uint16_t got = svg_pie_blend_pixel_exact_math(dst, sr, sg, sb, sa);
+            uint16_t exp = ref_blend_rgb565_native(dst, sr, sg, sb, sa);
+            assert(got == exp);
+        }
+    }
+    for (size_t i = 0; i < 50000u; ++i) {
+        prng = prng * 1664525u + 1013904223u;
+        uint16_t dst = (uint16_t)(prng >> 16);
+        prng = prng * 1664525u + 1013904223u;
+        uint8_t sr = (uint8_t)(prng >> 24);
+        uint8_t sg = (uint8_t)(prng >> 16);
+        uint8_t sb = (uint8_t)(prng >> 8);
+        uint8_t sa = (uint8_t)(prng & 0xFFu);
+        assert(svg_pie_blend_pixel_exact_math(dst, sr, sg, sb, sa) ==
+               ref_blend_rgb565_native(dst, sr, sg, sb, sa));
+    }
+
+    /* 2. fill / blend_const / blend_alpha: 全アラインメント・短長スパン・swap ON/OFF・ゼロヒープ検証 */
+    static uint16_t SVG_PIE_ALIGN16 dst_buf[128];
+    static uint16_t ref_buf[128];
+    static uint8_t  SVG_PIE_ALIGN16 alpha_buf[128];
+
+    g_forbid_heap = true;
+    for (size_t off = 0; off < 8u; ++off) {
+        for (size_t len = 0; len <= 35u; len += (len < 10u ? 1u : 7u)) {
+            /* fill_u16 */
+            memset(dst_buf, 0xAA, sizeof(dst_buf));
+            svg_pie_fill_u16(dst_buf + off, len, 0x5A3Cu);
+            for (size_t i = 0; i < off; ++i) assert(dst_buf[i] == 0xAAAAu);
+            for (size_t i = 0; i < len; ++i) assert(dst_buf[off + i] == 0x5A3Cu);
+            assert(dst_buf[off + len] == 0xAAAAu);
+
+            /* blend_const_rgb565 & blend_alpha_rgb565 (native & swap) */
+            for (int sw = 0; sw < 2; ++sw) {
+                bool swap = (sw != 0);
+                for (size_t i = 0; i < 128u; ++i) {
+                    dst_buf[i] = (uint16_t)((i * 7919u + off * 131u) & 0xFFFFu);
+                    ref_buf[i] = dst_buf[i];
+                    alpha_buf[i] = (i % 9u == 0u) ? 0u : ((i % 9u == 1u) ? 255u : (uint8_t)((i * 37u) & 0xFFu));
+                }
+                uint32_t rgba = 0x38BDF89Au;
+                svg_pie_blend_const_rgb565(dst_buf + off, len, rgba, swap);
+                for (size_t i = 0; i < len; ++i) {
+                    uint16_t d = ref_buf[off + i];
+                    if (swap) d = (uint16_t)((d >> 8) | (d << 8));
+                    uint16_t e = ref_blend_rgb565_native(d, 0x38u, 0xBDu, 0xF8u, 0x9Au);
+                    if (swap) e = (uint16_t)((e >> 8) | (e << 8));
+                    assert(dst_buf[off + i] == e);
+                }
+
+                /* blend_alpha with both aligned and unaligned alpha offsets */
+                size_t aoff = (off + 3u) & 7u;
+                for (size_t i = 0; i < 128u; ++i) {
+                    dst_buf[i] = (uint16_t)((i * 4253u + 17u) & 0xFFFFu);
+                    ref_buf[i] = dst_buf[i];
+                }
+                svg_pie_blend_alpha_rgb565(dst_buf + off, alpha_buf + aoff, len, 0xEF444400u, swap);
+                for (size_t i = 0; i < len; ++i) {
+                    uint16_t d = ref_buf[off + i];
+                    uint8_t a = alpha_buf[aoff + i];
+                    if (swap) d = (uint16_t)((d >> 8) | (d << 8));
+                    uint16_t e = ref_blend_rgb565_native(d, 0xEFu, 0x44u, 0x44u, a);
+                    if (swap) e = (uint16_t)((e >> 8) | (e << 8));
+                    assert(dst_buf[off + i] == e);
+                }
+            }
+        }
+    }
+    g_forbid_heap = false;
+
+    printf("[PASS] 8. ESP32-S3 PIE SIMD kernels (exact fixed-point math, alignment, swap & zero-heap) verified.\n");
+}
+
 int main(void) {
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
@@ -537,6 +637,7 @@ int main(void) {
     test_malformed_ir_invariants();
     test_issues_2_3_4_regressions();
     test_issue_5_antialias_and_bands();
+    test_pie_simd_kernels();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }
