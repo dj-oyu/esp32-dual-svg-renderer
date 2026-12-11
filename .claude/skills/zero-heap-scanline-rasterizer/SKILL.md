@@ -25,5 +25,12 @@ description: ゼロヒープ・省スタック(<1KB)制約下でバイナリIR�
 6. **RGB565 アルファ合成の高速パス:**
    - `alpha == 0` はスキップ、`alpha == 255` はブレンド演算をバイパスして直書き、`1..254` のみ RGB565↔RGB888 ブレンドを実行する。
 
+7. **解析的面積被覆 AA と距離フェザリング AA (Issue #5, ON/OFF 切替):**
+   - `svg_renderer_set_antialias(ctx, true)` 時は `svg_renderer_ctx_t` 内の1行分静的スクラッチ `aa_row`（約4.1KB, ゼロヒープ）を使用する。
+   - **Fill AA:** `mu_ttf` / Raph Levien `font-rs` 方式の解析的台形面積配分を1スキャンライン単位で実行し、Non-Zero / Even-Odd ともに256階調の滑らかな被覆率を得る（4xスーパーサンプリングより高速かつ水平近傍の階段状アーティファクトがない）。
+   - **Stroke AA:** スキャンラインごとに全線分の最大被覆率（1px距離フェザリング）を `aa_row.cov[]` へ集約してから1回だけブレンドすることで、半透明ストロークのジョイント二重合成を構造的に防止する。
+8. **帯（バンド）描画・ストライド・RGB565バイトスワップ:**
+   - `svg_renderer_render_ir_band()` / `svg_renderer_render_active_band()` は `[band_y, band_y + band_h)` のみを描画し、CoreS3 の `320×10` 帯転送等でもフルフレーム描画とビット単位で完全一致する（AA ON/OFF 双方）。`svg_renderer_set_byte_swap()` で SPI LCD 向け Big-Endian RGB565 を出力できる。
+
 ## 検証オラクル
 - `make test` が `-Wl,--wrap=malloc/calloc/realloc` 下でアボートせず、全5スイートおよび異常IR途中切断ファズテストを通過すること。

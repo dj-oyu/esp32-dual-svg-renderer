@@ -25,5 +25,13 @@ description: SVG XML・プリミティブ・transform・全pathコマンド(A/Q/
 5. **Q16.16 オーバーフロー防止:**
    - 座標出力時は必ず `[-32767.0f, +32767.0f]` にクランプしてから `FLOAT_TO_Q16_16` へ変換する。
 
+6. **非描画コンテナと不可視要素の隔離 (Issue #2):**
+   - `<defs>`, `<clipPath>`, `<mask>`, `<pattern>`, `<marker>`, `<symbol>`, `<style>`, `<title>`, `<desc>`, `<metadata>` は子要素を含め閉じタグまでスキップし、`display="none"` / `visibility="hidden"` 要素はIR出力を抑止する。
+7. **`url(#id)` グラデーション解決とフォールバック (Issue #3):**
+   - 本文パース前に全 `<linearGradient>` / `<radialGradient>` の `<stop stop-color stop-opacity>` を事前走査して代表色テーブルを構築する（後方 `<defs>` 参照にも対応）。`url(#none) red` のようなフォールバック色が併記されていればそれを優先し、未定義時に黒へ潰さない。
+8. **`<text>` / `<tspan>` の輪郭パス展開 (Issue #4, 公理1厳守):**
+   - `svg_glyph_sink_t` / `svg_glyph_provider_fn` コールバック経由で UTF-8 符号点と `font-size` を輪郭パスへ変換し、`sink == NULL` の計測パスで `text-anchor="start|middle|end"` を解決する。
+   - 付属の `svg_ttf_provider.h/.c` は `guition-jc4880p443c` の `mu_ttf` 設計にならい、フラッシュ上の TrueType (`cmap` format 4 + `glyf`) をゼロヒープで直接走査して輪郭を供給する。
+
 ## 検証オラクル
 - `make test` のテスト3（Arc `A`・Quad `Q`・Even-Odd）およびテスト4（`id="needle"`・`id="status_dot"` 検索と1.5KB未満IR出力）がパスすること。

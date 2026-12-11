@@ -12,11 +12,11 @@ description: StackChan (CoreS3 / ESP32-S3) と Guition (JC4880P443C / ESP32-P4) 
 
 ## 圧縮ドメイン知識と不変条件
 1. **フレーム構造 (公理6):**
-   - `[ir_packet_header_t (16B: magic="SVG2", ver=2, type, flags, payload_len, crc32)] + [payload (0..65536B)]` を `ir_cobs_encode()` でエンコードし、末尾 `0x00` をフレーム区切りとして送出する。
-   - 受信側は `0x00` を検出するまでリング/ラインバッファへ蓄積し、`svg_renderer_apply_cobs_frame()` へ渡す。フレーム途中の欠損やノイズは CRC32 不一致で確実に弾かれる。
+   - `[ir_packet_header_t (16B: magic="SVG2", ver=3 (ヘッダ+ペイロード全体CRC32), type, flags, payload_len, crc32)] + [payload (0..65536B)]` を `ir_cobs_encode()` でエンコードし、末尾 `0x00` をフレーム区切りとして送出する。
+   - 受信側はゼロヒープ・バイトストリーム受信器 `ir_cobs_rx_feed()` に UART/SPI/USB-CDC の任意チャンクを投入し、確定フレームごとに `svg_renderer_apply_cobs_frame()` へ渡す。過大フレームによるバッファ溢れ時は次の `0x00` デリミタまで自動破棄して再同期する。
 2. **A/B ダブルバッファ遷移則 (公理4):**
    - `IR_PKT_SCENE_FULL` は常に裏スロット `1 - active_slot` へ書き込み、`pending_swap = true` を立てる（現在描画中の表スロットは一切変更しない）。
-   - `IR_PKT_FRAME_COMMIT` は `commit_requested` を立てるだけ。`active_slot` の切替は `svg_renderer_render_active()` 冒頭（ロック下）でのみ行う。描画中のスロットが裏に回って上書きされる競合（v2で Quint が4手の反例を発見）を構造的に排除するため。
+   - `IR_PKT_FRAME_COMMIT` は `commit_requested` を立てるだけ。`active_slot` の切替は `svg_renderer_render_active()` 冒頭（帯描画 `svg_renderer_render_active_band()` では `band_y == 0` のみ、ロック下）でのみ行う。描画中のスロットが裏に回って上書きされる競合（v2で Quint が4手の反例を発見）を構造的に排除するため。
    - 切替前に新しい `SCENE_FULL` が来たら、予約済み COMMIT は取り消す（最新優先のフレームドロップ）。
    - XFORM/STYLE は「最新シーン」宛て（未表示の新シーンがあれば裏、なければ表）のスロット別上書き表へ入る。COMMIT 前に新シーンのアニメ初期値を先送りしてよい。
    - 正本は `spec/renderer_protocol.qnt`。遷移則を変えるときはモデルを先に直して `make spec`。
