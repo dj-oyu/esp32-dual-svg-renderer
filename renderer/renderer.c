@@ -1,4 +1,5 @@
 #include "renderer.h"
+#include "renderer_pie.h"
 #include <string.h>
 #include <math.h>
 
@@ -227,7 +228,6 @@ static void rasterize_fill_aa(
 
     uint32_t base_a = fill_rgba & 0xFFu;
     uint32_t rgb_only = fill_rgba & 0xFFFFFF00u;
-    uint16_t solid565 = encode_pixel(rgba8888_to_rgb565(fill_rgba), rt->swap);
     float *area = ctx->aa_row.area;
     int32_t w = (int32_t)ctx->width;
     float wf = (float)w;
@@ -303,7 +303,10 @@ static void rasterize_fill_aa(
         }
 
         uint16_t *row = rt->fb + (size_t)(y - (int32_t)rt->band_y) * (size_t)rt->stride_px;
+        uint8_t *alpha_row = ctx->aa_alpha;
         float acc = 0.0f;
+        int32_t dirty_x0 = w;
+        int32_t dirty_x1 = -1;
         for (int32_t x = 0; x < w; ++x) {
             acc += area[x];
             float cov;
@@ -315,15 +318,26 @@ static void rasterize_fill_aa(
                 float aw = fabsf(acc);
                 cov = (aw > 1.0f) ? 1.0f : aw;
             }
-            if (cov <= (0.5f / 255.0f)) continue;
-            uint32_t cov8 = (uint32_t)(cov * 255.0f + 0.5f);
-            if (cov8 > 255u) cov8 = 255u;
-            uint32_t eff_a = (base_a * cov8 + 127u) / 255u;
-            if (eff_a == 255u) {
-                row[x] = solid565;
-            } else if (eff_a > 0u) {
-                row[x] = blend_pixel(row[x], rgb_only | eff_a, rt->swap);
+            uint8_t eff_a = 0u;
+            if (cov > (0.5f / 255.0f)) {
+                uint32_t cov8 = (uint32_t)(cov * 255.0f + 0.5f);
+                if (cov8 > 255u) cov8 = 255u;
+                eff_a = (uint8_t)((base_a * cov8 + 127u) / 255u);
+                if (eff_a > 0u) {
+                    if (x < dirty_x0) dirty_x0 = x;
+                    dirty_x1 = x;
+                }
             }
+            alpha_row[x] = eff_a;
+        }
+        if (dirty_x1 >= dirty_x0) {
+            svg_pie_blend_alpha_rgb565(
+                row + dirty_x0,
+                alpha_row + dirty_x0,
+                (size_t)(dirty_x1 - dirty_x0 + 1),
+                rgb_only,
+                rt->swap
+            );
         }
     }
 }
@@ -392,14 +406,11 @@ static void rasterize_fill(
             if (x1 >= (int32_t)ctx->width) x1 = (int32_t)ctx->width - 1;
             if (x0 > x1) continue;
 
+            size_t span_len = (size_t)(x1 - x0 + 1);
             if (opaque) {
-                for (int32_t x = x0; x <= x1; ++x) {
-                    row[x] = solid565;
-                }
+                svg_pie_fill_u16(row + x0, span_len, solid565);
             } else {
-                for (int32_t x = x0; x <= x1; ++x) {
-                    row[x] = blend_pixel(row[x], fill_rgba, rt->swap);
-                }
+                svg_pie_blend_const_rgb565(row + x0, span_len, fill_rgba, rt->swap);
             }
         }
     }
@@ -444,7 +455,6 @@ static void rasterize_stroke_aa(
     if (y_start > y_end) return;
 
     uint32_t rgb_only = stroke_rgba & 0xFFFFFF00u;
-    uint16_t solid565 = encode_pixel(rgba8888_to_rgb565(stroke_rgba), rt->swap);
     uint8_t *cov_row = ctx->aa_row.cov;
     int32_t w = (int32_t)ctx->width;
 
@@ -509,15 +519,16 @@ static void rasterize_stroke_aa(
 
         if (!touched) continue;
         uint16_t *row = rt->fb + (size_t)(y - (int32_t)rt->band_y) * (size_t)rt->stride_px;
-        for (int32_t x = dirty_x0; x <= dirty_x1; ++x) {
-            uint32_t c = cov_row[x];
-            if (c == 0u) continue;
-            uint32_t eff_a = (base_a * c + 127u) / 255u;
-            if (eff_a == 255u) {
-                row[x] = solid565;
-            } else if (eff_a > 0u) {
-                row[x] = blend_pixel(row[x], rgb_only | eff_a, rt->swap);
+        size_t span_len = (size_t)(dirty_x1 - dirty_x0 + 1);
+        if (base_a == 255u) {
+            svg_pie_blend_alpha_rgb565(row + dirty_x0, cov_row + dirty_x0, span_len, rgb_only, rt->swap);
+        } else {
+            uint8_t *alpha_row = ctx->aa_alpha;
+            for (int32_t x = dirty_x0; x <= dirty_x1; ++x) {
+                uint32_t c = cov_row[x];
+                alpha_row[x] = (c == 0u) ? 0u : (uint8_t)((base_a * c + 127u) / 255u);
             }
+            svg_pie_blend_alpha_rgb565(row + dirty_x0, alpha_row + dirty_x0, span_len, rgb_only, rt->swap);
         }
     }
 }
@@ -762,10 +773,12 @@ static bool render_ir_band_with(
 
     /* バンドバッファクリア */
     uint16_t enc_clear = encode_pixel(clear_color, rt.swap);
-    for (uint16_t r = 0; r < eff_band_h; ++r) {
-        uint16_t *row = band_fb + (size_t)r * (size_t)stride_px;
-        for (uint16_t x = 0; x < ctx->width; ++x) {
-            row[x] = enc_clear;
+    if (stride_px == ctx->width) {
+        svg_pie_fill_u16(band_fb, (size_t)eff_band_h * (size_t)ctx->width, enc_clear);
+    } else {
+        for (uint16_t r = 0; r < eff_band_h; ++r) {
+            uint16_t *row = band_fb + (size_t)r * (size_t)stride_px;
+            svg_pie_fill_u16(row, ctx->width, enc_clear);
         }
     }
 

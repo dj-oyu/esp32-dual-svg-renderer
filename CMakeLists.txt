@@ -6,6 +6,7 @@ set(COMPONENT_SRCS
     "interpreter/interpreter.c"
     "interpreter/svg_ttf_provider.c"
     "renderer/renderer.c"
+    "renderer/renderer_pie.c"
 )
 
 set(COMPONENT_INCLUDE_DIRS

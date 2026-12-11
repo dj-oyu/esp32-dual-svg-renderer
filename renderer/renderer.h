@@ -3,6 +3,7 @@
 
 #include "ir_spec.h"
 #include "ir_framing.h"
+#include "renderer_pie.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -75,7 +76,8 @@ typedef struct {
     union {
         float   area[SVG_RENDER_MAX_WIDTH + 2u];
         uint8_t cov[SVG_RENDER_MAX_WIDTH];
-    } aa_row;
+    } SVG_PIE_ALIGN16 aa_row;
+    uint8_t SVG_PIE_ALIGN16 aa_alpha[SVG_RENDER_MAX_WIDTH];
 } svg_renderer_ctx_t;
 
 void svg_renderer_init(svg_renderer_ctx_t *ctx, uint16_t *fb, uint16_t width, uint16_t height);
