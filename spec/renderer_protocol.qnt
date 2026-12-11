@@ -42,6 +42,9 @@ module renderer_protocol {
   var renderSlot: int
   var renderScene: int               // slot content snapshot at renderBegin
   var tornRead: bool                 // a slot was overwritten while the renderer read it
+  var hasRendered: bool              // Issue #10: at least one frame has been rendered
+  var prevRenderedScene: int         // Issue #10: scene id of the previous completed render
+  var renderIsFull: bool             // Issue #10: whether the current render is a full-screen redraw
 
   def back = 1 - active
   def displayed = slots.get(active)
@@ -59,10 +62,14 @@ module renderer_protocol {
     renderSlot' = 0,
     renderScene' = 0,
     tornRead' = false,
+    hasRendered' = false,
+    prevRenderedScene' = 0,
+    renderIsFull' = true,
   }
 
   action keepRender = all {
     rendering' = rendering, renderSlot' = renderSlot, renderScene' = renderScene,
+    hasRendered' = hasRendered, prevRenderedScene' = prevRenderedScene, renderIsFull' = renderIsFull,
   }
 
   // ---------------- packets (each atomic under the lock) ----------------
@@ -118,6 +125,9 @@ module renderer_protocol {
       rendering' = true,
       renderSlot' = a,
       renderScene' = slots.get(a),
+      renderIsFull' = (not(hasRendered) or slots.get(a) != prevRenderedScene),
+      hasRendered' = hasRendered,
+      prevRenderedScene' = prevRenderedScene,
     },
     slots' = slots, ovr' = ovr, sent' = sent, committed' = committed, tornRead' = tornRead,
   }
@@ -127,6 +137,7 @@ module renderer_protocol {
     rendering,
     rendering' = false,
     renderSlot' = renderSlot, renderScene' = renderScene,
+    hasRendered' = true, prevRenderedScene' = renderScene, renderIsFull' = renderIsFull,
     active' = active, pending' = pending, requested' = requested, slots' = slots,
     ovr' = ovr, sent' = sent, committed' = committed, tornRead' = tornRead,
   }
@@ -165,8 +176,14 @@ module renderer_protocol {
   val slotOverridesMatch = SLOTS.forall(s =>
     NODES.forall(n => val o = ovr.get(s).get(n)  o == 0 or o == slots.get(s)))
 
+  /// Issue #10: right after a scene switch (or on the very first frame),
+  /// render_changes MUST perform a full-screen redraw.
+  val sceneSwitchIsFullRedraw = rendering implies
+    ((not(hasRendered) or renderScene != prevRenderedScene) implies renderIsFull)
+
   val safety = displayedIsCommitted and pendingHoldsLatest and requestedImpliesPending
     and idleShowsLatest and noTornRead and renderOverridesMatch and slotOverridesMatch
+    and sceneSwitchIsFullRedraw
 
   // ================= Witnesses (expected to be violated: proves reachability) =================
 

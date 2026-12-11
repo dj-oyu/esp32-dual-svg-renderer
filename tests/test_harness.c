@@ -1023,6 +1023,137 @@ static void test_issues_17_18_dasharray_and_use(void) {
     printf("[PASS] 13. Issues #17/#18 (stroke-dasharray/dashoffset, <use> IR equivalence, dynamic id & cycle guard) verified.\n");
 }
 
+static void test_issue_10_dirty_rect_changes(void) {
+    svg_interpreter_ctx_t interp_a, interp_b;
+    static uint8_t ir_a[8192], ir_b[8192];
+    static uint8_t slot_inc_a[8192], slot_inc_b[8192];
+    static uint8_t slot_ref_a[8192], slot_ref_b[8192];
+    static uint8_t pkt[8400];
+    static uint16_t fb_inc[320 * 240];
+    static uint16_t fb_ref[320 * 240];
+    static svg_renderer_ctx_t rend_inc, rend_ref;
+
+    const char *scene_a =
+        "<svg viewBox=\"0 0 320 240\">"
+        "  <rect width=\"320\" height=\"240\" fill=\"#112233\"/>"
+        "  <rect x=\"40\" y=\"40\" width=\"240\" height=\"160\" fill=\"#223344\" fill-opacity=\"0.5\"/>"
+        "  <g id=\"dot\"><circle cx=\"160\" cy=\"120\" r=\"10\" fill=\"#FF4444\" stroke=\"#FFFFFF\" stroke-width=\"2\"/></g>"
+        "  <g id=\"arm\"><path d=\"M160 120 L200 120\" fill=\"none\" stroke=\"#00FF88\" stroke-width=\"5\"/></g>"
+        "</svg>";
+    const char *scene_b =
+        "<svg viewBox=\"0 0 320 240\">"
+        "  <rect width=\"320\" height=\"240\" fill=\"#201020\"/>"
+        "  <g id=\"box\"><rect x=\"120\" y=\"80\" width=\"80\" height=\"80\" fill=\"#38BDF8\" stroke=\"#FDE047\" stroke-width=\"3\"/></g>"
+        "</svg>";
+
+    svg_interpreter_init(&interp_a, ir_a, sizeof(ir_a));
+    svg_interpreter_init(&interp_b, ir_b, sizeof(ir_b));
+    assert(svg_interpreter_compile_svg(&interp_a, scene_a, strlen(scene_a)));
+    assert(svg_interpreter_compile_svg(&interp_b, scene_b, strlen(scene_b)));
+    uint16_t dot_id = svg_interpreter_find_node_id(&interp_a, "dot");
+    uint16_t arm_id = svg_interpreter_find_node_id(&interp_a, "arm");
+    uint16_t box_id = svg_interpreter_find_node_id(&interp_b, "box");
+    assert(dot_id > 0 && arm_id > 0 && box_id > 0);
+
+    for (int aa = 0; aa < 2; ++aa) {
+        svg_renderer_init(&rend_inc, fb_inc, 320, 240);
+        svg_renderer_init(&rend_ref, fb_ref, 320, 240);
+        svg_renderer_set_antialias(&rend_inc, aa != 0);
+        svg_renderer_set_antialias(&rend_ref, aa != 0);
+        svg_renderer_attach_ir_buffers(&rend_inc, slot_inc_a, slot_inc_b, sizeof(slot_inc_a));
+        svg_renderer_attach_ir_buffers(&rend_ref, slot_ref_a, slot_ref_b, sizeof(slot_ref_a));
+
+        uint32_t seq = 1;
+        size_t plen = ir_packet_pack(pkt, sizeof(pkt), IR_PKT_SCENE_FULL, seq++, ir_a, interp_a.out_len);
+        assert(plen > 0 && svg_renderer_apply_packet(&rend_inc, pkt, plen) && svg_renderer_apply_packet(&rend_ref, pkt, plen));
+        plen = ir_packet_pack(pkt, sizeof(pkt), IR_PKT_FRAME_COMMIT, seq++, NULL, 0);
+        assert(plen > 0 && svg_renderer_apply_packet(&rend_inc, pkt, plen) && svg_renderer_apply_packet(&rend_ref, pkt, plen));
+
+        /* 初回描画は必ず全画面 */
+        svg_rect_t chg = {0, 0, 0, 0};
+        g_forbid_heap = true;
+        assert(svg_renderer_render_changes(&rend_inc, 0x0000u, &chg));
+        assert(svg_renderer_render_active(&rend_ref, 0x0000u));
+        g_forbid_heap = false;
+        assert(chg.x == 0 && chg.y == 0 && chg.w == 320 && chg.h == 240);
+        assert(memcmp(fb_inc, fb_ref, sizeof(fb_inc)) == 0);
+
+        /* 変化なしなら w == 0, h == 0 */
+        g_forbid_heap = true;
+        assert(svg_renderer_render_changes(&rend_inc, 0x0000u, &chg));
+        g_forbid_heap = false;
+        assert(chg.w == 0 && chg.h == 0);
+
+        /* 乱数で移動・回転・スタイル変更・シーン切替を40ステップ検証 */
+        uint32_t rng = 0xC0FFEE01u ^ (uint32_t)aa;
+        int cur_scene = 0; /* 0: A, 1: B */
+        size_t partial_hits = 0;
+        for (int step = 0; step < 40; ++step) {
+            rng = rng * 1664525u + 1013904223u;
+            uint32_t action = (rng >> 24) % 5u;
+            bool expect_full = false;
+
+            if (action == 4u) {
+                cur_scene ^= 1;
+                const uint8_t *sir = (cur_scene == 0) ? ir_a : ir_b;
+                size_t slen = (cur_scene == 0) ? interp_a.out_len : interp_b.out_len;
+                plen = ir_packet_pack(pkt, sizeof(pkt), IR_PKT_SCENE_FULL, seq++, sir, slen);
+                assert(plen > 0 && svg_renderer_apply_packet(&rend_inc, pkt, plen) && svg_renderer_apply_packet(&rend_ref, pkt, plen));
+                plen = ir_packet_pack(pkt, sizeof(pkt), IR_PKT_FRAME_COMMIT, seq++, NULL, 0);
+                assert(plen > 0 && svg_renderer_apply_packet(&rend_inc, pkt, plen) && svg_renderer_apply_packet(&rend_ref, pkt, plen));
+                expect_full = true;
+            } else if (action <= 1u) {
+                /* 平行移動または回転 */
+                uint16_t nid = (cur_scene == 0) ? ((action == 0u) ? dot_id : arm_id) : box_id;
+                rng = rng * 1664525u + 1013904223u;
+                float tx = (float)((int32_t)(rng & 127u) - 64);
+                float ty = (float)((int32_t)((rng >> 8) & 127u) - 64);
+                float ang = (action == 1u) ? ((float)((rng >> 16) & 255u) * 0.02454369f) : 0.0f;
+                float ca = cosf(ang), sa = sinf(ang);
+                ir_node_xform_payload_t xf;
+                xf.node_id = nid;
+                xf.reserved = 0;
+                xf.transform.a  = FLOAT_TO_Q16_16(ca);
+                xf.transform.b  = FLOAT_TO_Q16_16(sa);
+                xf.transform.c  = FLOAT_TO_Q16_16(-sa);
+                xf.transform.d  = FLOAT_TO_Q16_16(ca);
+                xf.transform.tx = FLOAT_TO_Q16_16(tx + 160.0f * (1.0f - ca) + 120.0f * sa);
+                xf.transform.ty = FLOAT_TO_Q16_16(ty + 120.0f * (1.0f - ca) - 160.0f * sa);
+                plen = ir_packet_pack(pkt, sizeof(pkt), IR_PKT_NODE_XFORM, seq++, (const uint8_t *)&xf, sizeof(xf));
+                assert(plen > 0 && svg_renderer_apply_packet(&rend_inc, pkt, plen) && svg_renderer_apply_packet(&rend_ref, pkt, plen));
+            } else if (action == 2u) {
+                /* スタイル（色・線幅）変更 */
+                uint16_t nid = (cur_scene == 0) ? dot_id : box_id;
+                rng = rng * 1664525u + 1013904223u;
+                ir_node_style_payload_t st;
+                st.node_id = nid;
+                st.mask = IR_STYLE_MASK_FILL | IR_STYLE_MASK_STROKE | IR_STYLE_MASK_STROKE_WIDTH;
+                st.fill_rgba = (rng & 0xFFFFFF00u) | 0xC0u;
+                st.stroke_rgba = ((~rng) & 0xFFFFFF00u) | 0xFFu;
+                st.stroke_width = FLOAT_TO_Q16_16((float)(1u + (rng & 7u)));
+                plen = ir_packet_pack(pkt, sizeof(pkt), IR_PKT_NODE_STYLE, seq++, (const uint8_t *)&st, sizeof(st));
+                assert(plen > 0 && svg_renderer_apply_packet(&rend_inc, pkt, plen) && svg_renderer_apply_packet(&rend_ref, pkt, plen));
+            }
+
+            g_forbid_heap = true;
+            assert(svg_renderer_render_changes(&rend_inc, 0x0000u, &chg));
+            assert(svg_renderer_render_active(&rend_ref, 0x0000u));
+            g_forbid_heap = false;
+
+            if (expect_full) {
+                assert(chg.x == 0 && chg.y == 0 && chg.w == 320 && chg.h == 240);
+            } else if (action <= 2u && chg.w > 0 && chg.h > 0 &&
+                       ((uint32_t)chg.w * (uint32_t)chg.h < 320u * 240u)) {
+                partial_hits++;
+            }
+            assert(memcmp(fb_inc, fb_ref, sizeof(fb_inc)) == 0);
+        }
+        assert(partial_hits > 10u);
+    }
+
+    printf("[PASS] 14. Issue #10 svg_renderer_render_changes (dirty-rect bit-exactness, random xform/style/scene switch & zero-heap) verified.\n");
+}
+
 int main(void) {
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
@@ -1038,6 +1169,7 @@ int main(void) {
     test_issues_7_8_9_13_renderer_optimizations();
     test_issues_11_12_bg_skip_and_band_cache();
     test_issues_17_18_dasharray_and_use();
+    test_issue_10_dirty_rect_changes();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }
