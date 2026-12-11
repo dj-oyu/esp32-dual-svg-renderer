@@ -8,6 +8,7 @@
 #include "ir_spec.h"
 #include "ir_framing.h"
 #include "interpreter.h"
+#include "svg_ttf_provider.h"
 #include "renderer.h"
 
 /* =========================================================================
@@ -332,6 +333,201 @@ static void test_malformed_ir_invariants(void) {
     printf("[PASS] 5. Adversarial/truncated/overflow IR safety invariants verified.\n");
 }
 
+
+/* テスト用グリフプロバイダ: 任意文字を矩形輪郭 + 固定送り幅で供給 (Issue #4 検証用) */
+static bool test_box_glyph_provider(
+    uint32_t codepoint,
+    float font_size,
+    const svg_glyph_sink_t *sink,
+    void *sink_ctx,
+    float *out_advance,
+    void *user_arg
+) {
+    int *call_count = (int *)user_arg;
+    if (call_count && sink != NULL) (*call_count)++;
+    if (out_advance) *out_advance = font_size * 0.6f;
+    if (!sink || codepoint == ' ') return true;
+    float w = font_size * 0.45f;
+    float h = font_size * 0.75f;
+    float x0 = font_size * 0.05f;
+    /* SVG 座標系: ベースライン y=0、文字本体は y in [-h, 0] */
+    if (!sink->move_to(sink_ctx, x0, -h)) return false;
+    if (!sink->line_to(sink_ctx, x0 + w, -h)) return false;
+    if (!sink->line_to(sink_ctx, x0 + w, 0.0f)) return false;
+    if (!sink->line_to(sink_ctx, x0, 0.0f)) return false;
+    return sink->close_path(sink_ctx);
+}
+
+static size_t count_non_bg(const uint16_t *fb, size_t n, uint16_t bg) {
+    size_t c = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (fb[i] != bg) c++;
+    }
+    return c;
+}
+
+static void test_issues_2_3_4_regressions(void) {
+    svg_interpreter_ctx_t interp;
+
+    /* Issue #2: <defs> / <clipPath> / <symbol> / display="none" 内の図形は描かれない */
+    const char *svg_defs =
+        "<svg viewBox=\"0 0 320 240\">"
+        "  <defs><rect id=\"a\" x=\"100\" y=\"50\" width=\"100\" height=\"100\" fill=\"blue\"/></defs>"
+        "  <clipPath id=\"c\"><rect x=\"10\" y=\"10\" width=\"100\" height=\"100\"/></clipPath>"
+        "  <mask id=\"m\"><circle cx=\"50\" cy=\"50\" r=\"40\" fill=\"white\"/></mask>"
+        "  <symbol id=\"s\"><rect x=\"0\" y=\"0\" width=\"80\" height=\"80\" fill=\"green\"/></symbol>"
+        "  <rect x=\"20\" y=\"20\" width=\"50\" height=\"50\" fill=\"red\" display=\"none\"/>"
+        "  <rect x=\"20\" y=\"20\" width=\"50\" height=\"50\" fill=\"red\" visibility=\"hidden\"/>"
+        "</svg>";
+    svg_interpreter_init(&interp, g_ir_buf, sizeof(g_ir_buf));
+    assert(svg_interpreter_compile_svg(&interp, svg_defs, strlen(svg_defs)));
+    svg_renderer_init(&g_rend, g_fb_320, 320, 240);
+    g_forbid_heap = true;
+    assert(svg_renderer_render_ir(&g_rend, g_ir_buf, interp.out_len, 0xFFFFu));
+    g_forbid_heap = false;
+    assert(count_non_bg(g_fb_320, 320u * 240u, 0xFFFFu) == 0u);
+
+    /* Issue #3: url(#g) グラデーション代表色解決 + url(#none) フォールバック色 + 後方 <defs> */
+    const char *svg_grad =
+        "<svg viewBox=\"0 0 320 240\">"
+        "  <defs>"
+        "    <linearGradient id=\"g\">"
+        "      <stop offset=\"0\" stop-color=\"red\"/>"
+        "      <stop offset=\"1\" stop-color=\"yellow\"/>"
+        "    </linearGradient>"
+        "  </defs>"
+        "  <rect x=\"10\" y=\"20\" width=\"80\" height=\"80\" fill=\"url(#g)\"/>"
+        "  <rect x=\"110\" y=\"20\" width=\"80\" height=\"80\" fill=\"url(#none) red\"/>"
+        "  <rect x=\"210\" y=\"20\" width=\"80\" height=\"80\" fill=\"url(#late)\"/>"
+        "  <defs>"
+        "    <radialGradient id=\"late\"><stop offset=\"0\" stop-color=\"#00FF00\"/></radialGradient>"
+        "  </defs>"
+        "</svg>";
+    svg_interpreter_init(&interp, g_ir_buf, sizeof(g_ir_buf));
+    assert(svg_interpreter_compile_svg(&interp, svg_grad, strlen(svg_grad)));
+    svg_renderer_init(&g_rend, g_fb_320, 320, 240);
+    g_forbid_heap = true;
+    assert(svg_renderer_render_ir(&g_rend, g_ir_buf, interp.out_len, 0xFFFFu));
+    g_forbid_heap = false;
+
+    uint8_t r, g, b;
+    /* url(#g): red(255,0,0) + yellow(255,255,0) -> orange (~255,127,0), NOT black */
+    rgb565_to_rgb888(g_fb_320[60 * 320 + 50], &r, &g, &b);
+    assert(r > 220 && g > 90 && g < 170 && b < 20);
+    /* url(#none) red -> red */
+    rgb565_to_rgb888(g_fb_320[60 * 320 + 150], &r, &g, &b);
+    assert(r > 220 && g < 20 && b < 20);
+    /* forward-referenced url(#late) -> green */
+    rgb565_to_rgb888(g_fb_320[60 * 320 + 250], &r, &g, &b);
+    assert(g > 220 && r < 20 && b < 20);
+
+    /* Issue #4: <text>, <tspan>, text-anchor="middle", UTF-8 (330Ω) */
+    const char *svg_text =
+        "<svg viewBox=\"0 0 320 240\">"
+        "  <text x=\"20\" y=\"120\" font-size=\"40\" fill=\"black\">GND</text>"
+        "  <text x=\"160\" y=\"200\" font-size=\"30\" text-anchor=\"middle\" fill=\"#0000FF\">330<tspan>\xCE\xA9</tspan></text>"
+        "</svg>";
+    int glyph_calls = 0;
+    svg_interpreter_init(&interp, g_ir_buf, sizeof(g_ir_buf));
+    svg_interpreter_set_glyph_provider(&interp, test_box_glyph_provider, &glyph_calls);
+    assert(svg_interpreter_compile_svg(&interp, svg_text, strlen(svg_text)));
+    assert(glyph_calls == 7); /* G,N,D,3,3,0,Ω */
+
+    svg_renderer_init(&g_rend, g_fb_320, 320, 240);
+    g_forbid_heap = true;
+    assert(svg_renderer_render_ir(&g_rend, g_ir_buf, interp.out_len, 0xFFFFu));
+    g_forbid_heap = false;
+    assert(count_non_bg(g_fb_320, 320u * 240u, 0xFFFFu) > 500u);
+    /* text-anchor="middle" at x=160: 中央付近 (160, 188) が青で描画される */
+    rgb565_to_rgb888(g_fb_320[188 * 320 + 160], &r, &g, &b);
+    assert(b > 200 && r < 30);
+
+    /* svg_ttf_open の破損データ拒否とゼロヒープ性 */
+    svg_ttf_font_t bad_font;
+    uint8_t junk[16] = {0};
+    assert(!svg_ttf_open(&bad_font, junk, sizeof(junk)));
+
+    printf("[PASS] 6. Issues #2 (defs/clipPath), #3 (url gradients & fallback), #4 (<text>/<tspan>/UTF-8) verified.\n");
+}
+
+static void test_issue_5_antialias_and_bands(void) {
+    svg_interpreter_ctx_t interp;
+    const char *svg_circle =
+        "<svg viewBox=\"0 0 320 240\">"
+        "  <circle cx=\"160\" cy=\"120\" r=\"80\" fill=\"black\"/>"
+        "</svg>";
+    svg_interpreter_init(&interp, g_ir_buf, sizeof(g_ir_buf));
+    assert(svg_interpreter_compile_svg(&interp, svg_circle, strlen(svg_circle)));
+
+    /* AA OFF: 白(0xFFFF)と黒(0x0000)の2色のみ */
+    svg_renderer_init(&g_rend, g_fb_320, 320, 240);
+    svg_renderer_set_antialias(&g_rend, false);
+    g_forbid_heap = true;
+    assert(svg_renderer_render_ir(&g_rend, g_ir_buf, interp.out_len, 0xFFFFu));
+    g_forbid_heap = false;
+    size_t mid_off = 0;
+    for (size_t i = 0; i < 320u * 240u; ++i) {
+        if (g_fb_320[i] != 0xFFFFu && g_fb_320[i] != 0x0000u) mid_off++;
+    }
+    assert(mid_off == 0u);
+
+    /* AA ON: 縁に中間階調が生成され、中心は黒・四隅は白 */
+    svg_renderer_set_antialias(&g_rend, true);
+    g_forbid_heap = true;
+    assert(svg_renderer_render_ir(&g_rend, g_ir_buf, interp.out_len, 0xFFFFu));
+    g_forbid_heap = false;
+    size_t mid_on = 0;
+    for (size_t i = 0; i < 320u * 240u; ++i) {
+        if (g_fb_320[i] != 0xFFFFu && g_fb_320[i] != 0x0000u) mid_on++;
+    }
+    assert(mid_on > 200u);
+    assert(g_fb_320[120 * 320 + 160] == 0x0000u);
+    assert(g_fb_320[0] == 0xFFFFu);
+
+    /* 帯（バンド）描画 (320x10 x 24帯) がフルフレーム描画と AA ON でもビット単位完全一致 */
+    static uint16_t band_fb[320 * 10];
+    for (uint16_t by = 0; by < 240; by += 10) {
+        g_forbid_heap = true;
+        assert(svg_renderer_render_ir_band(&g_rend, g_ir_buf, interp.out_len, band_fb, by, 10, 320, 0xFFFFu));
+        g_forbid_heap = false;
+        assert(memcmp(band_fb, g_fb_320 + (size_t)by * 320u, sizeof(band_fb)) == 0);
+    }
+
+    /* RGB565 バイトスワップ出力がネイティブの bswap16 と完全一致 */
+    static uint16_t swapped_fb[320 * 240];
+    svg_renderer_ctx_t swap_rend;
+    svg_renderer_init(&swap_rend, swapped_fb, 320, 240);
+    svg_renderer_set_antialias(&swap_rend, true);
+    svg_renderer_set_byte_swap(&swap_rend, true);
+    g_forbid_heap = true;
+    assert(svg_renderer_render_ir(&swap_rend, g_ir_buf, interp.out_len, 0xFFFFu));
+    g_forbid_heap = false;
+    for (size_t i = 0; i < 320u * 240u; ++i) {
+        uint16_t exp = (uint16_t)((g_fb_320[i] >> 8) | (g_fb_320[i] << 8));
+        assert(swapped_fb[i] == exp);
+    }
+
+    /* 半透明ストロークのジョイント重複ブレンド防止 & AA 縁フェザリング検証 */
+    const char *svg_stroke_aa =
+        "<svg viewBox=\"0 0 128 128\">"
+        "  <polyline points=\"20,64 64,64 64,20\" fill=\"none\" stroke=\"#00000080\" stroke-width=\"12\"/>"
+        "</svg>";
+    svg_interpreter_init(&interp, g_ir_buf, sizeof(g_ir_buf));
+    assert(svg_interpreter_compile_svg(&interp, svg_stroke_aa, strlen(svg_stroke_aa)));
+    svg_renderer_init(&g_rend, g_fb_128, 128, 128);
+    svg_renderer_set_antialias(&g_rend, true);
+    g_forbid_heap = true;
+    assert(svg_renderer_render_ir(&g_rend, g_ir_buf, interp.out_len, 0xFFFFu));
+    g_forbid_heap = false;
+    /* ジョイント中心 (64,64) と直線部内部 (40,64) が同一濃度（二重ブレンドなし） */
+    assert(g_fb_128[64 * 128 + 64] == g_fb_128[64 * 128 + 40]);
+    /* 縁 (40,58) は背景白より暗く内部より明るい中間階調 */
+    assert(g_fb_128[58 * 128 + 40] != 0xFFFFu);
+
+    printf("[PASS] 7. Issue #5 analytic AA (fill & stroke, %zu edge px), 320x10 band equivalence & RGB565 byte-swap verified.\n",
+           mid_on);
+}
+
 int main(void) {
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
@@ -339,6 +535,8 @@ int main(void) {
     test_svg_primitives_rules_alpha_stroke();
     test_resolution_independence_and_animation();
     test_malformed_ir_invariants();
+    test_issues_2_3_4_regressions();
+    test_issue_5_antialias_and_bands();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }

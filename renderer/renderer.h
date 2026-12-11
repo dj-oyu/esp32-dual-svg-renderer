@@ -11,6 +11,7 @@ extern "C" {
 #define SVG_RENDER_MAX_EDGES     2048u
 #define SVG_RENDER_MAX_CROSSINGS 256u
 #define SVG_RENDER_MAX_SEGMENTS  2048u
+#define SVG_RENDER_MAX_WIDTH     1024u
 
 typedef struct {
     float  x0, y0;
@@ -45,9 +46,11 @@ typedef void (*svg_renderer_lock_fn)(void *arg);
  * すべての作業領域・フレームバッファ・A/Bダブルバッファは呼び出し側が静的/PSRAM事前確保して渡す。
  */
 typedef struct {
-    uint16_t *framebuffer;   /* RGB565 出力バッファ (width * height) */
+    uint16_t *framebuffer;   /* RGB565 出力バッファ (width * height; バンド描画時は NULL 可) */
     uint16_t  width;
     uint16_t  height;
+    bool      swap_rgb565_bytes; /* true: SPI LCD 向け Big-Endian RGB565 出力 */
+    bool      antialias;         /* true: 解析的面積被覆 AA (Fill) + 距離フェザリング AA (Stroke) */
 
     /* A/B ダブルバッファ (IR_PKT_SCENE_FULL / IR_PKT_FRAME_COMMIT 用) */
     uint8_t  *ir_slots[2];
@@ -69,9 +72,26 @@ typedef struct {
     svg_render_edge_t     edges[SVG_RENDER_MAX_EDGES];
     svg_render_crossing_t crossings[SVG_RENDER_MAX_CROSSINGS];
     svg_render_seg_t      stroke_segs[SVG_RENDER_MAX_SEGMENTS];
+    union {
+        float   area[SVG_RENDER_MAX_WIDTH + 2u];
+        uint8_t cov[SVG_RENDER_MAX_WIDTH];
+    } aa_row;
 } svg_renderer_ctx_t;
 
 void svg_renderer_init(svg_renderer_ctx_t *ctx, uint16_t *fb, uint16_t width, uint16_t height);
+
+/**
+ * SPI LCD 等の Big-Endian RGB565 パネル向けにバイトスワップ出力を切り替える。
+ * clear_color 自体は常にネイティブ RGB565（例: 赤 0xF800）で渡す。
+ */
+void svg_renderer_set_byte_swap(svg_renderer_ctx_t *ctx, bool swap_bytes);
+
+/**
+ * Issue #5: アンチエイリアスの有効/無効を切り替える（初期値 false）。
+ * ON 時は 1 スキャンライン分の静的スクラッチ (aa_row, ゼロヒープ) を用い、
+ * 塗りは解析的面積被覆 (font-rs / mu_ttf 方式)、線は 1px 距離フェザリングで描画する。
+ */
+void svg_renderer_set_antialias(svg_renderer_ctx_t *ctx, bool enable);
 
 /**
  * A/B ダブルバッファ用の IR 格納領域を登録する。
@@ -118,9 +138,38 @@ bool svg_renderer_apply_cobs_frame(
 bool svg_renderer_render_ir(svg_renderer_ctx_t *ctx, const uint8_t *ir_buf, size_t ir_len, uint16_t clear_color);
 
 /**
+ * 帯（バンド）描画版: 画面の水平領域 [band_y, band_y + band_h) のみを band_fb へ描画する。
+ * CoreS3 の 320x10 帯バッファ転送やストライド付きフレームバッファに直接対応し、
+ * フルフレーム描画とビット単位で同一のピクセルを出力する。
+ */
+bool svg_renderer_render_ir_band(
+    svg_renderer_ctx_t *ctx,
+    const uint8_t *ir_buf,
+    size_t ir_len,
+    uint16_t *band_fb,
+    uint16_t band_y,
+    uint16_t band_h,
+    uint16_t stride_px,
+    uint16_t clear_color
+);
+
+/**
  * 予約済みの FRAME_COMMIT があれば表裏を切り替えてから、表スロットを描画する。
  */
 bool svg_renderer_render_active(svg_renderer_ctx_t *ctx, uint16_t clear_color);
+
+/**
+ * アクティブスロットの帯（バンド）描画版。
+ * フレーム途中でのティアリングを防ぐため、A/B 切替は band_y == 0（フレーム先頭）でのみ実行する。
+ */
+bool svg_renderer_render_active_band(
+    svg_renderer_ctx_t *ctx,
+    uint16_t *band_fb,
+    uint16_t band_y,
+    uint16_t band_h,
+    uint16_t stride_px,
+    uint16_t clear_color
+);
 
 #ifdef __cplusplus
 }

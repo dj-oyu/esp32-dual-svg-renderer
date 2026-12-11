@@ -63,6 +63,14 @@ git submodule add https://github.com/dj-oyu/esp32-dual-svg-renderer.git componen
 - **StackChan-dazo (`firmware/next`, ESP-IDF v6.0.1 / CoreS3)**: `interpreter.h` をインクルードし、AIエージェントが生成したSVGを `svg_interpreter_compile_svg()` でバイナリIR化し、`ir_cobs_encode()` でUART/SPIへ送信。
 - **guition-jc4880p443c (`firmware/socket-offload`, ESP-IDF v5.5.4 / ESP32-P4)**: `renderer.h` をインクルードし、`svg_renderer_apply_cobs_frame()` で受信、`p4_panel.h` の `panel_ui_show(uint16_t *pixels)` 内で `svg_renderer_render_active()` を呼び出すだけで 800×480 RGB565 へ直接描画可能。
 
+
+### 主なライブラリ API（テキスト・AA・帯描画・ストリーミング受信）
+
+- **`<text>` / `<tspan>`（TrueType 輪郭展開）**: `svg_interpreter_set_glyph_provider()` に任意のコールバックを登録可能。付属の `svg_ttf_provider.h`（`guition-jc4880p443c` の `mu_ttf` 設計にならったゼロヒープ TrueType リーダー）を使えば、フラッシュ上の `.ttf` をそのまま渡せます。
+- **アンチエイリアス（ON/OFF 切替）**: `svg_renderer_set_antialias(&ctx, true)` で 1 行静的スクラッチによる解析的面積被覆 AA（`font-rs` 方式）と 1px 距離フェザリング・ストローク AA を有効化できます（ゼロヒープ）。
+- **帯（バンド）描画 & バイトスワップ**: `svg_renderer_render_active_band()` で `320×10` などの帯バッファへフルフレームとビット一致で描画でき、`svg_renderer_set_byte_swap(&ctx, true)` で SPI LCD 向け Big-Endian RGB565 出力に対応します。
+- **ストリーミング COBS 受信**: `ir_cobs_rx_feed()` に UART/SPI/USB-CDC の任意長チャンクを流し込むだけで、フレーム切り出しとオーバーフロー再同期をゼロヒープで行えます。
+
 ## スキル・ファミリー (`.claude/skills/`)
 
 ### 認知メタスキル（7種）

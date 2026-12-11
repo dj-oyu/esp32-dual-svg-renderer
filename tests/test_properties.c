@@ -296,6 +296,80 @@ static void regress_quint_counterexamples(void) {
     section_end("P5. Regressions: torn slot read, stale / pre-COMMIT node override leakage");
 }
 
+
+/* =========================================================================
+ * P6. ストリーミング COBS 受信器 (ir_cobs_rx_feed): 任意チャンク分割・連続フレーム・オーバーフロー再同期
+ * ========================================================================= */
+typedef struct {
+    const uint8_t *expected;
+    size_t         expected_len;
+    unsigned       count;
+    bool           matched;
+} stream_rx_expect_t;
+
+static void on_stream_frame(const uint8_t *frame_buf, size_t frame_len, void *user_arg) {
+    stream_rx_expect_t *ex = (stream_rx_expect_t *)user_arg;
+    uint8_t dec[140];
+    size_t n = ir_cobs_decode(frame_buf, frame_len, dec, sizeof(dec));
+    ex->count++;
+    if (n == ex->expected_len && memcmp(dec, ex->expected, ex->expected_len) == 0) {
+        ex->matched = true;
+    }
+}
+
+static void prop_cobs_streaming_rx(void) {
+    section_begin();
+    const unsigned iters = 200u * g_scale;
+
+    uint8_t raw[128], enc[140], rx_buf[140];
+    ir_cobs_rx_t rx;
+    ir_cobs_rx_init(&rx, rx_buf, sizeof(rx_buf));
+
+    for (unsigned t = 0; t < iters; ++t) {
+        size_t len = (size_t)(rnd() % 96u) + 1u;
+        for (size_t i = 0; i < len; ++i) raw[i] = (uint8_t)rnd();
+
+        size_t enc_len = ir_cobs_encode(raw, len, enc, sizeof(enc));
+        CHECK(enc_len > 0u, "encode failed");
+
+        uint8_t stream[160];
+        size_t slen = 0;
+        size_t lead_zeros = (size_t)(rnd() % 3u);
+        for (size_t z = 0; z < lead_zeros; ++z) stream[slen++] = 0x00u;
+        memcpy(stream + slen, enc, enc_len);
+        slen += enc_len;
+
+        stream_rx_expect_t ex = { raw, len, 0u, false };
+        size_t pos = 0;
+        while (pos < slen) {
+            size_t chunk = (size_t)(rnd() % 7u) + 1u;
+            if (pos + chunk > slen) chunk = slen - pos;
+            (void)ir_cobs_rx_feed(&rx, stream + pos, chunk, on_stream_frame, &ex);
+            pos += chunk;
+        }
+        CHECK(ex.count == 1u && ex.matched, "streaming decode mismatch (count=%u)", ex.count);
+    }
+
+    /* オーバーフロー後の 0x00 再同期検証: 過大フレームの直後に正常フレームが復号できること */
+    uint8_t small_rx_buf[16];
+    ir_cobs_rx_init(&rx, small_rx_buf, sizeof(small_rx_buf));
+    uint8_t garbage[32];
+    memset(garbage, 0x55, 31);
+    garbage[31] = 0x00u;
+    stream_rx_expect_t ex_drop = { NULL, 0u, 0u, false };
+    size_t got = ir_cobs_rx_feed(&rx, garbage, sizeof(garbage), on_stream_frame, &ex_drop);
+    CHECK(got == 0u && ex_drop.count == 0u && rx.overflow_drops == 1u,
+          "overflow drop not recorded (got=%zu drops=%u)", got, rx.overflow_drops);
+
+    uint8_t ok_raw[5] = { 1, 0, 2, 0, 3 };
+    size_t ok_enc_len = ir_cobs_encode(ok_raw, sizeof(ok_raw), enc, sizeof(enc));
+    stream_rx_expect_t ex_ok = { ok_raw, sizeof(ok_raw), 0u, false };
+    got = ir_cobs_rx_feed(&rx, enc, ok_enc_len, on_stream_frame, &ex_ok);
+    CHECK(got == 1u && ex_ok.count == 1u && ex_ok.matched, "failed to resync after overflow");
+
+    section_end("P6. Streaming COBS RX: arbitrary chunking, leading delimiters & overflow resync");
+}
+
 int main(int argc, char **argv) {
     if (argc > 1) g_rng = (uint32_t)strtoul(argv[1], NULL, 0);
     if (argc > 2) g_scale = (unsigned)strtoul(argv[2], NULL, 0);
@@ -308,6 +382,7 @@ int main(int argc, char **argv) {
     prop_single_bit_errors_rejected();
     prop_model_replay();
     regress_quint_counterexamples();
+    prop_cobs_streaming_rx();
     if (g_failures) {
         printf("=== %d PROPERTY FAILURE(S) — reproduce: %s 0x%08X %u ===\n", g_failures, argv[0], (unsigned)seed, g_scale);
         return 1;

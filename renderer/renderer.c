@@ -3,8 +3,12 @@
 #include <math.h>
 
 /* =========================================================================
- * 色変換・RGB565 アルファブレンディング
+ * 色変換・RGB565 アルファブレンディング・バイトスワップ
  * ========================================================================= */
+static uint16_t bswap16(uint16_t v) {
+    return (uint16_t)((v >> 8) | (v << 8));
+}
+
 static uint16_t rgba8888_to_rgb565(uint32_t rgba) {
     uint8_t r = (uint8_t)((rgba >> 24) & 0xFFu);
     uint8_t g = (uint8_t)((rgba >> 16) & 0xFFu);
@@ -14,7 +18,7 @@ static uint16_t rgba8888_to_rgb565(uint32_t rgba) {
                       ((uint16_t)(b >> 3)));
 }
 
-static uint16_t blend_rgb565(uint16_t dst, uint32_t src_rgba) {
+static uint16_t blend_rgb565_native(uint16_t dst, uint32_t src_rgba) {
     uint32_t sa = src_rgba & 0xFFu;
     if (sa == 0u) return dst;
     if (sa == 255u) return rgba8888_to_rgb565(src_rgba);
@@ -33,6 +37,16 @@ static uint16_t blend_rgb565(uint16_t dst, uint32_t src_rgba) {
     uint32_t ob  = (sb * sa + db * inv_a + 127u) / 255u;
 
     return (uint16_t)(((or_ & 0xF8u) << 8) | ((og & 0xFCu) << 3) | (ob >> 3));
+}
+
+static uint16_t encode_pixel(uint16_t native565, bool swap) {
+    return swap ? bswap16(native565) : native565;
+}
+
+static uint16_t blend_pixel(uint16_t stored_dst, uint32_t src_rgba, bool swap) {
+    uint16_t dst = swap ? bswap16(stored_dst) : stored_dst;
+    uint16_t out = blend_rgb565_native(dst, src_rgba);
+    return swap ? bswap16(out) : out;
 }
 
 /* =========================================================================
@@ -59,6 +73,14 @@ typedef struct {
     float off_x;
     float off_y;
 } viewport_xform_t;
+
+typedef struct {
+    uint16_t *fb;
+    uint16_t  band_y;
+    uint16_t  band_end_y; /* exclusive */
+    uint16_t  stride_px;
+    bool      swap;
+} render_target_t;
 
 static void transform_to_screen(
     const ir_matrix2d_t *m,
@@ -139,7 +161,7 @@ static void pb_flatten_cubic(
     stk[0].depth = 0;
     sp = 1;
 
-    const float tol_sq = 0.25f; /* 0.5px 平坦許容誤差の二乗 */
+    const float tol_sq = pb->ctx->antialias ? 0.0625f : 0.25f; /* AA時は0.25px、通常時は0.5px */
 
     while (sp > 0) {
         cubic_stack_item_t c = stk[--sp];
@@ -190,22 +212,143 @@ static void pb_flatten_cubic(
 /* =========================================================================
  * スキャンラインポリゴン充填 (Non-Zero / Even-Odd + RGB565 アルファブレンド)
  * ========================================================================= */
+static void rasterize_fill_aa(
+    path_builder_t *pb,
+    const render_target_t *rt,
+    uint32_t fill_rgba,
+    uint8_t fill_rule
+) {
+    svg_renderer_ctx_t *ctx = pb->ctx;
+    int32_t y_start = (int32_t)floorf(pb->min_y);
+    int32_t y_end   = (int32_t)ceilf(pb->max_y);
+    if (y_start < (int32_t)rt->band_y) y_start = (int32_t)rt->band_y;
+    if (y_end >= (int32_t)rt->band_end_y) y_end = (int32_t)rt->band_end_y - 1;
+    if (y_start > y_end) return;
+
+    uint32_t base_a = fill_rgba & 0xFFu;
+    uint32_t rgb_only = fill_rgba & 0xFFFFFF00u;
+    uint16_t solid565 = encode_pixel(rgba8888_to_rgb565(fill_rgba), rt->swap);
+    float *area = ctx->aa_row.area;
+    int32_t w = (int32_t)ctx->width;
+    float wf = (float)w;
+
+    for (int32_t y = y_start; y <= y_end; ++y) {
+        float yf0 = (float)y;
+        float yf1 = (float)(y + 1);
+        memset(area, 0, (size_t)(w + 2) * sizeof(float));
+
+        for (size_t i = 0; i < pb->edge_count; ++i) {
+            const svg_render_edge_t *e = &ctx->edges[i];
+            if (e->y1 <= yf0 || e->y0 >= yf1) continue;
+
+            float cy0 = (e->y0 > yf0) ? e->y0 : yf0;
+            float cy1 = (e->y1 < yf1) ? e->y1 : yf1;
+            float dy = cy1 - cy0;
+            if (dy <= 0.0f) continue;
+
+            float dxdy = (e->x1 - e->x0) / (e->y1 - e->y0);
+            float xt = e->x0 + (cy0 - e->y0) * dxdy;
+            float xb_raw = e->x0 + (cy1 - e->y0) * dxdy;
+            float xa = (xt < xb_raw) ? xt : xb_raw;
+            float xb = (xt < xb_raw) ? xb_raw : xt;
+            float d = dy * (float)e->dir;
+
+            if (xb <= 0.0f) {
+                area[0] += d;
+                continue;
+            }
+            if (xa >= wf) {
+                continue;
+            }
+            if (xa < 0.0f) {
+                float d_left = d * ((0.0f - xa) / (xb - xa));
+                area[0] += d_left;
+                d -= d_left;
+                xa = 0.0f;
+            }
+            if (xb > wf) {
+                d *= (wf - xa) / (xb - xa);
+                xb = wf;
+            }
+
+            /* Raph Levien font-rs / mu_ttf 方式: 台形面積を隣接ピクセルへ解析配分 */
+            int32_t ia = (int32_t)xa;
+            int32_t ib = (int32_t)xb;
+            if ((float)ib < xb) ib++;
+            if (ib <= ia + 1) {
+                float xm = 0.5f * (xa + xb) - (float)ia;
+                area[ia]     += d * (1.0f - xm);
+                area[ia + 1] += d * xm;
+            } else {
+                float s = 1.0f / (xb - xa);
+                float xaf = xa - (float)ia;
+                float a0 = 0.5f * s * (1.0f - xaf) * (1.0f - xaf);
+                float xbf = xb - (float)ib + 1.0f;
+                float am = 0.5f * s * xbf * xbf;
+                area[ia] += d * a0;
+                if (ib == ia + 2) {
+                    area[ia + 1] += d * (1.0f - a0 - am);
+                } else {
+                    float a1 = s * (1.5f - xaf);
+                    area[ia + 1] += d * (a1 - a0);
+                    float ds = d * s;
+                    for (int32_t k = ia + 2; k < ib - 1; ++k) {
+                        area[k] += ds;
+                    }
+                    float a2 = a1 + (float)(ib - ia - 3) * s;
+                    area[ib - 1] += d * (1.0f - a2 - am);
+                }
+                area[ib] += d * am;
+            }
+        }
+
+        uint16_t *row = rt->fb + (size_t)(y - (int32_t)rt->band_y) * (size_t)rt->stride_px;
+        float acc = 0.0f;
+        for (int32_t x = 0; x < w; ++x) {
+            acc += area[x];
+            float cov;
+            if (fill_rule == IR_FILL_EVENODD) {
+                float aw = fabsf(acc);
+                float r = aw - 2.0f * floorf(aw * 0.5f);
+                cov = (r > 1.0f) ? (2.0f - r) : r;
+            } else {
+                float aw = fabsf(acc);
+                cov = (aw > 1.0f) ? 1.0f : aw;
+            }
+            if (cov <= (0.5f / 255.0f)) continue;
+            uint32_t cov8 = (uint32_t)(cov * 255.0f + 0.5f);
+            if (cov8 > 255u) cov8 = 255u;
+            uint32_t eff_a = (base_a * cov8 + 127u) / 255u;
+            if (eff_a == 255u) {
+                row[x] = solid565;
+            } else if (eff_a > 0u) {
+                row[x] = blend_pixel(row[x], rgb_only | eff_a, rt->swap);
+            }
+        }
+    }
+}
+
 static void rasterize_fill(
     path_builder_t *pb,
+    const render_target_t *rt,
     uint32_t fill_rgba,
     uint8_t fill_rule
 ) {
     svg_renderer_ctx_t *ctx = pb->ctx;
     if ((fill_rgba & 0xFFu) == 0u || pb->edge_count < 2) return;
+    if (ctx->antialias && ctx->width <= SVG_RENDER_MAX_WIDTH) {
+        rasterize_fill_aa(pb, rt, fill_rgba, fill_rule);
+        return;
+    }
 
     int32_t y_start = (int32_t)floorf(pb->min_y);
     int32_t y_end   = (int32_t)ceilf(pb->max_y);
-    if (y_start < 0) y_start = 0;
-    if (y_end >= (int32_t)ctx->height) y_end = (int32_t)ctx->height - 1;
+    if (y_start < (int32_t)rt->band_y) y_start = (int32_t)rt->band_y;
+    if (y_end >= (int32_t)rt->band_end_y) y_end = (int32_t)rt->band_end_y - 1;
     if (y_start > y_end) return;
 
     bool opaque = ((fill_rgba & 0xFFu) == 255u);
-    uint16_t solid565 = rgba8888_to_rgb565(fill_rgba);
+    uint16_t solid565 = encode_pixel(rgba8888_to_rgb565(fill_rgba), rt->swap);
 
     for (int32_t y = y_start; y <= y_end; ++y) {
         float sy = (float)y + 0.5f;
@@ -236,7 +379,7 @@ static void rasterize_fill(
             ctx->crossings[j] = key;
         }
 
-        uint16_t *row = ctx->framebuffer + (size_t)y * (size_t)ctx->width;
+        uint16_t *row = rt->fb + (size_t)(y - (int32_t)rt->band_y) * (size_t)rt->stride_px;
         int32_t winding = 0;
         for (size_t i = 0; i + 1 < n_cross; ++i) {
             winding += (int32_t)ctx->crossings[i].dir;
@@ -255,7 +398,7 @@ static void rasterize_fill(
                 }
             } else {
                 for (int32_t x = x0; x <= x1; ++x) {
-                    row[x] = blend_rgb565(row[x], fill_rgba);
+                    row[x] = blend_pixel(row[x], fill_rgba, rt->swap);
                 }
             }
         }
@@ -265,20 +408,139 @@ static void rasterize_fill(
 /* =========================================================================
  * ストロークラスタライザ (カプセル距離判定による滑らかな線幅描画)
  * ========================================================================= */
+static void rasterize_stroke_aa(
+    path_builder_t *pb,
+    const render_target_t *rt,
+    uint32_t stroke_rgba,
+    float stroke_width_px
+) {
+    svg_renderer_ctx_t *ctx = pb->ctx;
+    uint32_t base_a = stroke_rgba & 0xFFu;
+    float half_w = stroke_width_px * 0.5f;
+    if (stroke_width_px < 1.0f) {
+        base_a = (uint32_t)((float)base_a * stroke_width_px + 0.5f);
+        if (base_a == 0u) return;
+        half_w = 0.5f;
+    }
+
+    float r_outer = half_w + 0.5f;
+    float r_outer_sq = r_outer * r_outer;
+    float r_inner = half_w - 0.5f;
+    float r_inner_sq = (r_inner > 0.0f) ? (r_inner * r_inner) : 0.0f;
+
+    float min_yf = 1e9f, max_yf = -1e9f;
+    for (size_t i = 0; i < pb->seg_count; ++i) {
+        const svg_render_seg_t *s = &ctx->stroke_segs[i];
+        float sy0 = (s->y0 < s->y1) ? s->y0 : s->y1;
+        float sy1 = (s->y0 > s->y1) ? s->y0 : s->y1;
+        if (sy0 < min_yf) min_yf = sy0;
+        if (sy1 > max_yf) max_yf = sy1;
+    }
+
+    int32_t y_start = (int32_t)floorf(min_yf - r_outer);
+    int32_t y_end   = (int32_t)ceilf(max_yf + r_outer);
+    if (y_start < (int32_t)rt->band_y) y_start = (int32_t)rt->band_y;
+    if (y_end >= (int32_t)rt->band_end_y) y_end = (int32_t)rt->band_end_y - 1;
+    if (y_start > y_end) return;
+
+    uint32_t rgb_only = stroke_rgba & 0xFFFFFF00u;
+    uint16_t solid565 = encode_pixel(rgba8888_to_rgb565(stroke_rgba), rt->swap);
+    uint8_t *cov_row = ctx->aa_row.cov;
+    int32_t w = (int32_t)ctx->width;
+
+    for (int32_t y = y_start; y <= y_end; ++y) {
+        float py = (float)y + 0.5f;
+        bool touched = false;
+        int32_t dirty_x0 = w;
+        int32_t dirty_x1 = -1;
+
+        for (size_t i = 0; i < pb->seg_count; ++i) {
+            const svg_render_seg_t *s = &ctx->stroke_segs[i];
+            float sy0 = (s->y0 < s->y1) ? s->y0 : s->y1;
+            float sy1 = (s->y0 > s->y1) ? s->y0 : s->y1;
+            if (py < sy0 - r_outer || py > sy1 + r_outer) continue;
+
+            float sx0 = (s->x0 < s->x1) ? s->x0 : s->x1;
+            float sx1 = (s->x0 > s->x1) ? s->x0 : s->x1;
+            int32_t x0 = (int32_t)floorf(sx0 - r_outer);
+            int32_t x1 = (int32_t)ceilf(sx1 + r_outer);
+            if (x0 < 0) x0 = 0;
+            if (x1 >= w) x1 = w - 1;
+            if (x0 > x1) continue;
+
+            if (!touched) {
+                memset(cov_row, 0, (size_t)w);
+                touched = true;
+            }
+            if (x0 < dirty_x0) dirty_x0 = x0;
+            if (x1 > dirty_x1) dirty_x1 = x1;
+
+            float dx = s->x1 - s->x0;
+            float dy = s->y1 - s->y0;
+            float len_sq = dx * dx + dy * dy;
+
+            for (int32_t x = x0; x <= x1; ++x) {
+                if (cov_row[x] == 255u) continue;
+                float px = (float)x + 0.5f;
+                float vx = px - s->x0;
+                float vy = py - s->y0;
+                float t = 0.0f;
+                if (len_sq > 1e-6f) {
+                    t = (vx * dx + vy * dy) / len_sq;
+                    if (t < 0.0f) t = 0.0f;
+                    else if (t > 1.0f) t = 1.0f;
+                }
+                float cx = s->x0 + t * dx - px;
+                float cy = s->y0 + t * dy - py;
+                float d2 = cx * cx + cy * cy;
+                if (d2 >= r_outer_sq) continue;
+                uint8_t c;
+                if (d2 <= r_inner_sq) {
+                    c = 255u;
+                } else {
+                    float f = r_outer - sqrtf(d2);
+                    if (f < 0.0f) f = 0.0f;
+                    else if (f > 1.0f) f = 1.0f;
+                    c = (uint8_t)(f * 255.0f + 0.5f);
+                }
+                if (c > cov_row[x]) cov_row[x] = c;
+            }
+        }
+
+        if (!touched) continue;
+        uint16_t *row = rt->fb + (size_t)(y - (int32_t)rt->band_y) * (size_t)rt->stride_px;
+        for (int32_t x = dirty_x0; x <= dirty_x1; ++x) {
+            uint32_t c = cov_row[x];
+            if (c == 0u) continue;
+            uint32_t eff_a = (base_a * c + 127u) / 255u;
+            if (eff_a == 255u) {
+                row[x] = solid565;
+            } else if (eff_a > 0u) {
+                row[x] = blend_pixel(row[x], rgb_only | eff_a, rt->swap);
+            }
+        }
+    }
+}
+
 static void rasterize_stroke(
     path_builder_t *pb,
+    const render_target_t *rt,
     uint32_t stroke_rgba,
     float stroke_width_px
 ) {
     svg_renderer_ctx_t *ctx = pb->ctx;
     if ((stroke_rgba & 0xFFu) == 0u || stroke_width_px <= 0.0f || pb->seg_count == 0) return;
+    if (ctx->antialias && ctx->width <= SVG_RENDER_MAX_WIDTH) {
+        rasterize_stroke_aa(pb, rt, stroke_rgba, stroke_width_px);
+        return;
+    }
 
     float half_w = stroke_width_px * 0.5f;
     if (half_w < 0.5f) half_w = 0.5f;
     float half_w_sq = half_w * half_w;
 
     bool opaque = ((stroke_rgba & 0xFFu) == 255u);
-    uint16_t solid565 = rgba8888_to_rgb565(stroke_rgba);
+    uint16_t solid565 = encode_pixel(rgba8888_to_rgb565(stroke_rgba), rt->swap);
 
     for (size_t i = 0; i < pb->seg_count; ++i) {
         const svg_render_seg_t *s = &ctx->stroke_segs[i];
@@ -293,9 +555,9 @@ static void rasterize_stroke(
         int32_t y1 = (int32_t)ceilf(max_y_f);
 
         if (x0 < 0) x0 = 0;
-        if (y0 < 0) y0 = 0;
-        if (x1 >= (int32_t)ctx->width)  x1 = (int32_t)ctx->width - 1;
-        if (y1 >= (int32_t)ctx->height) y1 = (int32_t)ctx->height - 1;
+        if (y0 < (int32_t)rt->band_y) y0 = (int32_t)rt->band_y;
+        if (x1 >= (int32_t)ctx->width) x1 = (int32_t)ctx->width - 1;
+        if (y1 >= (int32_t)rt->band_end_y) y1 = (int32_t)rt->band_end_y - 1;
         if (x0 > x1 || y0 > y1) continue;
 
         float dx = s->x1 - s->x0;
@@ -304,7 +566,7 @@ static void rasterize_stroke(
 
         for (int32_t y = y0; y <= y1; ++y) {
             float py = (float)y + 0.5f;
-            uint16_t *row = ctx->framebuffer + (size_t)y * (size_t)ctx->width;
+            uint16_t *row = rt->fb + (size_t)(y - (int32_t)rt->band_y) * (size_t)rt->stride_px;
             for (int32_t x = x0; x <= x1; ++x) {
                 float px = (float)x + 0.5f;
                 float vx = px - s->x0;
@@ -318,7 +580,7 @@ static void rasterize_stroke(
                 float cx = s->x0 + t * dx - px;
                 float cy = s->y0 + t * dy - py;
                 if (cx * cx + cy * cy <= half_w_sq) {
-                    row[x] = opaque ? solid565 : blend_rgb565(row[x], stroke_rgba);
+                    row[x] = opaque ? solid565 : blend_pixel(row[x], stroke_rgba, rt->swap);
                 }
             }
         }
@@ -345,8 +607,19 @@ void svg_renderer_init(svg_renderer_ctx_t *ctx, uint16_t *fb, uint16_t width, ui
     ctx->framebuffer = fb;
     ctx->width = width;
     ctx->height = height;
+    ctx->swap_rgb565_bytes = false;
     node_table_reset(&ctx->node_tables[0]);
     node_table_reset(&ctx->node_tables[1]);
+}
+
+void svg_renderer_set_byte_swap(svg_renderer_ctx_t *ctx, bool swap_bytes) {
+    if (!ctx) return;
+    ctx->swap_rgb565_bytes = swap_bytes;
+}
+
+void svg_renderer_set_antialias(svg_renderer_ctx_t *ctx, bool enable) {
+    if (!ctx) return;
+    ctx->antialias = enable;
 }
 
 void svg_renderer_set_lock(svg_renderer_ctx_t *ctx, svg_renderer_lock_fn lock, svg_renderer_lock_fn unlock, void *arg) {
@@ -458,19 +731,42 @@ typedef struct {
     ir_matrix2d_t xform;
 } node_stack_entry_t;
 
-static bool render_ir_with(svg_renderer_ctx_t *ctx, const svg_render_node_table_t *nt,
-                           const uint8_t *ir_buf, size_t ir_len, uint16_t clear_color) {
-    if (!ctx || !nt || !ctx->framebuffer || !ir_buf || ctx->width == 0 || ctx->height == 0) {
+static bool render_ir_band_with(
+    svg_renderer_ctx_t *ctx,
+    const svg_render_node_table_t *nt,
+    const uint8_t *ir_buf,
+    size_t ir_len,
+    uint16_t *band_fb,
+    uint16_t band_y,
+    uint16_t band_h,
+    uint16_t stride_px,
+    uint16_t clear_color
+) {
+    if (!ctx || !nt || !band_fb || !ir_buf || ctx->width == 0 || ctx->height == 0) {
         return false;
     }
-    if (ir_len > IR_MAX_BUFFER_BYTES) {
+    if (ir_len > IR_MAX_BUFFER_BYTES || band_h == 0 || stride_px < ctx->width || band_y >= ctx->height) {
         return false;
     }
 
-    /* フレームバッファクリア */
-    size_t total_pixels = (size_t)ctx->width * (size_t)ctx->height;
-    for (size_t i = 0; i < total_pixels; ++i) {
-        ctx->framebuffer[i] = clear_color;
+    uint16_t band_end_y = (uint16_t)(((uint32_t)band_y + (uint32_t)band_h > (uint32_t)ctx->height)
+                                     ? ctx->height : (band_y + band_h));
+    uint16_t eff_band_h = (uint16_t)(band_end_y - band_y);
+
+    render_target_t rt;
+    rt.fb = band_fb;
+    rt.band_y = band_y;
+    rt.band_end_y = band_end_y;
+    rt.stride_px = stride_px;
+    rt.swap = ctx->swap_rgb565_bytes;
+
+    /* バンドバッファクリア */
+    uint16_t enc_clear = encode_pixel(clear_color, rt.swap);
+    for (uint16_t r = 0; r < eff_band_h; ++r) {
+        uint16_t *row = band_fb + (size_t)r * (size_t)stride_px;
+        for (uint16_t x = 0; x < ctx->width; ++x) {
+            row[x] = enc_clear;
+        }
     }
 
     viewport_xform_t vp = { 1.0f, 0.0f, 0.0f };
@@ -565,7 +861,6 @@ static bool render_ir_with(svg_renderer_ctx_t *ctx, const svg_render_node_table_
                 q16_16_t qx, qy;
                 memcpy(&qx, ir_buf + pos, 4); pos += 4;
                 memcpy(&qy, ir_buf + pos, 4); pos += 4;
-                /* 前の開いたサブパスがあれば充填用に暗黙クローズ */
                 if (has_subpath && !subpath_closed) {
                     pb_add_segment(&pb, cur_x, cur_y, start_x, start_y, false);
                 }
@@ -643,9 +938,9 @@ static bool render_ir_with(svg_renderer_ctx_t *ctx, const svg_render_node_table_
                     if (ov->mask & IR_STYLE_MASK_STROKE_WIDTH) eff_sw = Q16_16_TO_FLOAT(ov->stroke_width);
                 }
 
-                rasterize_fill(&pb, eff_fill, fill_rule);
+                rasterize_fill(&pb, &rt, eff_fill, fill_rule);
                 if ((eff_stroke & 0xFFu) != 0u && eff_sw > 0.0f) {
-                    rasterize_stroke(&pb, eff_stroke, eff_sw * vp.scale);
+                    rasterize_stroke(&pb, &rt, eff_stroke, eff_sw * vp.scale);
                 }
 
                 pb_reset(&pb, ctx);
@@ -663,15 +958,38 @@ static bool render_ir_with(svg_renderer_ctx_t *ctx, const svg_render_node_table_
 
 bool svg_renderer_render_ir(svg_renderer_ctx_t *ctx, const uint8_t *ir_buf, size_t ir_len, uint16_t clear_color) {
     if (!ctx) return false;
-    return render_ir_with(ctx, &ctx->node_tables[ctx->active_slot], ir_buf, ir_len, clear_color);
+    return render_ir_band_with(ctx, &ctx->node_tables[ctx->active_slot], ir_buf, ir_len,
+                               ctx->framebuffer, 0, ctx->height, ctx->width, clear_color);
 }
 
-bool svg_renderer_render_active(svg_renderer_ctx_t *ctx, uint16_t clear_color) {
+bool svg_renderer_render_ir_band(
+    svg_renderer_ctx_t *ctx,
+    const uint8_t *ir_buf,
+    size_t ir_len,
+    uint16_t *band_fb,
+    uint16_t band_y,
+    uint16_t band_h,
+    uint16_t stride_px,
+    uint16_t clear_color
+) {
+    if (!ctx) return false;
+    return render_ir_band_with(ctx, &ctx->node_tables[ctx->active_slot], ir_buf, ir_len,
+                               band_fb, band_y, band_h, stride_px, clear_color);
+}
+
+bool svg_renderer_render_active_band(
+    svg_renderer_ctx_t *ctx,
+    uint16_t *band_fb,
+    uint16_t band_y,
+    uint16_t band_h,
+    uint16_t stride_px,
+    uint16_t clear_color
+) {
     if (!ctx) return false;
 
-    /* spec/renderer_protocol.qnt renderBegin: ロック下でフレーム境界スワップ＋描画スロット確定 */
+    /* フレーム境界 (band_y == 0) でのみ A/B スワップを実行し、バンド途中のティアリングを防止 */
     ctx_lock(ctx);
-    if (ctx->commit_requested) {
+    if (band_y == 0 && ctx->commit_requested) {
         ctx->active_slot = (uint8_t)(1u - ctx->active_slot);
         ctx->pending_swap = false;
         ctx->commit_requested = false;
@@ -681,7 +999,12 @@ bool svg_renderer_render_active(svg_renderer_ctx_t *ctx, uint16_t clear_color) {
     size_t len = ctx->ir_slot_len[slot];
     ctx_unlock(ctx);
 
-    /* ロックなし描画: 以後 SCENE_FULL が書くのは裏 (= 1 - slot) のみ、active_slot を変えるのは本関数のみ */
     if (!buf || len == 0) return false;
-    return render_ir_with(ctx, &ctx->node_tables[slot], buf, len, clear_color);
+    return render_ir_band_with(ctx, &ctx->node_tables[slot], buf, len,
+                               band_fb, band_y, band_h, stride_px, clear_color);
+}
+
+bool svg_renderer_render_active(svg_renderer_ctx_t *ctx, uint16_t clear_color) {
+    if (!ctx) return false;
+    return svg_renderer_render_active_band(ctx, ctx->framebuffer, 0, ctx->height, ctx->width, clear_color);
 }

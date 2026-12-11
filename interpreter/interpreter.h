@@ -11,16 +11,57 @@ extern "C" {
 #define SVG_MAX_ID_ENTRIES  64u
 #define SVG_MAX_ID_NAME_LEN 32u
 
+typedef enum {
+    SVG_OK = 0,
+    SVG_ERR_INVALID_ARG,
+    SVG_ERR_EMPTY_SCENE,
+    SVG_ERR_IR_OVERFLOW
+} svg_compile_error_t;
+
 typedef struct {
     char     name[SVG_MAX_ID_NAME_LEN];
     uint16_t node_id;
 } svg_id_binding_t;
+
+/**
+ * Issue #4: <text> / <tspan> を公理1（Rendererは文字列を知らない）を保ったまま
+ * パス輪郭へ展開するためのプラグイン式グリフプロバイダ I/F。
+ * ライブラリ本体はフォントを持たず、呼び出し側（例: StackChan の mu_ttf）が
+ * 文字コード -> 輪郭（ベースライン y=0, SVG座標系）と送り幅を供給する。
+ */
+typedef struct {
+    bool (*move_to)(void *sink_ctx, float x, float y);
+    bool (*line_to)(void *sink_ctx, float x, float y);
+    bool (*quad_to)(void *sink_ctx, float qx, float qy, float x, float y);
+    bool (*cubic_to)(void *sink_ctx, float x1, float y1, float x2, float y2, float x, float y);
+    bool (*close_path)(void *sink_ctx);
+} svg_glyph_sink_t;
+
+/**
+ * codepoint (UTF-8 デコード済み Unicode 符号点) と font_size に対し、
+ * - sink != NULL のとき: ベースライン (0, 0) 基準・Y下向きの輪郭を sink へ出力する。
+ * - sink == NULL のとき: 輪郭を出力せず送り幅 (*out_advance) だけを返す（text-anchor 計測用）。
+ * 未定義グリフなら false を返す。
+ */
+typedef bool (*svg_glyph_provider_fn)(
+    uint32_t codepoint,
+    float font_size,
+    const svg_glyph_sink_t *sink,
+    void *sink_ctx,
+    float *out_advance,
+    void *user_arg
+);
 
 typedef struct {
     uint8_t *out_buf;
     size_t   out_cap;
     size_t   out_len;
     uint16_t next_node_id;
+    svg_compile_error_t last_error;
+
+    /* 任意のグリフ輪郭プロバイダ (NULL なら <text> は描画しない) */
+    svg_glyph_provider_fn glyph_provider;
+    void                 *glyph_user_arg;
 
     /* SVG id="..." -> IR node_id バインディング表 (動的アニメーション用) */
     svg_id_binding_t id_table[SVG_MAX_ID_ENTRIES];
@@ -30,8 +71,18 @@ typedef struct {
 void svg_interpreter_init(svg_interpreter_ctx_t *ctx, uint8_t *out_buf, size_t out_cap);
 
 /**
+ * <text> / <tspan> 用のグリフ輪郭プロバイダを登録する。
+ */
+void svg_interpreter_set_glyph_provider(
+    svg_interpreter_ctx_t *ctx,
+    svg_glyph_provider_fn provider,
+    void *user_arg
+);
+
+/**
  * 生SVG XMLをパースし、絶対座標のCubic Bezier / LineベースのバイナリIRへコンパイルする。
- * viewBox、ネストされた<g transform>、基本図形、全pathコマンド(A/Q/T/S/C/L/H/V/M/Z)に対応。
+ * viewBox・%座標・<defs>/非描画コンテナ除外・url(#grad)解決・<text>/<tspan>・
+ * ネスト<g transform>・基本図形・全pathコマンドに対応。
  */
 bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml, size_t svg_len);
 

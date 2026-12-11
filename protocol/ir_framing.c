@@ -159,3 +159,60 @@ size_t ir_cobs_decode(const uint8_t *in, size_t in_len, uint8_t *out, size_t out
     }
     return write_idx;
 }
+
+void ir_cobs_rx_init(ir_cobs_rx_t *rx, uint8_t *buf, size_t cap) {
+    if (!rx) return;
+    rx->buf = buf;
+    rx->cap = cap;
+    rx->len = 0;
+    rx->overflowing = false;
+    rx->frames_received = 0;
+    rx->overflow_drops = 0;
+}
+
+void ir_cobs_rx_reset(ir_cobs_rx_t *rx) {
+    if (!rx) return;
+    rx->len = 0;
+    rx->overflowing = false;
+}
+
+size_t ir_cobs_rx_feed(
+    ir_cobs_rx_t *rx,
+    const uint8_t *chunk,
+    size_t chunk_len,
+    ir_cobs_frame_cb_t on_frame,
+    void *user_arg
+) {
+    if (!rx || !rx->buf || rx->cap == 0 || (!chunk && chunk_len > 0)) {
+        return 0;
+    }
+
+    size_t completed = 0;
+    for (size_t i = 0; i < chunk_len; ++i) {
+        uint8_t b = chunk[i];
+        if (b == 0x00u) {
+            if (rx->overflowing) {
+                /* 溢れフレームを破棄し、次のフレーム先頭へ再同期 */
+                rx->overflowing = false;
+                rx->len = 0;
+            } else if (rx->len > 0) {
+                rx->frames_received++;
+                completed++;
+                if (on_frame) {
+                    on_frame(rx->buf, rx->len, user_arg);
+                }
+                rx->len = 0;
+            }
+            /* 空デリミタ (0x00 連続) はアイドル同期として無視 */
+        } else if (!rx->overflowing) {
+            if (rx->len < rx->cap) {
+                rx->buf[rx->len++] = b;
+            } else {
+                rx->overflowing = true;
+                rx->len = 0;
+                rx->overflow_drops++;
+            }
+        }
+    }
+    return completed;
+}
