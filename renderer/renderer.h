@@ -144,6 +144,9 @@ typedef struct {
     } clip_stack[SVG_RENDER_MAX_CLIP_DEPTH];
     uint8_t           clip_depth;
     uint16_t          clip_edge_used;
+
+    /* Issue #21: linearGradient 256-entry RGBA8888 LUT (未使用時 0 オーバーヘッド) */
+    uint32_t          grad_lut[256];
 } svg_renderer_ctx_t;
 
 void svg_renderer_init(svg_renderer_ctx_t *ctx, uint16_t *fb, uint16_t width, uint16_t height);
