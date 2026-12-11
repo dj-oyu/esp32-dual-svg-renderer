@@ -121,6 +121,7 @@ typedef struct {
     float  max_y;
     float  seg_min_y;
     float  seg_max_y;
+    bool   next_seg_subpath_start;
 } path_builder_t;
 
 static void pb_reset(path_builder_t *pb, svg_renderer_ctx_t *ctx) {
@@ -133,12 +134,15 @@ static void pb_reset(path_builder_t *pb, svg_renderer_ctx_t *ctx) {
     pb->max_y = -1e9f;
     pb->seg_min_y = 1e9f;
     pb->seg_max_y = -1e9f;
+    pb->next_seg_subpath_start = true;
 }
 
 static void pb_add_segment(path_builder_t *pb, float x0, float y0, float x1, float y1, bool for_stroke) {
     if (for_stroke && pb->seg_count < SVG_RENDER_MAX_SEGMENTS) {
         svg_render_seg_t *s = &pb->ctx->stroke_segs[pb->seg_count++];
         s->x0 = x0; s->y0 = y0; s->x1 = x1; s->y1 = y1;
+        s->flags = pb->next_seg_subpath_start ? SVG_SEG_FLAG_SUBPATH_START : 0u;
+        pb->next_seg_subpath_start = false;
         float sy0 = (y0 < y1) ? y0 : y1;
         float sy1 = (y0 > y1) ? y0 : y1;
         if (sy0 < pb->seg_min_y) pb->seg_min_y = sy0;
@@ -644,14 +648,251 @@ static void rasterize_stroke_aa(
     }
 }
 
+/* Issue #20: ストローク輪郭（butt/square/round cap + miter/bevel/round join）を
+ * 凸ポリゴン群として ctx->edges に展開し、NONZERO 塗りで厳密ラスタライズする。 */
+static void stroke_poly_flush_if_needed(
+    path_builder_t *pb,
+    const render_target_t *rt,
+    uint32_t stroke_rgba,
+    size_t needed_edges
+) {
+    if (pb->edge_count + needed_edges <= SVG_RENDER_MAX_EDGES) return;
+    rasterize_fill(pb, rt, stroke_rgba, IR_FILL_NONZERO);
+    pb->edge_count = 0;
+    pb->min_x = 1e9f; pb->max_x = -1e9f;
+    pb->min_y = 1e9f; pb->max_y = -1e9f;
+}
+
+static void stroke_emit_convex_poly(
+    path_builder_t *pb,
+    const render_target_t *rt,
+    uint32_t stroke_rgba,
+    const float *px,
+    const float *py,
+    size_t n
+) {
+    if (n < 3u) return;
+    float area2 = 0.0f;
+    for (size_t i = 0; i < n; ++i) {
+        size_t j = (i + 1u < n) ? (i + 1u) : 0u;
+        area2 += px[i] * py[j] - px[j] * py[i];
+    }
+    if (fabsf(area2) < 1e-6f) return;
+
+    stroke_poly_flush_if_needed(pb, rt, stroke_rgba, n);
+    if (area2 > 0.0f) {
+        for (size_t i = 0; i < n; ++i) {
+            size_t j = (i + 1u < n) ? (i + 1u) : 0u;
+            pb_add_segment(pb, px[i], py[i], px[j], py[j], false);
+        }
+    } else {
+        for (size_t i = 0; i < n; ++i) {
+            size_t j = (i == 0u) ? (n - 1u) : (i - 1u);
+            pb_add_segment(pb, px[i], py[i], px[j], py[j], false);
+        }
+    }
+}
+
+static void stroke_emit_round_fan(
+    path_builder_t *pb,
+    const render_target_t *rt,
+    uint32_t stroke_rgba,
+    float cx, float cy,
+    float r,
+    float a0, float da
+) {
+    int steps = (int)ceilf(fabsf(da) / 0.35f);
+    if (steps < 2) steps = 2;
+    if (steps > 14) steps = 14;
+    float px[16], py[16];
+    px[0] = cx; py[0] = cy;
+    for (int i = 0; i <= steps; ++i) {
+        float ang = a0 + da * ((float)i / (float)steps);
+        px[i + 1] = cx + cosf(ang) * r;
+        py[i + 1] = cy + sinf(ang) * r;
+    }
+    stroke_emit_convex_poly(pb, rt, stroke_rgba, px, py, (size_t)(steps + 2));
+}
+
+static void stroke_emit_cap(
+    path_builder_t *pb,
+    const render_target_t *rt,
+    uint32_t stroke_rgba,
+    float x, float y,
+    float dx, float dy,
+    float hw,
+    uint8_t linecap
+) {
+    if (linecap == IR_LINECAP_BUTT) return;
+    float nx = -dy, ny = dx;
+    if (linecap == IR_LINECAP_SQUARE) {
+        float px[4] = {
+            x + nx * hw,
+            x - nx * hw,
+            x + dx * hw - nx * hw,
+            x + dx * hw + nx * hw
+        };
+        float py[4] = {
+            y + ny * hw,
+            y - ny * hw,
+            y + dy * hw - ny * hw,
+            y + dy * hw + ny * hw
+        };
+        stroke_emit_convex_poly(pb, rt, stroke_rgba, px, py, 4u);
+    } else if (linecap == IR_LINECAP_ROUND) {
+        float a0 = atan2f(ny, nx);
+        stroke_emit_round_fan(pb, rt, stroke_rgba, x, y, hw, a0, -3.14159265f);
+    }
+}
+
+static void stroke_emit_join(
+    path_builder_t *pb,
+    const render_target_t *rt,
+    uint32_t stroke_rgba,
+    float x, float y,
+    float d1x, float d1y,
+    float d2x, float d2y,
+    float hw,
+    uint8_t linejoin,
+    float miter_limit
+) {
+    float cross = d1x * d2y - d1y * d2x;
+    float dot   = d1x * d2x + d1y * d2y;
+    if (fabsf(cross) < 1e-5f) {
+        if (dot < 0.0f && linejoin == IR_LINEJOIN_ROUND) {
+            float a0 = atan2f(-d1x, d1y);
+            stroke_emit_round_fan(pb, rt, stroke_rgba, x, y, hw, a0, 3.14159265f);
+        }
+        return;
+    }
+
+    float n1x, n1y, n2x, n2y;
+    if (cross > 0.0f) {
+        n1x =  d1y; n1y = -d1x;
+        n2x =  d2y; n2y = -d2x;
+    } else {
+        n1x = -d1y; n1y =  d1x;
+        n2x = -d2y; n2y =  d2x;
+    }
+    float o1x = x + n1x * hw, o1y = y + n1y * hw;
+    float o2x = x + n2x * hw, o2y = y + n2y * hw;
+
+    if (linejoin == IR_LINEJOIN_ROUND) {
+        float a1 = atan2f(n1y, n1x);
+        float a2 = atan2f(n2y, n2x);
+        float da = a2 - a1;
+        while (da >  3.14159265f) da -= 6.28318530f;
+        while (da < -3.14159265f) da += 6.28318530f;
+        stroke_emit_round_fan(pb, rt, stroke_rgba, x, y, hw, a1, da);
+        return;
+    }
+
+    if (linejoin == IR_LINEJOIN_MITER) {
+        float denom = 1.0f + (n1x * n2x + n1y * n2y);
+        if (denom > 1e-6f && (2.0f / denom) <= (miter_limit * miter_limit)) {
+            float scale = hw / denom;
+            float mx = x + (n1x + n2x) * scale;
+            float my = y + (n1y + n2y) * scale;
+            float px[4] = { x, o1x, mx, o2x };
+            float py[4] = { y, o1y, my, o2y };
+            stroke_emit_convex_poly(pb, rt, stroke_rgba, px, py, 4u);
+            return;
+        }
+    }
+
+    float px[3] = { x, o1x, o2x };
+    float py[3] = { y, o1y, o2y };
+    stroke_emit_convex_poly(pb, rt, stroke_rgba, px, py, 3u);
+}
+
+static void rasterize_stroke_poly(
+    path_builder_t *pb,
+    const render_target_t *rt,
+    uint32_t stroke_rgba,
+    float stroke_width_px,
+    uint8_t linecap,
+    uint8_t linejoin,
+    float miter_limit
+) {
+    svg_renderer_ctx_t *ctx = pb->ctx;
+    float hw = stroke_width_px * 0.5f;
+    if (hw < 0.5f) hw = 0.5f;
+    if (miter_limit < 1.0f) miter_limit = 1.0f;
+
+    pb->edge_count = 0;
+    pb->min_x = 1e9f; pb->max_x = -1e9f;
+    pb->min_y = 1e9f; pb->max_y = -1e9f;
+
+    size_t i = 0;
+    while (i < pb->seg_count) {
+        size_t j = i + 1u;
+        while (j < pb->seg_count && !(ctx->stroke_segs[j].flags & SVG_SEG_FLAG_SUBPATH_START)) {
+            j++;
+        }
+        bool is_closed = ((ctx->stroke_segs[j - 1u].flags & SVG_SEG_FLAG_SUBPATH_CLOSE) != 0u);
+
+        float first_dx = 0.0f, first_dy = 0.0f, first_x = 0.0f, first_y = 0.0f;
+        float prev_dx = 0.0f, prev_dy = 0.0f, prev_x1 = 0.0f, prev_y1 = 0.0f;
+        bool has_prev = false;
+
+        for (size_t k = i; k < j; ++k) {
+            const svg_render_seg_t *s = &ctx->stroke_segs[k];
+            float dx = s->x1 - s->x0;
+            float dy = s->y1 - s->y0;
+            float len = sqrtf(dx * dx + dy * dy);
+            if (len < 1e-5f) continue;
+            dx /= len;
+            dy /= len;
+
+            float nx = -dy * hw, ny = dx * hw;
+            float qx[4] = { s->x0 + nx, s->x1 + nx, s->x1 - nx, s->x0 - nx };
+            float qy[4] = { s->y0 + ny, s->y1 + ny, s->y1 - ny, s->y0 - ny };
+            stroke_emit_convex_poly(pb, rt, stroke_rgba, qx, qy, 4u);
+
+            if (!has_prev) {
+                first_dx = dx; first_dy = dy;
+                first_x = s->x0; first_y = s->y0;
+                has_prev = true;
+            } else {
+                stroke_emit_join(pb, rt, stroke_rgba, s->x0, s->y0,
+                                 prev_dx, prev_dy, dx, dy, hw, linejoin, miter_limit);
+            }
+            prev_dx = dx; prev_dy = dy;
+            prev_x1 = s->x1; prev_y1 = s->y1;
+        }
+
+        if (has_prev) {
+            if (is_closed) {
+                stroke_emit_join(pb, rt, stroke_rgba, first_x, first_y,
+                                 prev_dx, prev_dy, first_dx, first_dy, hw, linejoin, miter_limit);
+            } else {
+                stroke_emit_cap(pb, rt, stroke_rgba, first_x, first_y, -first_dx, -first_dy, hw, linecap);
+                stroke_emit_cap(pb, rt, stroke_rgba, prev_x1, prev_y1,  prev_dx,  prev_dy,  hw, linecap);
+            }
+        }
+        i = j;
+    }
+
+    if (pb->edge_count > 0) {
+        rasterize_fill(pb, rt, stroke_rgba, IR_FILL_NONZERO);
+    }
+}
+
 static void rasterize_stroke(
     path_builder_t *pb,
     const render_target_t *rt,
     uint32_t stroke_rgba,
-    float stroke_width_px
+    float stroke_width_px,
+    uint8_t linecap,
+    uint8_t linejoin,
+    float miter_limit
 ) {
     svg_renderer_ctx_t *ctx = pb->ctx;
     if ((stroke_rgba & 0xFFu) == 0u || stroke_width_px <= 0.0f || pb->seg_count == 0) return;
+    if (linecap != IR_LINECAP_ROUND || linejoin != IR_LINEJOIN_ROUND) {
+        rasterize_stroke_poly(pb, rt, stroke_rgba, stroke_width_px, linecap, linejoin, miter_limit);
+        return;
+    }
     if (ctx->antialias && ctx->width <= SVG_RENDER_MAX_WIDTH) {
         rasterize_stroke_aa(pb, rt, stroke_rgba, stroke_width_px);
         return;
@@ -968,6 +1209,11 @@ static bool detect_fullscreen_opaque_bg(
                 stroke_width = Q16_16_TO_FLOAT(qw);
                 break;
             }
+            case IR_OP_SET_STROKE_STYLE: {
+                if (pos + 6u > ir_len) return false;
+                pos += 6u;
+                break;
+            }
             case IR_OP_MOVE_TO: {
                 if (n_pts != 0 || pos + 8u > ir_len) return false;
                 q16_16_t qx, qy;
@@ -1110,6 +1356,7 @@ static bool exec_render_geom_op(
             gs->start_y = gs->cur_y;
             gs->has_subpath = true;
             gs->subpath_closed = false;
+            gs->pb->next_seg_subpath_start = true;
             *pos_io = pos;
             return true;
         }
@@ -1291,12 +1538,18 @@ static bool exec_render_geom_op(
         }
         case IR_OP_CLOSE_PATH: {
             if (gs->has_subpath && !gs->subpath_closed) {
-                pb_add_segment(gs->pb, gs->cur_x, gs->cur_y, gs->start_x, gs->start_y, true);
+                if (fabsf(gs->cur_x - gs->start_x) > 1e-4f || fabsf(gs->cur_y - gs->start_y) > 1e-4f) {
+                    pb_add_segment(gs->pb, gs->cur_x, gs->cur_y, gs->start_x, gs->start_y, true);
+                }
+                if (gs->pb->seg_count > 0) {
+                    gs->pb->ctx->stroke_segs[gs->pb->seg_count - 1u].flags |= SVG_SEG_FLAG_SUBPATH_CLOSE;
+                }
                 gs->ir_cur_x = gs->ir_start_x;
                 gs->ir_cur_y = gs->ir_start_y;
                 gs->cur_x = gs->start_x;
                 gs->cur_y = gs->start_y;
                 gs->subpath_closed = true;
+                gs->pb->next_seg_subpath_start = true;
             }
             *pos_io = pos;
             return true;
@@ -1347,6 +1600,9 @@ static bool render_ir_rect_with(
     uint8_t  fill_rule = IR_FILL_NONZERO;
     uint32_t stroke_rgba = 0u;
     float    stroke_width = 0.0f;
+    uint8_t  stroke_cap = IR_LINECAP_BUTT;
+    uint8_t  stroke_join = IR_LINEJOIN_MITER;
+    float    stroke_miter_limit = 4.0f;
     size_t   pos = 0;
 
     /* Issue #11: 先頭が全画面不透明な静的背景矩形なら clear_color の二重書きを省略 */
@@ -1489,6 +1745,17 @@ static bool render_ir_rect_with(
                 stroke_width = Q16_16_TO_FLOAT(qw);
                 break;
             }
+            case IR_OP_SET_STROKE_STYLE: {
+                if (geom_active) geom_clean = false;
+                if (pos + 6u > ir_len) return false;
+                stroke_cap = ir_buf[pos++];
+                stroke_join = ir_buf[pos++];
+                q16_16_t qml;
+                memcpy(&qml, ir_buf + pos, 4); pos += 4;
+                stroke_miter_limit = Q16_16_TO_FLOAT(qml);
+                if (stroke_miter_limit < 1.0f) stroke_miter_limit = 1.0f;
+                break;
+            }
             case IR_OP_MOVE_TO:
             case IR_OP_LINE_TO:
             case IR_OP_QUAD_TO:
@@ -1577,7 +1844,7 @@ static bool render_ir_rect_with(
 
                 rasterize_fill(&pb, &rt, eff_fill, fill_rule);
                 if ((eff_stroke & 0xFFu) != 0u && eff_sw > 0.0f) {
-                    rasterize_stroke(&pb, &rt, eff_stroke, eff_sw * vp.scale);
+                    rasterize_stroke(&pb, &rt, eff_stroke, eff_sw * vp.scale, stroke_cap, stroke_join, stroke_miter_limit);
                 }
 
                 if (build_cache && geom_active && geom_clean &&
@@ -1591,7 +1858,8 @@ static bool render_ir_rect_with(
                         ent->y_min = 32767;
                         ent->y_max = -32768;
                     } else {
-                        float pad = has_stroke ? (eff_sw * vp.scale * 0.5f + 1.5f) : 0.0f;
+                        float m_mul = (stroke_join == IR_LINEJOIN_MITER) ? stroke_miter_limit : 1.5f;
+                        float pad = has_stroke ? (eff_sw * vp.scale * 0.5f * m_mul + 1.5f) : 0.0f;
                         ent->y_min = clamp_y_i16(floorf(gs.path_y_min - pad));
                         ent->y_max = clamp_y_i16(ceilf(gs.path_y_max + pad));
                     }
@@ -1834,6 +2102,8 @@ static bool compute_node_bboxes(
     uint32_t fill_rgba = 0xFFFFFFFFu;
     uint32_t stroke_rgba = 0u;
     float    stroke_width = 0.0f;
+    uint8_t  stroke_join = IR_LINEJOIN_MITER;
+    float    stroke_miter_limit = 4.0f;
 
     bbox_geom_state_t bs;
     memset(&bs, 0, sizeof(bs));
@@ -1897,6 +2167,16 @@ static bool compute_node_bboxes(
                 stroke_width = Q16_16_TO_FLOAT(qw);
                 break;
             }
+            case IR_OP_SET_STROKE_STYLE: {
+                if (pos + 6u > ir_len) return false;
+                pos++; /* stroke_cap */
+                stroke_join = ir_buf[pos++];
+                q16_16_t qml;
+                memcpy(&qml, ir_buf + pos, 4); pos += 4;
+                stroke_miter_limit = Q16_16_TO_FLOAT(qml);
+                if (stroke_miter_limit < 1.0f) stroke_miter_limit = 1.0f;
+                break;
+            }
             case IR_OP_MOVE_TO:
             case IR_OP_LINE_TO:
             case IR_OP_QUAD_TO:
@@ -1942,7 +2222,8 @@ static bool compute_node_bboxes(
                     bool has_fill = ((eff_fill & 0xFFu) != 0u);
                     bool has_stroke = ((eff_stroke & 0xFFu) != 0u && eff_sw > 0.0f);
                     if (has_fill || has_stroke) {
-                        float pad = has_stroke ? (eff_sw * vp.scale * 0.5f + 2.0f) : 2.0f;
+                        float m_mul = (stroke_join == IR_LINEJOIN_MITER) ? stroke_miter_limit : 1.5f;
+                        float pad = has_stroke ? (eff_sw * vp.scale * 0.5f * m_mul + 2.0f) : 2.0f;
                         int32_t bx0 = (int32_t)floorf(bs.pmin_x - pad);
                         int32_t by0 = (int32_t)floorf(bs.pmin_y - pad);
                         int32_t bx1 = (int32_t)ceilf(bs.pmax_x + pad) + 1;
