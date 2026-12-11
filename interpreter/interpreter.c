@@ -3943,8 +3943,12 @@ static bool compile_xml_fragment(
             continue;
         }
 
+        bool allow_anim = (use_depth == 0) || cur.clip_geom_only || cur.in_mask_def;
+        bool is_clip_or_mask_root =
+            (cur.clip_geom_only && STREQ_CI_LIT(tag_start, tag_len, "clipPath")) ||
+            (cur.in_mask_def && STREQ_CI_LIT(tag_start, tag_len, "mask"));
         bool has_opacity_anim = false;
-        bool has_anim_child = (ctx->anim_timeline != NULL && !self_closing && use_depth == 0)
+        bool has_anim_child = (ctx->anim_timeline != NULL && !self_closing && allow_anim && !is_clip_or_mask_root)
                               ? element_has_direct_anim_child(p, end, &has_opacity_anim)
                               : false;
         float parent_opacity = cur.opacity;
@@ -3985,7 +3989,7 @@ static bool compile_xml_fragment(
                 local_xf = fmat_mul(local_xf, ut);
             }
         }
-        const xml_attr_t *id_attr = (use_depth == 0) ? find_attr(attrs, attr_count, "id") : NULL;
+        const xml_attr_t *id_attr = (allow_anim && !is_clip_or_mask_root) ? find_attr(attrs, attr_count, "id") : NULL;
 
         if (STREQ_CI_LIT(tag_start, tag_len, "svg")) {
             const xml_attr_t *vb = find_attr(attrs, attr_count, "viewBox");
@@ -4028,7 +4032,18 @@ static bool compile_xml_fragment(
         if ((id_attr && id_attr->val_len > 0) || has_anim_child) {
             uint16_t nid = 0u;
             if (id_attr && id_attr->val_len > 0) {
-                nid = register_node_id(ctx, id_attr->val, id_attr->val_len);
+                if (use_depth > 0) {
+                    for (size_t ii = 0; ii < ctx->id_count; ++ii) {
+                        if (strlen(ctx->id_table[ii].name) == id_attr->val_len &&
+                            memcmp(ctx->id_table[ii].name, id_attr->val, id_attr->val_len) == 0) {
+                            nid = ctx->id_table[ii].node_id;
+                            break;
+                        }
+                    }
+                }
+                if (nid == 0u) {
+                    nid = register_node_id(ctx, id_attr->val, id_attr->val_len);
+                }
             } else if (ctx->next_node_id < IR_MAX_NODES) {
                 nid = ctx->next_node_id++;
             }
@@ -4052,7 +4067,16 @@ static bool compile_xml_fragment(
                 bool is_group_elem = STREQ_CI_LIT(tag_start, tag_len, "g") ||
                                      STREQ_CI_LIT(tag_start, tag_len, "use") ||
                                      STREQ_CI_LIT(tag_start, tag_len, "symbol");
-                if (is_anim_target) {
+                bool already_registered_in_tl = false;
+                if (is_anim_target && use_depth > 0 && id_attr && id_attr->val_len > 0) {
+                    for (size_t ti = 0; ti < ctx->anim_timeline->node_count; ++ti) {
+                        if (ctx->anim_timeline->nodes[ti].node_id == nid) {
+                            already_registered_in_tl = true;
+                            break;
+                        }
+                    }
+                }
+                if (is_anim_target && !already_registered_in_tl) {
                     float bx = 0.0f, by = 0.0f;
                     if (STREQ_CI_LIT(tag_start, tag_len, "circle") || STREQ_CI_LIT(tag_start, tag_len, "ellipse")) {
                         bx = attr_length(attrs, attr_count, "cx", vb_w, 0.0f);
@@ -4118,6 +4142,7 @@ static bool compile_xml_fragment(
                     svg_state_t clip_st = cur;
                     clip_st.clip_geom_only = true;
                     clip_st.clip_rule = IR_FILL_NONZERO;
+                    clip_st.anim_node_idx = -1;
                     clip_st.emitted_begin_node = false;
                     clip_st.emitted_push_clip = false;
                     clip_st.emitted_push_mask = false;
@@ -4192,6 +4217,7 @@ static bool compile_xml_fragment(
                     mask_st.opacity = 1.0f;
                     mask_st.fill_opacity = 1.0f;
                     mask_st.stroke_opacity = 1.0f;
+                    mask_st.anim_node_idx = -1;
                     mask_st.emitted_begin_node = false;
                     mask_st.emitted_push_clip = false;
                     mask_st.emitted_push_mask = false;
