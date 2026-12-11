@@ -1779,6 +1779,125 @@ static void test_issue_19_clip_path(void) {
     printf("[PASS] 18. Issue #19 clip-path (circle/rect/nested/style/stroke, AA+bands+zero-heap) verified.\n");
 }
 
+
+static void test_issue_21_linear_gradient(void) {
+    static uint8_t ir[16384];
+    static uint16_t fb_a[190 * 130];
+    static uint16_t fb_band[190 * 130];
+
+    /* 1. Issue #21 再現 SVG: #f43 -> #4af 水平リニアグラデーション */
+    const char *svg_lg =
+        "<svg viewBox='0 0 190 130'>"
+        "  <defs>"
+        "    <linearGradient id='lg' x1='0' y1='0' x2='1' y2='0'>"
+        "      <stop offset='0' stop-color='#f43'/>"
+        "      <stop offset='1' stop-color='#4af'/>"
+        "    </linearGradient>"
+        "  </defs>"
+        "  <rect x='20' y='20' width='150' height='90' fill='url(#lg)'/>"
+        "</svg>";
+
+    svg_interpreter_ctx_t interp;
+    g_forbid_heap = true;
+    svg_interpreter_init(&interp, ir, sizeof(ir));
+    assert(svg_interpreter_compile_svg(&interp, svg_lg, strlen(svg_lg)));
+    assert(interp.out_len > 0u);
+
+    int max_dr5 = 0, max_dg6 = 0, max_db5 = 0;
+    for (int aa = 0; aa <= 1; ++aa) {
+        svg_renderer_init(&g_rend, fb_a, 190, 130);
+        svg_renderer_set_antialias(&g_rend, aa != 0);
+        assert(svg_renderer_render_ir(&g_rend, ir, interp.out_len, 0x0000u));
+
+        for (int y = 21; y < 109; ++y) {
+            for (int x = 21; x < 169; ++x) {
+                float t = (((float)x + 0.5f) - 20.0f) / 150.0f;
+                if (t < 0.0f) t = 0.0f;
+                if (t > 1.0f) t = 1.0f;
+                int er = (int)(255.0f + (68.0f  - 255.0f) * t + 0.5f);
+                int eg = (int)(68.0f  + (170.0f - 68.0f)  * t + 0.5f);
+                int eb = (int)(51.0f  + (255.0f - 51.0f)  * t + 0.5f);
+                uint16_t exp565 = pack_rgb565((uint8_t)er, (uint8_t)eg, (uint8_t)eb);
+                uint16_t got565 = fb_a[y * 190 + x];
+
+                int dr5 = abs((int)(got565 >> 11) - (int)(exp565 >> 11));
+                int dg6 = abs((int)((got565 >> 5) & 0x3Fu) - (int)((exp565 >> 5) & 0x3Fu));
+                int db5 = abs((int)(got565 & 0x1Fu) - (int)(exp565 & 0x1Fu));
+                if (dr5 > max_dr5) max_dr5 = dr5;
+                if (dg6 > max_dg6) max_dg6 = dg6;
+                if (db5 > max_db5) max_db5 = db5;
+            }
+        }
+        assert(max_dr5 <= 1 && max_dg6 <= 1 && max_db5 <= 1);
+        /* 矩形外は黒 */
+        assert(fb_a[10 * 190 + 95] == 0x0000u);
+        assert(fb_a[60 * 190 + 10] == 0x0000u);
+
+        /* バンドレンダリングとビット完全一致 */
+        for (uint16_t by = 0; by < 130; by = (uint16_t)(by + 16u)) {
+            uint16_t bh = (uint16_t)((by + 16u <= 130u) ? 16u : (130u - by));
+            assert(svg_renderer_render_ir_band(&g_rend, ir, interp.out_len,
+                                               fb_band + (size_t)by * 190u, by, bh, 190u, 0x0000u));
+        }
+        assert(memcmp(fb_a, fb_band, sizeof(fb_a)) == 0);
+    }
+
+    /* 2. 3 ストップ垂直 (% 座標) + userSpaceOnUse + stop-opacity + clip-path 併用 */
+    const char *svg_multi =
+        "<svg viewBox='0 0 190 130'>"
+        "  <defs>"
+        "    <linearGradient id='v3' x1='0%' y1='0%' x2='0%' y2='100%'>"
+        "      <stop offset='0%' stop-color='#ff0000'/>"
+        "      <stop offset='50%' stop-color='#00ff00'/>"
+        "      <stop offset='100%' stop-color='#0000ff'/>"
+        "    </linearGradient>"
+        "    <linearGradient id='usu' gradientUnits='userSpaceOnUse' x1='100' y1='20' x2='180' y2='20'>"
+        "      <stop offset='0' stop-color='#ffffff' stop-opacity='1'/>"
+        "      <stop offset='1' stop-color='#ffffff' stop-opacity='0'/>"
+        "    </linearGradient>"
+        "    <clipPath id='cp'><circle cx='140' cy='65' r='30'/></clipPath>"
+        "  </defs>"
+        "  <rect x='10' y='15' width='70' height='100' fill='url(#v3)'/>"
+        "  <rect x='100' y='20' width='80' height='90' fill='url(#usu)' clip-path='url(#cp)'/>"
+        "</svg>";
+
+    svg_interpreter_init(&interp, ir, sizeof(ir));
+    assert(svg_interpreter_compile_svg(&interp, svg_multi, strlen(svg_multi)));
+    svg_renderer_init(&g_rend, fb_a, 190, 130);
+    svg_renderer_set_antialias(&g_rend, true);
+    assert(svg_renderer_render_ir(&g_rend, ir, interp.out_len, 0x0000u));
+
+    uint8_t r, g, b;
+    /* v3: 上端=赤, 中央=緑, 下端=青 */
+    rgb565_to_rgb888(fb_a[16 * 190 + 45], &r, &g, &b);
+    assert(r > 230 && g < 30 && b < 30);
+    rgb565_to_rgb888(fb_a[65 * 190 + 45], &r, &g, &b);
+    assert(g > 230 && r < 30 && b < 30);
+    rgb565_to_rgb888(fb_a[113 * 190 + 45], &r, &g, &b);
+    assert(b > 230 && r < 30 && g < 30);
+    /* usu + clip-path: 円内左 (118, 65) は明るく、円内右 (162, 65) は暗め、円外 (105, 25) は黒 */
+    uint8_t rl, gl, bl, rr, gr, br;
+    rgb565_to_rgb888(fb_a[65 * 190 + 118], &rl, &gl, &bl);
+    rgb565_to_rgb888(fb_a[65 * 190 + 162], &rr, &gr, &br);
+    assert(rl > rr + 80 && gl > gr + 80 && bl > br + 80);
+    assert(fb_a[25 * 190 + 105] == 0x0000u);
+
+    /* 3. 不正 IR ガード: 切り詰め / stop_count < 2 / stop_count > IR_MAX_GRAD_STOPS */
+    uint8_t bad_trunc[] = { IR_OP_SET_FILL_GRAD, 0, 0, 0 };
+    assert(!svg_renderer_render_ir(&g_rend, bad_trunc, sizeof(bad_trunc), 0x0000u));
+    uint8_t bad_cnt1[27];
+    memset(bad_cnt1, 0, sizeof(bad_cnt1));
+    bad_cnt1[0] = IR_OP_SET_FILL_GRAD;
+    bad_cnt1[18] = 1u;
+    assert(!svg_renderer_render_ir(&g_rend, bad_cnt1, sizeof(bad_cnt1), 0x0000u));
+    bad_cnt1[18] = (uint8_t)(IR_MAX_GRAD_STOPS + 1u);
+    assert(!svg_renderer_render_ir(&g_rend, bad_cnt1, sizeof(bad_cnt1), 0x0000u));
+    g_forbid_heap = false;
+
+    printf("[PASS] 19. Issue #21 linearGradient (multi-stop/%%/%s, max RGB565 diff=%d/%d/%d <= 1, AA+clip+bands+zero-heap) verified.\n",
+           "userSpaceOnUse", max_dr5, max_dg6, max_db5);
+}
+
 int main(void) {
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
@@ -1799,6 +1918,7 @@ int main(void) {
     test_issue_29_svg_animate();
     test_issue_20_stroke_cap_join();
     test_issue_19_clip_path();
+    test_issue_21_linear_gradient();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }
