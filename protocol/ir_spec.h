@@ -77,6 +77,8 @@ typedef enum {
     IR_OP_END_NODE      = 0x11,
     IR_OP_PUSH_CLIP     = 0x12, /* clip_rule (uint8_t); 現在のパスをクリップ領域として積む */
     IR_OP_POP_CLIP      = 0x13, /* クリップスタックを 1 段ポップ */
+    IR_OP_PUSH_MASK     = 0x14, /* byte_len (uint16_t) + マスク用 IR 列 (輝度 -> アルファ) */
+    IR_OP_POP_MASK      = 0x15, /* マスクスタックを 1 段ポップ */
     IR_OP_SET_FILL      = 0x20, /* RGBA8888 (uint32_t) + fill_rule (uint8_t) */
     IR_OP_SET_STROKE       = 0x21, /* RGBA8888 (uint32_t) + width (q16_16_t) */
     IR_OP_SET_STROKE_STYLE = 0x22, /* linecap (u8) + linejoin (u8) + miter_limit (q16_16_t) */

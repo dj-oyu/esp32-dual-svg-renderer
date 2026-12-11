@@ -90,8 +90,10 @@ typedef struct {
     uint16_t  band_y;
     uint16_t  band_end_y; /* exclusive */
     uint16_t  stride_px;
-    bool      swap;
-    bool      has_path_clip;
+    bool           swap;
+    bool           has_path_clip;
+    const uint8_t *mask_buf;
+    uint16_t       mask_stride;
 } render_target_t;
 
 static void transform_to_screen(
@@ -474,7 +476,8 @@ static void fill_grad_span(
     uint8_t cov8,
     const screen_grad_t *sg,
     bool swap,
-    const uint8_t *cm
+    const uint8_t *cm,
+    const uint8_t *mm
 ) {
     if (x0 > x1 || cov8 == 0u) return;
     if (!sg->is_radial) {
@@ -487,7 +490,9 @@ static void fill_grad_span(
             float tc = apply_grad_spread(t, sg->spread);
             uint32_t rgba = sg->lut[(uint32_t)(tc * 255.0f + 0.5f)];
             uint32_t sa = rgba & 0xFFu;
-            uint8_t eff_a = (cov8 == 255u) ? (uint8_t)sa : (uint8_t)div255_exact(sa * (uint32_t)cov8 + 127u);
+            uint32_t eff = (cov8 == 255u) ? sa : div255_exact(sa * (uint32_t)cov8 + 127u);
+            if (mm) eff = div255_exact(eff * (uint32_t)mm[x] + 127u);
+            uint8_t eff_a = (uint8_t)eff;
             if (eff_a == 255u) {
                 row[x] = pack_rgba_to_rgb565(rgba, swap);
             } else if (eff_a > 0u) {
@@ -518,7 +523,9 @@ static void fill_grad_span(
             float tc = apply_grad_spread(t, sg->spread);
             uint32_t rgba = sg->lut[(uint32_t)(tc * 255.0f + 0.5f)];
             uint32_t sa = rgba & 0xFFu;
-            uint8_t eff_a = (cov8 == 255u) ? (uint8_t)sa : (uint8_t)div255_exact(sa * (uint32_t)cov8 + 127u);
+            uint32_t eff = (cov8 == 255u) ? sa : div255_exact(sa * (uint32_t)cov8 + 127u);
+            if (mm) eff = div255_exact(eff * (uint32_t)mm[x] + 127u);
+            uint8_t eff_a = (uint8_t)eff;
             if (eff_a == 255u) {
                 row[x] = pack_rgba_to_rgb565(rgba, swap);
             } else if (eff_a > 0u) {
@@ -651,6 +658,7 @@ static void rasterize_fill_aa(
 
         uint16_t *row = rt->fb + (size_t)(y - (int32_t)rt->band_y) * (size_t)rt->stride_px;
         const uint8_t *cm = rt->has_path_clip ? ensure_clip_row(ctx, y, rt) : NULL;
+        const uint8_t *mm = rt->mask_buf ? (rt->mask_buf + (size_t)(y - (int32_t)rt->band_y) * (size_t)rt->mask_stride) : NULL;
         float acc = 0.0f;
         uint8_t cur_eff_a = 0u;
         int32_t x = x_min;
@@ -663,7 +671,14 @@ static void rasterize_fill_aa(
                 int32_t wx0 = (x < clip_x0) ? clip_x0 : x;
                 if (wx0 < run_end && cur_eff_a > 0u) {
                     if (sg) {
-                        fill_grad_span(row, wx0, run_end - 1, y, cur_eff_a, sg, rt->swap, cm);
+                        fill_grad_span(row, wx0, run_end - 1, y, cur_eff_a, sg, rt->swap, cm, mm);
+                    } else if (mm) {
+                        for (int32_t mx = wx0; mx < run_end; ++mx) {
+                            if (cm && !cm[mx]) continue;
+                            uint8_t ma = (cur_eff_a == 255u) ? mm[mx] : (uint8_t)div255_exact((uint32_t)cur_eff_a * (uint32_t)mm[mx] + 127u);
+                            if (ma == 255u) row[mx] = solid565;
+                            else if (ma > 0u) row[mx] = blend_pixel(row[mx], rgb_only | (uint32_t)ma, rt->swap);
+                        }
                     } else if (!cm) {
                         if (cur_eff_a == 255u) {
                             svg_pie_fill_u16(row + wx0, (size_t)(run_end - wx0), solid565);
@@ -711,11 +726,14 @@ static void rasterize_fill_aa(
             cur_eff_a = eff_a;
             if (x >= clip_x0 && eff_a > 0u && (!cm || cm[x])) {
                 if (sg) {
-                    fill_grad_span(row, x, x, y, eff_a, sg, rt->swap, NULL);
-                } else if (eff_a == 255u) {
-                    row[x] = solid565;
+                    fill_grad_span(row, x, x, y, eff_a, sg, rt->swap, NULL, mm);
                 } else {
-                    row[x] = blend_pixel(row[x], rgb_only | (uint32_t)eff_a, rt->swap);
+                    uint8_t fa = mm ? (uint8_t)div255_exact((uint32_t)eff_a * (uint32_t)mm[x] + 127u) : eff_a;
+                    if (fa == 255u) {
+                        row[x] = solid565;
+                    } else if (fa > 0u) {
+                        row[x] = blend_pixel(row[x], rgb_only | (uint32_t)fa, rt->swap);
+                    }
                 }
             }
             x++;
@@ -810,7 +828,19 @@ static void rasterize_fill(
 
             if (sg) {
                 const uint8_t *cm = rt->has_path_clip ? ensure_clip_row(ctx, y, rt) : NULL;
-                fill_grad_span(row, x0, x1, y, 255u, sg, rt->swap, cm);
+                const uint8_t *mm = rt->mask_buf ? (rt->mask_buf + (size_t)(y - (int32_t)rt->band_y) * (size_t)rt->mask_stride) : NULL;
+                fill_grad_span(row, x0, x1, y, 255u, sg, rt->swap, cm, mm);
+            } else if (rt->mask_buf) {
+                const uint8_t *cm = rt->has_path_clip ? ensure_clip_row(ctx, y, rt) : NULL;
+                const uint8_t *mm = rt->mask_buf + (size_t)(y - (int32_t)rt->band_y) * (size_t)rt->mask_stride;
+                uint32_t base_a = fill_rgba & 0xFFu;
+                uint32_t rgb_only = fill_rgba & 0xFFFFFF00u;
+                for (int32_t mx = x0; mx <= x1; ++mx) {
+                    if (cm && !cm[mx]) continue;
+                    uint8_t ma = opaque ? mm[mx] : (uint8_t)div255_exact(base_a * (uint32_t)mm[mx] + 127u);
+                    if (ma == 255u) row[mx] = solid565;
+                    else if (ma > 0u) row[mx] = blend_pixel(row[mx], rgb_only | (uint32_t)ma, rt->swap);
+                }
             } else if (!rt->has_path_clip) {
                 size_t span_len = (size_t)(x1 - x0 + 1);
                 if (opaque) {
@@ -1201,7 +1231,7 @@ static void rasterize_stroke(
 ) {
     svg_renderer_ctx_t *ctx = pb->ctx;
     if ((stroke_rgba & 0xFFu) == 0u || stroke_width_px <= 0.0f || pb->seg_count == 0) return;
-    if (linecap != IR_LINECAP_ROUND || linejoin != IR_LINEJOIN_ROUND || rt->has_path_clip) {
+    if (linecap != IR_LINECAP_ROUND || linejoin != IR_LINEJOIN_ROUND || rt->has_path_clip || rt->mask_buf != NULL) {
         rasterize_stroke_poly(pb, rt, stroke_rgba, stroke_width_px, linecap, linejoin, miter_limit);
         return;
     }
@@ -1871,7 +1901,7 @@ static bool exec_render_geom_op(
     }
 }
 
-static bool render_ir_rect_with(
+static bool render_ir_rect_core(
     svg_renderer_ctx_t *ctx,
     const svg_render_node_table_t *nt,
     const uint8_t *ir_buf,
@@ -1882,7 +1912,10 @@ static bool render_ir_rect_with(
     uint16_t band_y,
     uint16_t band_h,
     uint16_t stride_px,
-    uint16_t clear_color
+    uint16_t clear_color,
+    bool is_mask_pass,
+    const viewport_xform_t *init_vp,
+    const ir_matrix2d_t *init_xform
 ) {
     if (!ctx || !nt || !band_fb || !ir_buf || ctx->width == 0 || ctx->height == 0) {
         return false;
@@ -1898,6 +1931,10 @@ static bool render_ir_rect_with(
     if (clip_x1 > ctx->width) clip_x1 = ctx->width;
     if (clip_x0 >= clip_x1) return true;
 
+    uint8_t base_mask_depth = ctx->mask_depth;
+    uint8_t saved_clip_depth = ctx->clip_depth;
+    uint16_t saved_clip_edges = ctx->clip_edge_used;
+
     render_target_t rt;
     rt.fb = band_fb;
     rt.clip_x0 = clip_x0;
@@ -1907,13 +1944,22 @@ static bool render_ir_rect_with(
     rt.band_y = band_y;
     rt.band_end_y = band_end_y;
     rt.stride_px = stride_px;
-    rt.swap = ctx->swap_rgb565_bytes;
+    rt.swap = is_mask_pass ? false : ctx->swap_rgb565_bytes;
     rt.has_path_clip = false;
-    ctx->clip_depth = 0u;
-    ctx->clip_edge_used = 0u;
+    rt.mask_buf = NULL;
+    rt.mask_stride = ctx->width;
+    if (!is_mask_pass) {
+        ctx->clip_depth = 0u;
+        ctx->clip_edge_used = 0u;
+        ctx->mask_depth = 0u;
+        base_mask_depth = 0u;
+        saved_clip_depth = 0u;
+        saved_clip_edges = 0u;
+    }
     ctx->clip_row_y = -1;
 
     viewport_xform_t vp = { 1.0f, 0.0f, 0.0f };
+    if (init_vp) vp = *init_vp;
     uint32_t fill_rgba = 0xFFFFFFFFu;
     fill_grad_t fill_grad;
     memset(&fill_grad, 0, sizeof(fill_grad));
@@ -1926,7 +1972,8 @@ static bool render_ir_rect_with(
     size_t   pos = 0;
 
     /* Issue #11: 先頭が全画面不透明な静的背景矩形なら clear_color の二重書きを省略 */
-    if (detect_fullscreen_opaque_bg(ctx, ir_buf, ir_len,
+    if (!is_mask_pass &&
+        detect_fullscreen_opaque_bg(ctx, ir_buf, ir_len,
                                     &vp, &fill_rgba, &fill_rule,
                                     &stroke_rgba, &stroke_width, &pos)) {
         uint16_t enc_bg = encode_pixel(rgba8888_to_rgb565(fill_rgba), rt.swap);
@@ -1940,14 +1987,14 @@ static bool render_ir_rect_with(
     node_stack_entry_t node_stack[IR_MAX_PATH_DEPTH];
     size_t nsp = 0;
     node_stack[0].node_id = 0;
-    node_stack[0].xform = matrix_identity();
+    node_stack[0].xform = init_xform ? *init_xform : matrix_identity();
 
     path_builder_t pb;
     pb_reset(&pb, ctx);
 
     /* Issue #12: バンド描画時のパス Y 範囲キャッシュ制御 */
     bool is_x_clipped = (clip_x0 > 0 || clip_x1 < ctx->width);
-    bool is_banded = (!is_x_clipped && eff_band_h < ctx->height);
+    bool is_banded = (!is_mask_pass && !is_x_clipped && eff_band_h < ctx->height);
     bool build_cache = (is_banded && band_y == 0);
     bool use_cache = (is_banded && band_y > 0 &&
                       ctx->band_cache_valid &&
@@ -2128,7 +2175,7 @@ static bool render_ir_rect_with(
             }
             case IR_OP_POP_CLIP: {
                 if (geom_active) geom_clean = false;
-                if (ctx->clip_depth > 0u) {
+                if (ctx->clip_depth > saved_clip_depth) {
                     uint8_t lvl = --ctx->clip_depth;
                     rt.clip_x0 = ctx->clip_stack[lvl].prev_x0;
                     rt.clip_x1 = ctx->clip_stack[lvl].prev_x1;
@@ -2137,6 +2184,81 @@ static bool render_ir_rect_with(
                     rt.has_path_clip = ctx->clip_stack[lvl].prev_has_path_clip;
                     ctx->clip_edge_used = ctx->clip_stack[lvl].edge_start;
                     ctx->clip_row_y = -1;
+                }
+                break;
+            }
+            case IR_OP_PUSH_MASK: {
+                if (geom_active) geom_clean = false;
+                if (pos + 2u > ir_len) {
+                    ctx->mask_depth = base_mask_depth;
+                    return false;
+                }
+                uint16_t mask_len = 0u;
+                memcpy(&mask_len, ir_buf + pos, 2u);
+                pos += 2u;
+                if (pos + (size_t)mask_len > ir_len) {
+                    ctx->mask_depth = base_mask_depth;
+                    return false;
+                }
+                if (!is_mask_pass && eff_band_h > SVG_RENDER_MASK_STRIP_H) {
+                    ctx->mask_depth = 0u;
+                    for (uint16_t sy = band_y; sy < band_end_y; sy = (uint16_t)(sy + SVG_RENDER_MASK_STRIP_H)) {
+                        uint16_t sh = (uint16_t)((sy + SVG_RENDER_MASK_STRIP_H <= band_end_y)
+                                                 ? (uint16_t)SVG_RENDER_MASK_STRIP_H : (uint16_t)(band_end_y - sy));
+                        uint16_t *sub_fb = band_fb + (size_t)(sy - band_y) * (size_t)stride_px;
+                        if (!render_ir_rect_core(ctx, nt, ir_buf, ir_len, sub_fb,
+                                                 clip_x0, clip_x1, sy, sh, stride_px, clear_color,
+                                                 false, NULL, NULL)) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                if (ctx->mask_depth >= SVG_RENDER_MAX_MASK_DEPTH || ctx->width > SVG_RENDER_MAX_WIDTH) {
+                    ctx->mask_depth = base_mask_depth;
+                    return false;
+                }
+                const uint8_t *mask_ir = ir_buf + pos;
+                pos += (size_t)mask_len;
+
+                uint8_t dst_lvl = ctx->mask_depth;
+                ctx->mask_depth = (uint8_t)(dst_lvl + 1u);
+                if (!render_ir_rect_core(ctx, nt, mask_ir, (size_t)mask_len,
+                                         ctx->mask_scratch_fb,
+                                         rt.clip_x0, rt.clip_x1,
+                                         band_y, eff_band_h, ctx->width, 0x0000u,
+                                         true, &vp, active_xform)) {
+                    ctx->mask_depth = base_mask_depth;
+                    return false;
+                }
+                ctx->mask_depth = (uint8_t)(dst_lvl + 1u);
+
+                uint8_t *dst_m = ctx->mask_stack[dst_lvl];
+                const uint8_t *prev_m = (dst_lvl > base_mask_depth) ? ctx->mask_stack[dst_lvl - 1u] : NULL;
+                for (uint16_t ry = 0; ry < eff_band_h; ++ry) {
+                    size_t row_off = (size_t)ry * (size_t)ctx->width;
+                    for (uint16_t rx = rt.clip_x0; rx < rt.clip_x1; ++rx) {
+                        uint16_t p = ctx->mask_scratch_fb[row_off + rx];
+                        uint32_t r = (p >> 11) & 0x1Fu; r = (r << 3) | (r >> 2);
+                        uint32_t g = (p >> 5)  & 0x3Fu; g = (g << 2) | (g >> 4);
+                        uint32_t b =  p        & 0x1Fu; b = (b << 3) | (b >> 2);
+                        uint32_t lum = (54u * r + 183u * g + 19u * b + 128u) >> 8;
+                        if (lum > 255u) lum = 255u;
+                        if (prev_m) {
+                            lum = div255_exact(lum * (uint32_t)prev_m[row_off + rx] + 127u);
+                        }
+                        dst_m[row_off + rx] = (uint8_t)lum;
+                    }
+                }
+                rt.mask_buf = dst_m;
+                break;
+            }
+            case IR_OP_POP_MASK: {
+                if (geom_active) geom_clean = false;
+                if (ctx->mask_depth > base_mask_depth) {
+                    ctx->mask_depth--;
+                    rt.mask_buf = (ctx->mask_depth > base_mask_depth)
+                                  ? ctx->mask_stack[ctx->mask_depth - 1u] : NULL;
                 }
                 break;
             }
@@ -2347,8 +2469,32 @@ static bool render_ir_rect_with(
         ctx->band_cache_gen = ctx->scene_gen;
         ctx->band_cache_valid = true;
     }
+    ctx->mask_depth = base_mask_depth;
+    if (is_mask_pass) {
+        ctx->clip_depth = saved_clip_depth;
+        ctx->clip_edge_used = saved_clip_edges;
+        ctx->clip_row_y = -1;
+    }
 
     return true;
+}
+
+static bool render_ir_rect_with(
+    svg_renderer_ctx_t *ctx,
+    const svg_render_node_table_t *nt,
+    const uint8_t *ir_buf,
+    size_t ir_len,
+    uint16_t *band_fb,
+    uint16_t clip_x0,
+    uint16_t clip_x1,
+    uint16_t band_y,
+    uint16_t band_h,
+    uint16_t stride_px,
+    uint16_t clear_color
+) {
+    return render_ir_rect_core(ctx, nt, ir_buf, ir_len, band_fb,
+                               clip_x0, clip_x1, band_y, band_h, stride_px, clear_color,
+                               false, NULL, NULL);
 }
 
 static bool render_ir_band_with(
@@ -2623,6 +2769,17 @@ static bool compute_node_bboxes(
                 break;
             }
             case IR_OP_POP_CLIP:
+                break;
+            case IR_OP_PUSH_MASK: {
+                if (pos + 2u > ir_len) return false;
+                uint16_t mlen = 0u;
+                memcpy(&mlen, ir_buf + pos, 2u);
+                pos += 2u;
+                if (pos + (size_t)mlen > ir_len) return false;
+                pos += (size_t)mlen;
+                break;
+            }
+            case IR_OP_POP_MASK:
                 break;
             case IR_OP_SET_FILL: {
                 if (pos + 5u > ir_len) return false;
