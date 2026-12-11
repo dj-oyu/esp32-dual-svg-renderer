@@ -35,6 +35,13 @@ Windows では MSYS2 の UCRT64 gcc で動く。MSYS 版 `make`（`usr/bin/make`
 PATH=/c/msys64/ucrt64/bin:$PATH mingw32-make test CC=gcc SHELL=sh
 ```
 
+VS Code では `C/C++` 拡張を有効にすると、`.vscode/c_cpp_properties.json` が C99 と
+`protocol` / `interpreter` / `renderer` のincludeパスを自動設定する。設定変更後に
+「Developer: Reload Window」を実行すると、診断と定義ジャンプが更新される。
+
+Zed では同梱の `clangd` がプロジェクト直下の `.clangd` を読み込み、同じincludeパスと
+C99設定を適用する。設定変更後は `editor::RestartLanguageServer` を実行すると反映される。
+
 `-Wl,--wrap=malloc/calloc/realloc` により、Renderer 描画フェーズ中のヒープ確保が物理的に0回であることを自動検証し、`build/preview_800x480.ppm` と `build/preview_320x240.ppm` を出力します。
 
 ## ESP-IDF プロジェクトへの組み込み

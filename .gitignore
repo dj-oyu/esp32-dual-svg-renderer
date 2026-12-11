@@ -11,7 +11,9 @@ sdkconfig
 sdkconfig.old
 
 # Editors / OS
-.vscode/
+.vscode/*
+!.vscode/c_cpp_properties.json
+!.vscode/extensions.json
 .idea/
 .DS_Store
 Thumbs.db

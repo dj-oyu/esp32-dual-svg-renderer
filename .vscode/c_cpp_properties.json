@@ -1,0 +1,55 @@
+{
+    "version": 4,
+    "configurations": [
+        {
+            "name": "Win32",
+            "compilerPath": "C:\\Espressif\\tools\\xtensa-esp-elf\\esp-16.1.0_20260609\\xtensa-esp-elf\\bin\\xtensa-esp32s3-elf-gcc.exe",
+            "compilerArgs": [
+                "-std=c99",
+                "-Wall",
+                "-Wextra"
+            ],
+            "intelliSenseMode": "windows-gcc-x86",
+            "cStandard": "c99",
+            "includePath": [
+                "${workspaceFolder}",
+                "${workspaceFolder}\\protocol",
+                "${workspaceFolder}\\interpreter",
+                "${workspaceFolder}\\renderer"
+            ],
+            "browse": {
+                "path": [
+                    "${workspaceFolder}\\protocol",
+                    "${workspaceFolder}\\interpreter",
+                    "${workspaceFolder}\\renderer"
+                ],
+                "limitSymbolsToIncludedHeaders": true
+            }
+        },
+        {
+            "name": "Linux",
+            "compilerPath": "/usr/bin/gcc",
+            "compilerArgs": [
+                "-std=c99",
+                "-Wall",
+                "-Wextra"
+            ],
+            "intelliSenseMode": "linux-gcc-x64",
+            "cStandard": "c99",
+            "includePath": [
+                "${workspaceFolder}",
+                "${workspaceFolder}/protocol",
+                "${workspaceFolder}/interpreter",
+                "${workspaceFolder}/renderer"
+            ],
+            "browse": {
+                "path": [
+                    "${workspaceFolder}/protocol",
+                    "${workspaceFolder}/interpreter",
+                    "${workspaceFolder}/renderer"
+                ],
+                "limitSymbolsToIncludedHeaders": true
+            }
+        }
+    ]
+}
