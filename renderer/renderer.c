@@ -59,6 +59,19 @@ static uint16_t blend_pixel(uint16_t stored_dst, uint32_t src_rgba, bool swap) {
 /* =========================================================================
  * 行列・座標変換 (Q16.16 -> スクリーン float 座標)
  * ========================================================================= */
+/* Issue #39: active_xform の平均スケール (interpreter の fmat_avg_scale と同一式) */
+static float matrix_avg_scale(const ir_matrix2d_t *m) {
+    if (m->a == Q16_16_ONE && m->b == 0 && m->c == 0 && m->d == Q16_16_ONE) return 1.0f;
+    float a = Q16_16_TO_FLOAT(m->a);
+    float b = Q16_16_TO_FLOAT(m->b);
+    float c = Q16_16_TO_FLOAT(m->c);
+    float d = Q16_16_TO_FLOAT(m->d);
+    float sx = sqrtf(a * a + b * b);
+    float sy = sqrtf(c * c + d * d);
+    float avg = 0.5f * (sx + sy);
+    return (avg < 1e-4f) ? 1.0f : avg;
+}
+
 static ir_matrix2d_t matrix_identity(void) {
     ir_matrix2d_t m = { Q16_16_ONE, 0, 0, Q16_16_ONE, 0, 0 };
     return m;
@@ -2350,7 +2363,7 @@ static bool render_ir_rect_core(
                         if (ov->mask & IR_STYLE_MASK_STROKE_WIDTH) eff_sw_cur = Q16_16_TO_FLOAT(ov->stroke_width);
                     }
                     gs.stroke_pad = ((eff_st & 0xFFu) != 0u && eff_sw_cur > 0.0f)
-                                    ? (eff_sw_cur * vp.scale * 0.5f + 1.5f) : 0.0f;
+                                    ? (eff_sw_cur * matrix_avg_scale(active_xform) * vp.scale * 0.5f + 1.5f) : 0.0f;
                 } else {
                     gs.stroke_pad = 0.0f;
                 }
@@ -2383,7 +2396,7 @@ static bool render_ir_rect_core(
                         if (ov->mask & IR_STYLE_MASK_STROKE_WIDTH) eff_sw_cur = Q16_16_TO_FLOAT(ov->stroke_width);
                     }
                     gs.stroke_pad = ((eff_st & 0xFFu) != 0u && eff_sw_cur > 0.0f)
-                                    ? (eff_sw_cur * vp.scale * 0.5f + 1.5f) : 0.0f;
+                                    ? (eff_sw_cur * matrix_avg_scale(active_xform) * vp.scale * 0.5f + 1.5f) : 0.0f;
                 } else {
                     gs.stroke_pad = 0.0f;
                 }
@@ -2423,8 +2436,9 @@ static bool render_ir_rect_core(
                 } else {
                     rasterize_fill(&pb, &rt, eff_fill, fill_rule, NULL);
                 }
+                float eff_xform_scale = matrix_avg_scale(active_xform);
                 if ((eff_stroke & 0xFFu) != 0u && eff_sw > 0.0f) {
-                    rasterize_stroke(&pb, &rt, eff_stroke, eff_sw * vp.scale, stroke_cap, stroke_join, stroke_miter_limit);
+                    rasterize_stroke(&pb, &rt, eff_stroke, eff_sw * eff_xform_scale * vp.scale, stroke_cap, stroke_join, stroke_miter_limit);
                 }
 
                 if (build_cache && geom_active && geom_clean &&
@@ -2439,7 +2453,7 @@ static bool render_ir_rect_core(
                         ent->y_max = -32768;
                     } else {
                         float m_mul = (stroke_join == IR_LINEJOIN_MITER) ? stroke_miter_limit : 1.5f;
-                        float pad = has_stroke ? (eff_sw * vp.scale * 0.5f * m_mul + 1.5f) : 0.0f;
+                        float pad = has_stroke ? (eff_sw * eff_xform_scale * vp.scale * 0.5f * m_mul + 1.5f) : 0.0f;
                         ent->y_min = clamp_y_i16(floorf(gs.path_y_min - pad));
                         ent->y_max = clamp_y_i16(ceilf(gs.path_y_max + pad));
                     }
@@ -2859,7 +2873,7 @@ static bool compute_node_bboxes(
                     bool has_stroke = ((eff_stroke & 0xFFu) != 0u && eff_sw > 0.0f);
                     if (has_fill || has_stroke) {
                         float m_mul = (stroke_join == IR_LINEJOIN_MITER) ? stroke_miter_limit : 1.5f;
-                        float pad = has_stroke ? (eff_sw * vp.scale * 0.5f * m_mul + 2.0f) : 2.0f;
+                        float pad = has_stroke ? (eff_sw * matrix_avg_scale(active_xform) * vp.scale * 0.5f * m_mul + 2.0f) : 2.0f;
                         int32_t bx0 = (int32_t)floorf(bs.pmin_x - pad);
                         int32_t by0 = (int32_t)floorf(bs.pmin_y - pad);
                         int32_t bx1 = (int32_t)ceilf(bs.pmax_x + pad) + 1;

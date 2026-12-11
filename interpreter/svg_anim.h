@@ -91,6 +91,10 @@ typedef struct {
     svg_anim_track_t tracks[SVG_ANIM_MAX_TRACKS];
     size_t           track_count;
     uint16_t         packet_seq;
+    /* Issue #43: 上限超過で破棄された要素数 (0 なら全件収容) */
+    uint32_t         dropped_nodes;
+    uint32_t         dropped_tracks;
+    uint32_t         dropped_keys;
 } svg_anim_timeline_t;
 
 typedef bool (*svg_anim_packet_sink_fn)(const uint8_t *pkt, size_t pkt_len, void *user_arg);

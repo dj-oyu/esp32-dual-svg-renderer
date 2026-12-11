@@ -181,6 +181,9 @@ void svg_anim_timeline_reset(svg_anim_timeline_t *tl) {
     tl->node_count = 0u;
     tl->track_count = 0u;
     tl->packet_seq = 0u;
+    tl->dropped_nodes = 0u;
+    tl->dropped_tracks = 0u;
+    tl->dropped_keys = 0u;
 }
 
 bool svg_anim_eval_node(

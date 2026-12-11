@@ -2083,6 +2083,203 @@ static void test_svg_mask_arbitrary_shapes(void) {
     printf("[PASS] 21. Arbitrary-shape <mask> (cutout/gradient-fade/style, AA+bands+zero-heap) verified.\n");
 }
 
+/* =========================================================================
+ * Test 22: Issue #39 (id 付き線の stroke-width スケール) + Issue #43 (上限超過通知 & <use> 内 animate)
+ * ========================================================================= */
+static bool single_anim_sink(const uint8_t *pkt, size_t pkt_len, void *user_arg) {
+    return svg_renderer_apply_packet((svg_renderer_ctx_t *)user_arg, pkt, pkt_len);
+}
+
+static void load_scene_into_renderer(svg_renderer_ctx_t *r, uint8_t *slot_a, uint8_t *slot_b, size_t slot_cap,
+                                     const uint8_t *ir, size_t ir_len) {
+    static uint8_t pkt_buf[20480];
+    svg_renderer_attach_ir_buffers(r, slot_a, slot_b, slot_cap);
+    size_t plen = svg_interpreter_build_scene_packet(pkt_buf, sizeof(pkt_buf), ir, ir_len);
+    assert(plen > 0 && svg_renderer_apply_packet(r, pkt_buf, plen));
+    plen = ir_packet_pack(pkt_buf, sizeof(pkt_buf), IR_PKT_FRAME_COMMIT, 0, NULL, 0);
+    assert(plen > 0 && svg_renderer_apply_packet(r, pkt_buf, plen));
+}
+
+static void test_issues_39_43_stroke_scale_and_anim_limits(void) {
+    static uint8_t ir_a[16384], ir_b[16384], slot_a[16384], slot_b[16384];
+    static uint16_t fb_a[200 * 120], fb_b[200 * 120];
+    static svg_anim_timeline_t tl;
+    uint8_t pkt_scratch[128];
+
+    /* 1. Issue #39: id のあり・なしで拡大/回転/非等方拡大の線幅が完全一致 */
+    const char *pairs[2][2] = {
+        {
+            "<svg viewBox='0 0 200 120'>"
+            "<g transform='scale(2)'><path d='M20 30H80' stroke='#FFCC33' stroke-width='7' fill='none'/></g>"
+            "</svg>",
+            "<svg viewBox='0 0 200 120'>"
+            "<g transform='scale(2)'><path id='p' d='M20 30H80' stroke='#FFCC33' stroke-width='7' fill='none'/></g>"
+            "</svg>"
+        },
+        {
+            "<svg viewBox='0 0 200 120'>"
+            "<g transform='translate(40,20) rotate(25) scale(1.5,2.5)'>"
+            "<path d='M0 10 L50 10' stroke='#33CCFF' stroke-width='5' fill='none'/>"
+            "</g></svg>",
+            "<svg viewBox='0 0 200 120'>"
+            "<g transform='translate(40,20) rotate(25) scale(1.5,2.5)'>"
+            "<path id='p2' d='M0 10 L50 10' stroke='#33CCFF' stroke-width='5' fill='none'/>"
+            "</g></svg>"
+        }
+    };
+    for (int pi = 0; pi < 2; ++pi) {
+        svg_interpreter_ctx_t ia, ib;
+        svg_interpreter_init(&ia, ir_a, sizeof(ir_a));
+        svg_interpreter_init(&ib, ir_b, sizeof(ir_b));
+        g_forbid_heap = true;
+        assert(svg_interpreter_compile_svg(&ia, pairs[pi][0], strlen(pairs[pi][0])));
+        assert(svg_interpreter_compile_svg(&ib, pairs[pi][1], strlen(pairs[pi][1])));
+        svg_renderer_init(&g_rend, fb_a, 200, 120);
+        svg_renderer_set_antialias(&g_rend, true);
+        assert(svg_renderer_render_ir(&g_rend, ir_a, ia.out_len, 0x0000u));
+        svg_renderer_init(&g_rend, fb_b, 200, 120);
+        svg_renderer_set_antialias(&g_rend, true);
+        assert(svg_renderer_render_ir(&g_rend, ir_b, ib.out_len, 0x0000u));
+        g_forbid_heap = false;
+        int diff_px = 0, max_ch = 0;
+        for (size_t i = 0; i < 200u * 120u; ++i) {
+            if (fb_a[i] != fb_b[i]) {
+                diff_px++;
+                uint8_t r0, g0, b0, r1, g1, b1;
+                rgb565_to_rgb888(fb_a[i], &r0, &g0, &b0);
+                rgb565_to_rgb888(fb_b[i], &r1, &g1, &b1);
+                int dr = abs((int)r0 - (int)r1), dg = abs((int)g0 - (int)g1), db = abs((int)b0 - (int)b1);
+                if (dr > max_ch) max_ch = dr;
+                if (dg > max_ch) max_ch = dg;
+                if (db > max_ch) max_ch = db;
+            }
+        }
+        assert(diff_px <= 2 && max_ch <= 8);
+    }
+
+    /* 2. Issue #39: <animateTransform type='scale'> で線幅も図形と一緒に太くなり二重掛けされない */
+    {
+        const char *svg_anim_sc =
+            "<svg viewBox='0 0 200 120'>"
+            "<path id='sc' d='M20 30H60' stroke='#FF0000' stroke-width='4' fill='none'>"
+            "  <animateTransform attributeName='transform' type='scale' from='1' to='3' dur='1s' fill='freeze'/>"
+            "</path></svg>";
+        const char *svg_static_sc =
+            "<svg viewBox='0 0 200 120'>"
+            "<path d='M20 30H60' transform='scale(3)' stroke='#FF0000' stroke-width='4' fill='none'/>"
+            "</svg>";
+        svg_interpreter_ctx_t ia, ib;
+        svg_interpreter_init(&ia, ir_a, sizeof(ir_a));
+        svg_anim_timeline_reset(&tl);
+        svg_interpreter_set_anim_timeline(&ia, &tl);
+        assert(svg_interpreter_compile_svg(&ia, svg_anim_sc, strlen(svg_anim_sc)));
+        svg_renderer_init(&g_rend, fb_a, 200, 120);
+        svg_renderer_set_antialias(&g_rend, true);
+        load_scene_into_renderer(&g_rend, slot_a, slot_b, sizeof(slot_a), ir_a, ia.out_len);
+        int sent = svg_anim_step(&tl, 1000.0f, true, true, pkt_scratch, sizeof(pkt_scratch), single_anim_sink, &g_rend);
+        assert(sent > 0);
+        assert(svg_renderer_render_active(&g_rend, 0x0000u));
+
+        svg_interpreter_init(&ib, ir_b, sizeof(ir_b));
+        assert(svg_interpreter_compile_svg(&ib, svg_static_sc, strlen(svg_static_sc)));
+        svg_renderer_init(&g_rend, fb_b, 200, 120);
+        svg_renderer_set_antialias(&g_rend, true);
+        assert(svg_renderer_render_ir(&g_rend, ir_b, ib.out_len, 0x0000u));
+        assert(memcmp(fb_a, fb_b, sizeof(fb_a)) == 0);
+    }
+
+    /* 3. Issue #43: 動く円が 40 個 -> dropped_nodes == 8, dropped_tracks == 8 */
+    {
+        static char svg40[8192];
+        size_t pos = (size_t)snprintf(svg40, sizeof(svg40), "<svg viewBox='0 0 200 120'>");
+        for (int i = 0; i < 40; ++i) {
+            pos += (size_t)snprintf(svg40 + pos, sizeof(svg40) - pos,
+                "<circle cx='%d' cy='20' r='3' fill='#f00'>"
+                "<animate attributeName='cx' from='%d' to='%d' dur='1s'/></circle>",
+                i * 4, i * 4, i * 4 + 10);
+        }
+        pos += (size_t)snprintf(svg40 + pos, sizeof(svg40) - pos, "</svg>");
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir_a, sizeof(ir_a));
+        svg_anim_timeline_reset(&tl);
+        svg_interpreter_set_anim_timeline(&ic, &tl);
+        assert(svg_interpreter_compile_svg(&ic, svg40, pos));
+        assert(tl.node_count == SVG_ANIM_MAX_NODES);
+        assert(tl.dropped_nodes == 40u - SVG_ANIM_MAX_NODES);
+        assert(tl.dropped_tracks == 40u - SVG_ANIM_MAX_NODES);
+    }
+
+    /* 4. Issue #43: values が 16 個 (> 12) -> dropped_keys == 4, dropped_tracks == 1, トラック破棄 */
+    {
+        const char *svg_v16 =
+            "<svg viewBox='0 0 200 120'>"
+            "<circle cx='10' cy='60' r='8' fill='#0f0'>"
+            "  <animate attributeName='cx' dur='1s' values='10;20;30;40;50;60;70;80;90;100;110;120;130;140;150;160'/>"
+            "</circle></svg>";
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir_a, sizeof(ir_a));
+        svg_anim_timeline_reset(&tl);
+        svg_interpreter_set_anim_timeline(&ic, &tl);
+        assert(svg_interpreter_compile_svg(&ic, svg_v16, strlen(svg_v16)));
+        assert(tl.dropped_keys == 4u);
+        assert(tl.dropped_tracks == 1u);
+        assert(tl.track_count == 0u);
+    }
+
+    /* 5. Issue #43: id だけの静的部品が 40 個あっても、動く部品 1 個が動く (dropped_nodes == 0) */
+    {
+        static char svg_id40[4096];
+        size_t pos = (size_t)snprintf(svg_id40, sizeof(svg_id40), "<svg viewBox='0 0 200 120'>");
+        for (int i = 0; i < 40; ++i) {
+            pos += (size_t)snprintf(svg_id40 + pos, sizeof(svg_id40) - pos,
+                "<rect id='s%d' x='%d' y='5' width='3' height='3' fill='#444'/>", i, i * 4);
+        }
+        pos += (size_t)snprintf(svg_id40 + pos, sizeof(svg_id40) - pos,
+            "<circle id='mover' cx='20' cy='60' r='10' fill='#00FF00'>"
+            "<animate attributeName='cx' from='20' to='150' dur='1s' fill='freeze'/></circle></svg>");
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir_a, sizeof(ir_a));
+        svg_anim_timeline_reset(&tl);
+        svg_interpreter_set_anim_timeline(&ic, &tl);
+        assert(svg_interpreter_compile_svg(&ic, svg_id40, pos));
+        assert(tl.dropped_nodes == 0u);
+        assert(tl.node_count == 1u);
+        assert(tl.track_count == 1u);
+        svg_renderer_init(&g_rend, fb_a, 200, 120);
+        load_scene_into_renderer(&g_rend, slot_a, slot_b, sizeof(slot_a), ir_a, ic.out_len);
+        assert(svg_anim_step(&tl, 1000.0f, true, true, pkt_scratch, sizeof(pkt_scratch), single_anim_sink, &g_rend) > 0);
+        assert(svg_renderer_render_active(&g_rend, 0x0000u));
+        assert(fb_a[60u * 200u + 150u] == 0x07E0u); /* 緑が x=150 に移動 */
+        assert(fb_a[60u * 200u + 20u] == 0x0000u);  /* 元の x=20 は背景 */
+    }
+
+    /* 6. Issue #43: <use> の中の <animateTransform> が動作する */
+    {
+        const char *svg_use_anim =
+            "<svg viewBox='0 0 200 120'>"
+            "<defs><circle id='dot' cx='20' cy='60' r='10' fill='#0000FF'/></defs>"
+            "<use href='#dot'>"
+            "  <animateTransform attributeName='transform' type='translate' from='0 0' to='120 0' dur='1s' fill='freeze'/>"
+            "</use></svg>";
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir_a, sizeof(ir_a));
+        svg_anim_timeline_reset(&tl);
+        svg_interpreter_set_anim_timeline(&ic, &tl);
+        g_forbid_heap = true;
+        assert(svg_interpreter_compile_svg(&ic, svg_use_anim, strlen(svg_use_anim)));
+        assert(tl.node_count == 1u && tl.track_count == 1u && tl.dropped_nodes == 0u);
+        svg_renderer_init(&g_rend, fb_a, 200, 120);
+        load_scene_into_renderer(&g_rend, slot_a, slot_b, sizeof(slot_a), ir_a, ic.out_len);
+        assert(svg_anim_step(&tl, 1000.0f, true, true, pkt_scratch, sizeof(pkt_scratch), single_anim_sink, &g_rend) > 0);
+        assert(svg_renderer_render_active(&g_rend, 0x0000u));
+        g_forbid_heap = false;
+        assert(fb_a[60u * 200u + 140u] == 0x001Fu); /* 青が x=20+120=140 に移動 */
+        assert(fb_a[60u * 200u + 20u] == 0x0000u);
+    }
+
+    printf("[PASS] 22. Issues #39/#43 (id stroke-width scale, anim dropped counters, values>12 discard, 40 static ids & <use> animate) verified.\n");
+}
+
 int main(void) {
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
@@ -2106,6 +2303,7 @@ int main(void) {
     test_issue_21_linear_gradient();
     test_radial_gradient_and_color_features();
     test_svg_mask_arbitrary_shapes();
+    test_issues_39_43_stroke_scale_and_anim_limits();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }
