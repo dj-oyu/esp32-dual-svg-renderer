@@ -1513,6 +1513,9 @@ typedef struct {
     float    text_y;
     uint16_t node_id;
     bool     emitted_begin_node;
+    bool     emitted_push_clip;
+    bool     clip_geom_only;
+    uint8_t  clip_rule;
     bool     skip_render;
     bool     hidden;
     int16_t  anim_node_idx;
@@ -1607,6 +1610,9 @@ static void apply_style_kv(
     } else if (STREQ_CI_LIT(k, k_len, "fill-rule")) {
         if (STREQ_CI_LIT(v, v_len, "evenodd")) st->fill_rule = IR_FILL_EVENODD;
         else st->fill_rule = IR_FILL_NONZERO;
+    } else if (STREQ_CI_LIT(k, k_len, "clip-rule")) {
+        if (STREQ_CI_LIT(v, v_len, "evenodd")) st->clip_rule = IR_FILL_EVENODD;
+        else st->clip_rule = IR_FILL_NONZERO;
     } else if (STREQ_CI_LIT(k, k_len, "opacity")) {
         const char *p = v;
         float o = 1.0f;
@@ -2675,6 +2681,28 @@ static void parse_anim_element(
     tl->tracks[tl->track_count++] = tr;
 }
 
+/* Issue #19: clip-path="url(#id)" から id 部分を抽出 */
+static bool extract_url_ref_id(const char *v, size_t len, const char **out_id, size_t *out_len) {
+    while (len > 0 && isspace((unsigned char)*v)) { v++; len--; }
+    if (len < 6u) return false;
+    if (!((v[0] == 'u' || v[0] == 'U') &&
+          (v[1] == 'r' || v[1] == 'R') &&
+          (v[2] == 'l' || v[2] == 'L') && v[3] == '(')) {
+        return false;
+    }
+    const char *p = v + 4;
+    const char *e = v + len;
+    while (p < e && (isspace((unsigned char)*p) || *p == '\'' || *p == '"')) p++;
+    if (p >= e || *p != '#') return false;
+    p++;
+    const char *id_s = p;
+    while (p < e && *p != ')' && *p != '\'' && *p != '"' && !isspace((unsigned char)*p)) p++;
+    if (p == id_s) return false;
+    *out_id = id_s;
+    *out_len = (size_t)(p - id_s);
+    return true;
+}
+
 static bool compile_xml_fragment(
     svg_interpreter_ctx_t *ctx,
     const svg_grad_table_t *grads,
@@ -2724,6 +2752,9 @@ static bool compile_xml_fragment(
                 float child_tx = stack[sp].text_x;
                 float child_ty = stack[sp].text_y;
                 bool was_in_text = stack[sp].in_text;
+                if (stack[sp].emitted_push_clip) {
+                    if (!emit_u8(ctx, IR_OP_POP_CLIP)) return false;
+                }
                 if (stack[sp].emitted_begin_node) {
                     if (!emit_u8(ctx, IR_OP_END_NODE)) return false;
                 }
@@ -2746,11 +2777,13 @@ static bool compile_xml_fragment(
 
         svg_state_t cur = stack[sp];
         cur.emitted_begin_node = false;
+        cur.emitted_push_clip = false;
         bool was_use_root = is_use_root;
         is_use_root = false;
 
         if (is_non_rendering_container(tag_start, tag_len) &&
-            !(was_use_root && STREQ_CI_LIT(tag_start, tag_len, "symbol"))) {
+            !(was_use_root && STREQ_CI_LIT(tag_start, tag_len, "symbol")) &&
+            !(cur.clip_geom_only && STREQ_CI_LIT(tag_start, tag_len, "clipPath"))) {
             cur.skip_render = true;
             if (!self_closing && sp + 1 < IR_MAX_PATH_DEPTH) {
                 stack[++sp] = cur;
@@ -2900,6 +2933,69 @@ static bool compile_xml_fragment(
             cur.xform = fmat_mul(cur.xform, local_xf);
         }
 
+        /* Issue #19: clip-path="url(#id)" 解決 (属性または style 内) */
+        bool opened_clip = false;
+        if (!cur.clip_geom_only && use_depth < SVG_MAX_USE_DEPTH && sp + 1 < IR_MAX_PATH_DEPTH) {
+            const xml_attr_t *cp_attr = find_attr(attrs, attr_count, "clip-path");
+            const char *cp_val = cp_attr ? cp_attr->val : NULL;
+            size_t cp_vlen = cp_attr ? cp_attr->val_len : 0u;
+            if (!cp_val) {
+                const xml_attr_t *st_attr = find_attr(attrs, attr_count, "style");
+                if (st_attr && st_attr->val_len > 0) {
+                    const char *sp_p = st_attr->val;
+                    const char *sp_e = st_attr->val + st_attr->val_len;
+                    while (sp_p < sp_e) {
+                        const char *semi = (const char *)memchr(sp_p, ';', (size_t)(sp_e - sp_p));
+                        const char *seg_e = semi ? semi : sp_e;
+                        const char *colon = (const char *)memchr(sp_p, ':', (size_t)(seg_e - sp_p));
+                        if (colon) {
+                            const char *ks = sp_p, *ke = colon;
+                            while (ks < ke && isspace((unsigned char)*ks)) ks++;
+                            while (ke > ks && isspace((unsigned char)ke[-1])) ke--;
+                            if (STREQ_CI_LIT(ks, (size_t)(ke - ks), "clip-path")) {
+                                cp_val = colon + 1;
+                                cp_vlen = (size_t)(seg_e - cp_val);
+                                break;
+                            }
+                        }
+                        sp_p = semi ? (semi + 1) : sp_e;
+                    }
+                }
+            }
+            const char *ref_id = NULL;
+            size_t ref_len = 0;
+            if (cp_val && extract_url_ref_id(cp_val, cp_vlen, &ref_id, &ref_len)) {
+                const svg_def_elem_t *cp_def = find_def_elem(defs, ref_id, ref_len);
+                if (cp_def) {
+                    svg_state_t clip_st = cur;
+                    clip_st.clip_geom_only = true;
+                    clip_st.clip_rule = IR_FILL_NONZERO;
+                    clip_st.emitted_begin_node = false;
+                    clip_st.emitted_push_clip = false;
+                    clip_st.skip_render = false;
+                    clip_st.hidden = false;
+                    stack[sp + 1] = clip_st;
+                    size_t before_clip_len = ctx->out_len;
+                    if (!compile_xml_fragment(ctx, grads, defs,
+                                              cp_def->elem_start, cp_def->elem_len,
+                                              stack, sp + 1,
+                                              io_vb_w, io_vb_h, io_vb_diag,
+                                              (uint8_t)(use_depth + 1u),
+                                              active_use_ids, active_use_count)) {
+                        return false;
+                    }
+                    if (ctx->out_len > before_clip_len) {
+                        if (!emit_u8(ctx, IR_OP_PUSH_CLIP) ||
+                            !emit_u8(ctx, stack[sp + 1].clip_rule)) {
+                            return false;
+                        }
+                        cur.emitted_push_clip = true;
+                        opened_clip = true;
+                    }
+                }
+            }
+        }
+
         /* 初期非表示だが <animate>/<set> で再表示される要素は初期透明度 0 で幾何だけ出力 */
         float saved_opacity = cur.opacity;
         if (anim_initially_hidden) {
@@ -2938,12 +3034,26 @@ static bool compile_xml_fragment(
                     }
                 }
             }
+            if (opened_clip) {
+                if (!emit_u8(ctx, IR_OP_POP_CLIP)) return false;
+            }
             if (opened_dynamic_node) {
                 if (!emit_u8(ctx, IR_OP_END_NODE)) return false;
             }
             if (!self_closing && sp + 1 < IR_MAX_PATH_DEPTH) {
                 cur.emitted_begin_node = false;
+                cur.emitted_push_clip = false;
                 cur.skip_render = true;
+                stack[++sp] = cur;
+            }
+            continue;
+        }
+
+        if (cur.clip_geom_only && cur.clip_rule == IR_FILL_EVENODD) {
+            stack[base_sp].clip_rule = IR_FILL_EVENODD;
+        }
+        if (cur.clip_geom_only && STREQ_CI_LIT(tag_start, tag_len, "clipPath")) {
+            if (!self_closing && sp + 1 < IR_MAX_PATH_DEPTH) {
                 stack[++sp] = cur;
             }
             continue;
@@ -2952,6 +3062,7 @@ static bool compile_xml_fragment(
         if (STREQ_CI_LIT(tag_start, tag_len, "g") ||
             (was_use_root && STREQ_CI_LIT(tag_start, tag_len, "symbol"))) {
             if (self_closing) {
+                if (opened_clip && !emit_u8(ctx, IR_OP_POP_CLIP)) return false;
                 if (opened_dynamic_node && !emit_u8(ctx, IR_OP_END_NODE)) return false;
             } else if (sp + 1 < IR_MAX_PATH_DEPTH) {
                 stack[++sp] = cur;
@@ -2973,6 +3084,7 @@ static bool compile_xml_fragment(
             cur.text_y += attr_length(attrs, attr_count, "dy", vb_h, 0.0f);
 
             if (self_closing) {
+                if (opened_clip && !emit_u8(ctx, IR_OP_POP_CLIP)) return false;
                 if (opened_dynamic_node && !emit_u8(ctx, IR_OP_END_NODE)) return false;
             } else if (sp + 1 < IR_MAX_PATH_DEPTH) {
                 stack[++sp] = cur;
@@ -3000,7 +3112,7 @@ static bool compile_xml_fragment(
 
             if (w > 0.0f && h > 0.0f) {
                 size_t paint_start = ctx->out_len;
-                if (!emit_paint_state(ctx, &cur, stroke_scale)) return false;
+                if (!cur.clip_geom_only && !emit_paint_state(ctx, &cur, stroke_scale)) return false;
                 size_t geom_start = ctx->out_len;
                 if (rx > 0.0f && ry > 0.0f) {
                     const float k = 0.5522847498f;
@@ -3021,7 +3133,7 @@ static bool compile_xml_fragment(
                     if (!emit_line_to(ctx, m, x, y + h)) return false;
                 }
                 if (!emit_u8(ctx, IR_OP_CLOSE_PATH)) return false;
-                if (!finalize_shape_path(ctx, &cur, stroke_scale, paint_start, geom_start)) return false;
+                if (!cur.clip_geom_only && !finalize_shape_path(ctx, &cur, stroke_scale, paint_start, geom_start)) return false;
             }
         } else if (!cur.hidden && (STREQ_CI_LIT(tag_start, tag_len, "circle") || STREQ_CI_LIT(tag_start, tag_len, "ellipse"))) {
             is_shape = true;
@@ -3038,7 +3150,7 @@ static bool compile_xml_fragment(
                 const float k = 0.5522847498f;
                 float kx = rx * k, ky = ry * k;
                 size_t paint_start = ctx->out_len;
-                if (!emit_paint_state(ctx, &cur, stroke_scale)) return false;
+                if (!cur.clip_geom_only && !emit_paint_state(ctx, &cur, stroke_scale)) return false;
                 size_t geom_start = ctx->out_len;
                 if (!emit_move_to(ctx, m, cx_v + rx, cy_v)) return false;
                 if (!emit_cubic_to(ctx, m, cx_v + rx, cy_v + ky, cx_v + kx, cy_v + ry, cx_v, cy_v + ry)) return false;
@@ -3046,7 +3158,7 @@ static bool compile_xml_fragment(
                 if (!emit_cubic_to(ctx, m, cx_v - rx, cy_v - ky, cx_v - kx, cy_v - ry, cx_v, cy_v - ry)) return false;
                 if (!emit_cubic_to(ctx, m, cx_v + kx, cy_v - ry, cx_v + rx, cy_v - ky, cx_v + rx, cy_v)) return false;
                 if (!emit_u8(ctx, IR_OP_CLOSE_PATH)) return false;
-                if (!finalize_shape_path(ctx, &cur, stroke_scale, paint_start, geom_start)) return false;
+                if (!cur.clip_geom_only && !finalize_shape_path(ctx, &cur, stroke_scale, paint_start, geom_start)) return false;
             }
         } else if (!cur.hidden && STREQ_CI_LIT(tag_start, tag_len, "line")) {
             is_shape = true;
@@ -3056,17 +3168,17 @@ static bool compile_xml_fragment(
             float y2 = attr_length(attrs, attr_count, "y2", vb_h, 0.0f);
             cur.has_fill = false;
             size_t paint_start = ctx->out_len;
-            if (!emit_paint_state(ctx, &cur, stroke_scale)) return false;
+            if (!cur.clip_geom_only && !emit_paint_state(ctx, &cur, stroke_scale)) return false;
             size_t geom_start = ctx->out_len;
             if (!emit_move_to(ctx, m, x1, y1) || !emit_line_to(ctx, m, x2, y2)) return false;
-            if (!finalize_shape_path(ctx, &cur, stroke_scale, paint_start, geom_start)) return false;
+            if (!cur.clip_geom_only && !finalize_shape_path(ctx, &cur, stroke_scale, paint_start, geom_start)) return false;
         } else if (!cur.hidden && (STREQ_CI_LIT(tag_start, tag_len, "polygon") || STREQ_CI_LIT(tag_start, tag_len, "polyline"))) {
             is_shape = true;
             bool close_it = STREQ_CI_LIT(tag_start, tag_len, "polygon");
             const xml_attr_t *pts = find_attr(attrs, attr_count, "points");
             if (pts && pts->val_len > 0) {
                 size_t paint_start = ctx->out_len;
-                if (!emit_paint_state(ctx, &cur, stroke_scale)) return false;
+                if (!cur.clip_geom_only && !emit_paint_state(ctx, &cur, stroke_scale)) return false;
                 size_t geom_start = ctx->out_len;
                 const char *pp = pts->val;
                 const char *pe = pts->val + pts->val_len;
@@ -3082,7 +3194,7 @@ static bool compile_xml_fragment(
                 }
                 if (!first) {
                     if (close_it && !emit_u8(ctx, IR_OP_CLOSE_PATH)) return false;
-                    if (!finalize_shape_path(ctx, &cur, stroke_scale, paint_start, geom_start)) return false;
+                    if (!cur.clip_geom_only && !finalize_shape_path(ctx, &cur, stroke_scale, paint_start, geom_start)) return false;
                 }
             }
         } else if (!cur.hidden && STREQ_CI_LIT(tag_start, tag_len, "path")) {
@@ -3090,30 +3202,38 @@ static bool compile_xml_fragment(
             const xml_attr_t *d_attr = find_attr(attrs, attr_count, "d");
             if (d_attr && d_attr->val_len > 0) {
                 size_t paint_start = ctx->out_len;
-                if (!emit_paint_state(ctx, &cur, stroke_scale)) return false;
+                if (!cur.clip_geom_only && !emit_paint_state(ctx, &cur, stroke_scale)) return false;
                 size_t geom_start = ctx->out_len;
                 if (!compile_path_d(ctx, m, d_attr->val, d_attr->val_len)) return false;
-                if (!finalize_shape_path(ctx, &cur, stroke_scale, paint_start, geom_start)) return false;
+                if (!cur.clip_geom_only && !finalize_shape_path(ctx, &cur, stroke_scale, paint_start, geom_start)) return false;
             }
         }
 
         cur.opacity = saved_opacity;
         if (is_shape) {
+            if (opened_clip) {
+                if (!emit_u8(ctx, IR_OP_POP_CLIP)) return false;
+            }
             if (opened_dynamic_node) {
                 if (!emit_u8(ctx, IR_OP_END_NODE)) return false;
             }
             if (!self_closing && sp + 1 < IR_MAX_PATH_DEPTH) {
                 cur.emitted_begin_node = false;
+                cur.emitted_push_clip = false;
                 stack[++sp] = cur;
             }
         } else if (!self_closing && sp + 1 < IR_MAX_PATH_DEPTH) {
             stack[++sp] = cur;
-        } else if (self_closing && opened_dynamic_node) {
-            if (!emit_u8(ctx, IR_OP_END_NODE)) return false;
+        } else if (self_closing) {
+            if (opened_clip && !emit_u8(ctx, IR_OP_POP_CLIP)) return false;
+            if (opened_dynamic_node && !emit_u8(ctx, IR_OP_END_NODE)) return false;
         }
     }
 
     while (sp > base_sp) {
+        if (stack[sp].emitted_push_clip) {
+            if (!emit_u8(ctx, IR_OP_POP_CLIP)) return false;
+        }
         if (stack[sp].emitted_begin_node) {
             if (!emit_u8(ctx, IR_OP_END_NODE)) return false;
         }

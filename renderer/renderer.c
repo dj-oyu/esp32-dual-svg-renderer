@@ -85,10 +85,13 @@ typedef struct {
     uint16_t *fb;
     uint16_t  clip_x0;
     uint16_t  clip_x1;    /* exclusive */
+    uint16_t  clip_y0;    /* clipped Y start (>= band_y) */
+    uint16_t  clip_y1;    /* clipped Y end (<= band_end_y) */
     uint16_t  band_y;
     uint16_t  band_end_y; /* exclusive */
     uint16_t  stride_px;
     bool      swap;
+    bool      has_path_clip;
 } render_target_t;
 
 static void transform_to_screen(
@@ -261,6 +264,71 @@ static void sort_edges_by_y0(svg_render_edge_t *edges, size_t n) {
     }
 }
 
+/* Issue #19: パスクリップ時のみ 1 スキャンライン分のクリップマスク (0 / 255) を生成・キャッシュ */
+static const uint8_t *ensure_clip_row(svg_renderer_ctx_t *ctx, int32_t y, const render_target_t *rt) {
+    if (ctx->clip_row_y == y) return ctx->clip_row;
+    ctx->clip_row_y = y;
+
+    int32_t cx0 = (int32_t)rt->clip_x0;
+    int32_t cx1 = (int32_t)rt->clip_x1;
+    if (cx0 >= cx1) return ctx->clip_row;
+    memset(ctx->clip_row + cx0, 255, (size_t)(cx1 - cx0));
+
+    float sy = (float)y + 0.5f;
+    for (uint8_t lvl = 0; lvl < ctx->clip_depth; ++lvl) {
+        if (ctx->clip_stack[lvl].is_rect) continue;
+        uint16_t estart = ctx->clip_stack[lvl].edge_start;
+        uint16_t ecount = ctx->clip_stack[lvl].edge_count;
+        uint8_t  rule   = ctx->clip_stack[lvl].fill_rule;
+
+        svg_render_crossing_t cr[SVG_RENDER_MAX_CROSSINGS];
+        size_t nc = 0u;
+        for (uint16_t k = 0; k < ecount; ++k) {
+            const svg_render_edge_t *e = &ctx->clip_edges[estart + k];
+            if (sy < e->y0 || sy >= e->y1) continue;
+            if (nc < SVG_RENDER_MAX_CROSSINGS) {
+                cr[nc].x = e->x0 + (sy - e->y0) * e->dxdy;
+                cr[nc].dir = e->dir;
+                nc++;
+            }
+        }
+        if (nc < 2u) {
+            memset(ctx->clip_row + cx0, 0, (size_t)(cx1 - cx0));
+            return ctx->clip_row;
+        }
+        for (size_t i = 1; i < nc; ++i) {
+            svg_render_crossing_t key = cr[i];
+            size_t j = i;
+            while (j > 0 && cr[j - 1].x > key.x) {
+                cr[j] = cr[j - 1];
+                j--;
+            }
+            cr[j] = key;
+        }
+
+        int32_t cur_x = cx0;
+        int32_t winding = 0;
+        for (size_t i = 0; i + 1 < nc; ++i) {
+            winding += (int32_t)cr[i].dir;
+            bool inside = (rule == IR_FILL_EVENODD) ? (((i + 1) & 1u) != 0u) : (winding != 0);
+            if (!inside) continue;
+            int32_t s0 = (int32_t)ceilf(cr[i].x - 0.5f);
+            int32_t s1 = (int32_t)floorf(cr[i + 1].x - 0.5f) + 1;
+            if (s0 < cx0) s0 = cx0;
+            if (s1 > cx1) s1 = cx1;
+            if (s0 >= s1) continue;
+            if (cur_x < s0) {
+                memset(ctx->clip_row + cur_x, 0, (size_t)(s0 - cur_x));
+            }
+            if (s1 > cur_x) cur_x = s1;
+        }
+        if (cur_x < cx1) {
+            memset(ctx->clip_row + cur_x, 0, (size_t)(cx1 - cur_x));
+        }
+    }
+    return ctx->clip_row;
+}
+
 static void rasterize_fill_aa(
     path_builder_t *pb,
     const render_target_t *rt,
@@ -270,8 +338,8 @@ static void rasterize_fill_aa(
     svg_renderer_ctx_t *ctx = pb->ctx;
     int32_t y_start = (int32_t)floorf(pb->min_y);
     int32_t y_end   = (int32_t)ceilf(pb->max_y);
-    if (y_start < (int32_t)rt->band_y) y_start = (int32_t)rt->band_y;
-    if (y_end >= (int32_t)rt->band_end_y) y_end = (int32_t)rt->band_end_y - 1;
+    if (y_start < (int32_t)rt->clip_y0) y_start = (int32_t)rt->clip_y0;
+    if (y_end >= (int32_t)rt->clip_y1) y_end = (int32_t)rt->clip_y1 - 1;
     if (y_start > y_end) return;
 
     int32_t w = (int32_t)ctx->width;
@@ -382,6 +450,7 @@ static void rasterize_fill_aa(
         n_active = w_idx;
 
         uint16_t *row = rt->fb + (size_t)(y - (int32_t)rt->band_y) * (size_t)rt->stride_px;
+        const uint8_t *cm = rt->has_path_clip ? ensure_clip_row(ctx, y, rt) : NULL;
         float acc = 0.0f;
         uint8_t cur_eff_a = 0u;
         int32_t x = x_min;
@@ -392,12 +461,29 @@ static void rasterize_fill_aa(
                     run_end++;
                 }
                 int32_t wx0 = (x < clip_x0) ? clip_x0 : x;
-                if (wx0 < run_end) {
-                    if (cur_eff_a == 255u) {
-                        svg_pie_fill_u16(row + wx0, (size_t)(run_end - wx0), solid565);
-                    } else if (cur_eff_a > 0u) {
-                        svg_pie_blend_const_rgb565(
-                            row + wx0, (size_t)(run_end - wx0), rgb_only | (uint32_t)cur_eff_a, rt->swap);
+                if (wx0 < run_end && cur_eff_a > 0u) {
+                    if (!cm) {
+                        if (cur_eff_a == 255u) {
+                            svg_pie_fill_u16(row + wx0, (size_t)(run_end - wx0), solid565);
+                        } else {
+                            svg_pie_blend_const_rgb565(
+                                row + wx0, (size_t)(run_end - wx0), rgb_only | (uint32_t)cur_eff_a, rt->swap);
+                        }
+                    } else {
+                        int32_t cx = wx0;
+                        while (cx < run_end) {
+                            while (cx < run_end && !cm[cx]) cx++;
+                            int32_t cs = cx;
+                            while (cx < run_end && cm[cx]) cx++;
+                            if (cx > cs) {
+                                if (cur_eff_a == 255u) {
+                                    svg_pie_fill_u16(row + cs, (size_t)(cx - cs), solid565);
+                                } else {
+                                    svg_pie_blend_const_rgb565(
+                                        row + cs, (size_t)(cx - cs), rgb_only | (uint32_t)cur_eff_a, rt->swap);
+                                }
+                            }
+                        }
                     }
                 }
                 x = run_end;
@@ -421,7 +507,7 @@ static void rasterize_fill_aa(
                 eff_a = (uint8_t)div255_exact(base_a * cov8 + 127u);
             }
             cur_eff_a = eff_a;
-            if (x >= clip_x0) {
+            if (x >= clip_x0 && (!cm || cm[x])) {
                 if (eff_a == 255u) {
                     row[x] = solid565;
                 } else if (eff_a > 0u) {
@@ -453,8 +539,8 @@ static void rasterize_fill(
 
     int32_t y_start = (int32_t)floorf(pb->min_y);
     int32_t y_end   = (int32_t)ceilf(pb->max_y);
-    if (y_start < (int32_t)rt->band_y) y_start = (int32_t)rt->band_y;
-    if (y_end >= (int32_t)rt->band_end_y) y_end = (int32_t)rt->band_end_y - 1;
+    if (y_start < (int32_t)rt->clip_y0) y_start = (int32_t)rt->clip_y0;
+    if (y_end >= (int32_t)rt->clip_y1) y_end = (int32_t)rt->clip_y1 - 1;
     if (y_start > y_end) return;
 
     sort_edges_by_y0(ctx->edges, pb->edge_count);
@@ -517,11 +603,29 @@ static void rasterize_fill(
             if (x1 >= clip_x1) x1 = clip_x1 - 1;
             if (x0 > x1) continue;
 
-            size_t span_len = (size_t)(x1 - x0 + 1);
-            if (opaque) {
-                svg_pie_fill_u16(row + x0, span_len, solid565);
+            if (!rt->has_path_clip) {
+                size_t span_len = (size_t)(x1 - x0 + 1);
+                if (opaque) {
+                    svg_pie_fill_u16(row + x0, span_len, solid565);
+                } else {
+                    svg_pie_blend_const_rgb565(row + x0, span_len, fill_rgba, rt->swap);
+                }
             } else {
-                svg_pie_blend_const_rgb565(row + x0, span_len, fill_rgba, rt->swap);
+                const uint8_t *cm = ensure_clip_row(ctx, y, rt);
+                int32_t cx = x0;
+                while (cx <= x1) {
+                    while (cx <= x1 && !cm[cx]) cx++;
+                    int32_t cs = cx;
+                    while (cx <= x1 && cm[cx]) cx++;
+                    if (cx > cs) {
+                        size_t sub_len = (size_t)(cx - cs);
+                        if (opaque) {
+                            svg_pie_fill_u16(row + cs, sub_len, solid565);
+                        } else {
+                            svg_pie_blend_const_rgb565(row + cs, sub_len, fill_rgba, rt->swap);
+                        }
+                    }
+                }
             }
         }
     }
@@ -561,8 +665,8 @@ static void rasterize_stroke_aa(
 
     int32_t y_start = (int32_t)floorf(min_yf - r_outer);
     int32_t y_end   = (int32_t)ceilf(max_yf + r_outer);
-    if (y_start < (int32_t)rt->band_y) y_start = (int32_t)rt->band_y;
-    if (y_end >= (int32_t)rt->band_end_y) y_end = (int32_t)rt->band_end_y - 1;
+    if (y_start < (int32_t)rt->clip_y0) y_start = (int32_t)rt->clip_y0;
+    if (y_end >= (int32_t)rt->clip_y1) y_end = (int32_t)rt->clip_y1 - 1;
     if (y_start > y_end) return;
 
     uint32_t rgb_only = stroke_rgba & 0xFFFFFF00u;
@@ -889,7 +993,7 @@ static void rasterize_stroke(
 ) {
     svg_renderer_ctx_t *ctx = pb->ctx;
     if ((stroke_rgba & 0xFFu) == 0u || stroke_width_px <= 0.0f || pb->seg_count == 0) return;
-    if (linecap != IR_LINECAP_ROUND || linejoin != IR_LINEJOIN_ROUND) {
+    if (linecap != IR_LINECAP_ROUND || linejoin != IR_LINEJOIN_ROUND || rt->has_path_clip) {
         rasterize_stroke_poly(pb, rt, stroke_rgba, stroke_width_px, linecap, linejoin, miter_limit);
         return;
     }
@@ -918,9 +1022,9 @@ static void rasterize_stroke(
         int32_t y1 = (int32_t)ceilf(max_y_f);
 
         if (x0 < (int32_t)rt->clip_x0) x0 = (int32_t)rt->clip_x0;
-        if (y0 < (int32_t)rt->band_y) y0 = (int32_t)rt->band_y;
+        if (y0 < (int32_t)rt->clip_y0) y0 = (int32_t)rt->clip_y0;
         if (x1 >= (int32_t)rt->clip_x1) x1 = (int32_t)rt->clip_x1 - 1;
-        if (y1 >= (int32_t)rt->band_end_y) y1 = (int32_t)rt->band_end_y - 1;
+        if (y1 >= (int32_t)rt->clip_y1) y1 = (int32_t)rt->clip_y1 - 1;
         if (x0 > x1 || y0 > y1) continue;
 
         float dx = s->x1 - s->x0;
@@ -1590,10 +1694,16 @@ static bool render_ir_rect_with(
     rt.fb = band_fb;
     rt.clip_x0 = clip_x0;
     rt.clip_x1 = clip_x1;
+    rt.clip_y0 = band_y;
+    rt.clip_y1 = band_end_y;
     rt.band_y = band_y;
     rt.band_end_y = band_end_y;
     rt.stride_px = stride_px;
     rt.swap = ctx->swap_rgb565_bytes;
+    rt.has_path_clip = false;
+    ctx->clip_depth = 0u;
+    ctx->clip_edge_used = 0u;
+    ctx->clip_row_y = -1;
 
     viewport_xform_t vp = { 1.0f, 0.0f, 0.0f };
     uint32_t fill_rgba = 0xFFFFFFFFu;
@@ -1724,6 +1834,100 @@ static bool render_ir_rect_with(
             case IR_OP_END_NODE: {
                 if (geom_active) geom_clean = false;
                 if (nsp > 0) nsp--;
+                break;
+            }
+            case IR_OP_PUSH_CLIP: {
+                if (pos + 1u > ir_len) return false;
+                uint8_t clip_rule = ir_buf[pos++];
+                if (gs.has_subpath && !gs.subpath_closed) {
+                    pb_add_segment(&pb, gs.cur_x, gs.cur_y, gs.start_x, gs.start_y, false);
+                }
+                if (ctx->clip_depth >= SVG_RENDER_MAX_CLIP_DEPTH) return false;
+                uint8_t lvl = ctx->clip_depth++;
+                ctx->clip_stack[lvl].prev_x0 = rt.clip_x0;
+                ctx->clip_stack[lvl].prev_x1 = rt.clip_x1;
+                ctx->clip_stack[lvl].prev_y0 = rt.clip_y0;
+                ctx->clip_stack[lvl].prev_y1 = rt.clip_y1;
+                ctx->clip_stack[lvl].prev_has_path_clip = rt.has_path_clip;
+                ctx->clip_stack[lvl].edge_start = ctx->clip_edge_used;
+                ctx->clip_stack[lvl].edge_count = 0u;
+                ctx->clip_stack[lvl].fill_rule = clip_rule;
+                ctx->clip_stack[lvl].is_rect = false;
+
+                if (pb.edge_count < 2u) {
+                    ctx->clip_stack[lvl].is_rect = true;
+                    rt.clip_x0 = rt.clip_x1;
+                    rt.clip_y0 = rt.clip_y1;
+                } else {
+                    bool is_aa_rect = (pb.edge_count == 2u &&
+                                       fabsf(ctx->edges[0].x0 - ctx->edges[0].x1) < 1e-4f &&
+                                       fabsf(ctx->edges[1].x0 - ctx->edges[1].x1) < 1e-4f &&
+                                       fabsf(ctx->edges[0].y0 - ctx->edges[1].y0) < 1e-4f &&
+                                       fabsf(ctx->edges[0].y1 - ctx->edges[1].y1) < 1e-4f);
+                    int32_t rx0 = (int32_t)ceilf(pb.min_x - 0.5f);
+                    int32_t rx1 = (int32_t)floorf(pb.max_x - 0.5f) + 1;
+                    int32_t ry0 = (int32_t)ceilf(pb.min_y - 0.5f);
+                    int32_t ry1 = (int32_t)floorf(pb.max_y - 0.5f) + 1;
+                    if (!is_aa_rect) {
+                        rx0 = (int32_t)floorf(pb.min_x);
+                        rx1 = (int32_t)ceilf(pb.max_x);
+                        ry0 = (int32_t)floorf(pb.min_y);
+                        ry1 = (int32_t)ceilf(pb.max_y);
+                    }
+                    if (rx0 < (int32_t)rt.clip_x0) rx0 = (int32_t)rt.clip_x0;
+                    if (rx1 > (int32_t)rt.clip_x1) rx1 = (int32_t)rt.clip_x1;
+                    if (ry0 < (int32_t)rt.clip_y0) ry0 = (int32_t)rt.clip_y0;
+                    if (ry1 > (int32_t)rt.clip_y1) ry1 = (int32_t)rt.clip_y1;
+                    if (rx0 >= rx1 || ry0 >= ry1) {
+                        rt.clip_x0 = rt.clip_x1;
+                        rt.clip_y0 = rt.clip_y1;
+                        ctx->clip_stack[lvl].is_rect = true;
+                    } else {
+                        rt.clip_x0 = (uint16_t)rx0;
+                        rt.clip_x1 = (uint16_t)rx1;
+                        rt.clip_y0 = (uint16_t)ry0;
+                        rt.clip_y1 = (uint16_t)ry1;
+                        if (is_aa_rect) {
+                            ctx->clip_stack[lvl].is_rect = true;
+                        } else {
+                            size_t copy_n = pb.edge_count;
+                            if (ctx->clip_edge_used + copy_n > SVG_RENDER_MAX_CLIP_EDGES) {
+                                copy_n = SVG_RENDER_MAX_CLIP_EDGES - ctx->clip_edge_used;
+                            }
+                            if (copy_n > 0u) {
+                                memcpy(&ctx->clip_edges[ctx->clip_edge_used], ctx->edges,
+                                       copy_n * sizeof(svg_render_edge_t));
+                                ctx->clip_stack[lvl].edge_count = (uint16_t)copy_n;
+                                ctx->clip_edge_used = (uint16_t)(ctx->clip_edge_used + copy_n);
+                            }
+                            rt.has_path_clip = true;
+                        }
+                    }
+                }
+                ctx->clip_row_y = -1;
+                pb_reset(&pb, ctx);
+                gs.ir_cur_x = gs.ir_cur_y = 0;
+                gs.ir_start_x = gs.ir_start_y = 0;
+                gs.has_subpath = false;
+                gs.subpath_closed = false;
+                geom_active = false;
+                geom_clean = true;
+                gs.path_y_min = 1e9f;
+                gs.path_y_max = -1e9f;
+                break;
+            }
+            case IR_OP_POP_CLIP: {
+                if (geom_active) geom_clean = false;
+                if (ctx->clip_depth > 0u) {
+                    uint8_t lvl = --ctx->clip_depth;
+                    rt.clip_x0 = ctx->clip_stack[lvl].prev_x0;
+                    rt.clip_x1 = ctx->clip_stack[lvl].prev_x1;
+                    rt.clip_y0 = ctx->clip_stack[lvl].prev_y0;
+                    rt.clip_y1 = ctx->clip_stack[lvl].prev_y1;
+                    rt.has_path_clip = ctx->clip_stack[lvl].prev_has_path_clip;
+                    ctx->clip_edge_used = ctx->clip_stack[lvl].edge_start;
+                    ctx->clip_row_y = -1;
+                }
                 break;
             }
             case IR_OP_SET_FILL: {
@@ -2154,6 +2358,17 @@ static bool compute_node_bboxes(
                 if (nsp > 0) nsp--;
                 break;
             }
+            case IR_OP_PUSH_CLIP: {
+                if (pos + 1u > ir_len) return false;
+                pos++;
+                bs.ir_cur_x = bs.ir_cur_y = 0;
+                bs.ir_start_x = bs.ir_start_y = 0;
+                bs.has_subpath = false;
+                bs.pmin_x = 1e9f; bs.pmax_x = -1e9f; bs.pmin_y = 1e9f; bs.pmax_y = -1e9f;
+                break;
+            }
+            case IR_OP_POP_CLIP:
+                break;
             case IR_OP_SET_FILL: {
                 if (pos + 5u > ir_len) return false;
                 memcpy(&fill_rgba, ir_buf + pos, 4); pos += 5u;

@@ -1674,6 +1674,111 @@ static void test_issue_20_stroke_cap_join(void) {
     printf("[PASS] 17. Issue #20 stroke-linecap (butt/square/round) & stroke-linejoin (miter+miterlimit/bevel/round) verified.\n");
 }
 
+
+static uint16_t pack_rgb565(uint8_t r, uint8_t g, uint8_t b) {
+    return (uint16_t)((((uint16_t)r & 0xF8u) << 8) | (((uint16_t)g & 0xFCu) << 3) | ((uint16_t)b >> 3));
+}
+
+static void test_issue_19_clip_path(void) {
+    static uint8_t ir[16384];
+    static uint16_t fb_a[188 * 120];
+    static uint16_t fb_band[188 * 120];
+
+    /* 1. Issue #19 再現 SVG: 円形 clipPath で 2 つの矩形をクリップ */
+    const char *svg_circle_clip =
+        "<svg viewBox='0 0 188 120'>"
+        "  <defs><clipPath id='cp'><circle cx='94' cy='60' r='45'/></clipPath></defs>"
+        "  <g clip-path='url(#cp)'>"
+        "    <rect x='30' y='10' width='64' height='100' fill='#f64'/>"
+        "    <rect x='94' y='10' width='64' height='100' fill='#4af'/>"
+        "  </g>"
+        "</svg>";
+
+    svg_interpreter_ctx_t interp;
+    g_forbid_heap = true;
+    svg_interpreter_init(&interp, ir, sizeof(ir));
+    assert(svg_interpreter_compile_svg(&interp, svg_circle_clip, strlen(svg_circle_clip)));
+    assert(interp.out_len > 0u);
+
+    uint16_t col_left  = pack_rgb565(0xFFu, 0x66u, 0x44u);
+    uint16_t col_right = pack_rgb565(0x44u, 0xAAu, 0xFFu);
+
+    for (int aa = 0; aa <= 1; ++aa) {
+        svg_renderer_init(&g_rend, fb_a, 188, 120);
+        svg_renderer_set_antialias(&g_rend, aa != 0);
+        assert(svg_renderer_render_ir(&g_rend, ir, interp.out_len, 0x0000u));
+
+        /* 円内部は各矩形の色、円外部は背景色のまま */
+        for (int y = 0; y < 120; ++y) {
+            for (int x = 0; x < 188; ++x) {
+                float dx = ((float)x + 0.5f) - 94.0f;
+                float dy = ((float)y + 0.5f) - 60.0f;
+                float dist = sqrtf(dx * dx + dy * dy);
+                uint16_t px = fb_a[y * 188 + x];
+                if (dist > 46.5f) {
+                    assert(px == 0x0000u);
+                } else if (dist < 43.5f && x >= 31 && x < 157 && y >= 11 && y < 109) {
+                    if (x < 93) assert(px == col_left);
+                    else if (x >= 95) assert(px == col_right);
+                }
+            }
+        }
+
+        /* バンドレンダリングとのビット完全一致 */
+        for (uint16_t by = 0; by < 120; by = (uint16_t)(by + 16u)) {
+            uint16_t bh = (uint16_t)((by + 16u <= 120u) ? 16u : (120u - by));
+            assert(svg_renderer_render_ir_band(&g_rend, ir, interp.out_len,
+                                               fb_band + (size_t)by * 188u, by, bh, 188u, 0x0000u));
+        }
+        assert(memcmp(fb_a, fb_band, sizeof(fb_a)) == 0);
+    }
+
+    /* 2. 軸平行 rect クリップ (高速パス) + ネスト + style="clip-path:..." + ストローククリップ */
+    const char *svg_rect_nested =
+        "<svg viewBox='0 0 188 120'>"
+        "  <defs>"
+        "    <clipPath id='r1'><rect x='20' y='20' width='100' height='80'/></clipPath>"
+        "    <clipPath id='r2'><rect x='50' y='40' width='100' height='60'/></clipPath>"
+        "    <clipPath id='c1'><circle cx='150' cy='60' r='20'/></clipPath>"
+        "  </defs>"
+        "  <g clip-path='url(#r1)'>"
+        "    <rect x='0' y='0' width='188' height='120' fill='#00ff00' style='clip-path: url(#r2)'/>"
+        "  </g>"
+        "  <line x1='120' y1='60' x2='180' y2='60' stroke='#ff0000' stroke-width='10' clip-path='url(#c1)'/>"
+        "</svg>";
+
+    svg_interpreter_init(&interp, ir, sizeof(ir));
+    assert(svg_interpreter_compile_svg(&interp, svg_rect_nested, strlen(svg_rect_nested)));
+    svg_renderer_init(&g_rend, fb_a, 188, 120);
+    svg_renderer_set_antialias(&g_rend, true);
+    assert(svg_renderer_render_ir(&g_rend, ir, interp.out_len, 0x0000u));
+
+    /* r1 ∩ r2 = [50, 120) x [40, 100) */
+    uint16_t green = pack_rgb565(0u, 255u, 0u);
+    assert(fb_a[60 * 188 + 80] == green);
+    assert(fb_a[30 * 188 + 80] == 0x0000u);  /* r2 の上側外 */
+    assert(fb_a[60 * 188 + 35] == 0x0000u);  /* r2 の左側外 */
+    assert(fb_a[60 * 188 + 125] == 0x0000u); /* r1 の右側外 */
+    assert(fb_a[105 * 188 + 80] == 0x0000u); /* r1, r2 の下側外 */
+    /* 円形クリップされた赤線: 中心 (150, 60) は赤、外側 (125, 60) / (175, 60) は黒 */
+    assert(fb_a[60 * 188 + 150] == pack_rgb565(255u, 0u, 0u));
+    assert(fb_a[60 * 188 + 125] == 0x0000u);
+    assert(fb_a[60 * 188 + 175] == 0x0000u);
+
+    /* 3. 不正 IR ガード: PUSH_CLIP 切り詰め & スタック深さ超過 */
+    uint8_t trunc_clip[] = { IR_OP_PUSH_CLIP };
+    assert(!svg_renderer_render_ir(&g_rend, trunc_clip, sizeof(trunc_clip), 0x0000u));
+    uint8_t overflow_clip[12];
+    for (size_t i = 0; i < 6; ++i) {
+        overflow_clip[i * 2] = IR_OP_PUSH_CLIP;
+        overflow_clip[i * 2 + 1] = IR_FILL_NONZERO;
+    }
+    assert(!svg_renderer_render_ir(&g_rend, overflow_clip, sizeof(overflow_clip), 0x0000u));
+    g_forbid_heap = false;
+
+    printf("[PASS] 18. Issue #19 clip-path (circle/rect/nested/style/stroke, AA+bands+zero-heap) verified.\n");
+}
+
 int main(void) {
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
@@ -1693,6 +1798,7 @@ int main(void) {
     test_issue_14_text_ir_compression();
     test_issue_29_svg_animate();
     test_issue_20_stroke_cap_join();
+    test_issue_19_clip_path();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }
