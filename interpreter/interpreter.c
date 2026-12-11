@@ -80,46 +80,189 @@ static float fmat_avg_scale(const fmat2d_t *m) {
 }
 
 /* =========================================================================
+ * 高速スキャナ & 文字分類 LUT (ゼロヒープ / ロケール非依存 / memchr + BMH)
+ * ========================================================================= */
+#define CC_WS    0x01u /* space, \t, \n, \r, \v, \f */
+#define CC_COMMA 0x02u /* ',' */
+#define CC_DIGIT 0x04u /* '0'..'9' */
+#define CC_ALPHA 0x08u /* 'A'..'Z', 'a'..'z' */
+#define CC_TEND  0x10u /* '>', '/' */
+#define CC_EQ    0x20u /* '=' */
+
+static const uint8_t k_cc[256] = {
+    [' ']  = CC_WS, ['\t'] = CC_WS, ['\n'] = CC_WS,
+    ['\r'] = CC_WS, ['\v'] = CC_WS, ['\f'] = CC_WS,
+    [',']  = CC_COMMA,
+    ['>']  = CC_TEND, ['/'] = CC_TEND,
+    ['=']  = CC_EQ,
+    ['0'] = CC_DIGIT, ['1'] = CC_DIGIT, ['2'] = CC_DIGIT, ['3'] = CC_DIGIT, ['4'] = CC_DIGIT,
+    ['5'] = CC_DIGIT, ['6'] = CC_DIGIT, ['7'] = CC_DIGIT, ['8'] = CC_DIGIT, ['9'] = CC_DIGIT,
+    ['A'] = CC_ALPHA, ['B'] = CC_ALPHA, ['C'] = CC_ALPHA, ['D'] = CC_ALPHA, ['E'] = CC_ALPHA,
+    ['F'] = CC_ALPHA, ['G'] = CC_ALPHA, ['H'] = CC_ALPHA, ['I'] = CC_ALPHA, ['J'] = CC_ALPHA,
+    ['K'] = CC_ALPHA, ['L'] = CC_ALPHA, ['M'] = CC_ALPHA, ['N'] = CC_ALPHA, ['O'] = CC_ALPHA,
+    ['P'] = CC_ALPHA, ['Q'] = CC_ALPHA, ['R'] = CC_ALPHA, ['S'] = CC_ALPHA, ['T'] = CC_ALPHA,
+    ['U'] = CC_ALPHA, ['V'] = CC_ALPHA, ['W'] = CC_ALPHA, ['X'] = CC_ALPHA, ['Y'] = CC_ALPHA,
+    ['Z'] = CC_ALPHA,
+    ['a'] = CC_ALPHA, ['b'] = CC_ALPHA, ['c'] = CC_ALPHA, ['d'] = CC_ALPHA, ['e'] = CC_ALPHA,
+    ['f'] = CC_ALPHA, ['g'] = CC_ALPHA, ['h'] = CC_ALPHA, ['i'] = CC_ALPHA, ['j'] = CC_ALPHA,
+    ['k'] = CC_ALPHA, ['l'] = CC_ALPHA, ['m'] = CC_ALPHA, ['n'] = CC_ALPHA, ['o'] = CC_ALPHA,
+    ['p'] = CC_ALPHA, ['q'] = CC_ALPHA, ['r'] = CC_ALPHA, ['s'] = CC_ALPHA, ['t'] = CC_ALPHA,
+    ['u'] = CC_ALPHA, ['v'] = CC_ALPHA, ['w'] = CC_ALPHA, ['x'] = CC_ALPHA, ['y'] = CC_ALPHA,
+    ['z'] = CC_ALPHA
+};
+
+static inline bool cc_is_ws(char c)       { return (k_cc[(unsigned char)c] & CC_WS) != 0u; }
+static inline bool cc_is_ws_comma(char c) { return (k_cc[(unsigned char)c] & (CC_WS | CC_COMMA)) != 0u; }
+static inline bool cc_is_digit(char c)    { return (k_cc[(unsigned char)c] & CC_DIGIT) != 0u; }
+static inline bool cc_is_alpha(char c)    { return (k_cc[(unsigned char)c] & CC_ALPHA) != 0u; }
+static inline bool cc_is_tag_end(char c)  { return (k_cc[(unsigned char)c] & (CC_WS | CC_TEND)) != 0u; }
+static inline bool cc_is_attr_end(char c) { return (k_cc[(unsigned char)c] & (CC_WS | CC_TEND | CC_EQ)) != 0u; }
+
+static inline unsigned char ascii_lower(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + 32u) : c;
+}
+
+static inline const char *scan_char(const char *p, const char *end, char c) {
+    if (p >= end) return end;
+    const void *hit = memchr(p, (unsigned char)c, (size_t)(end - p));
+    return hit ? (const char *)hit : end;
+}
+
+static const char *scan_comment_end(const char *p, const char *end) {
+    const char *q = p + 2;
+    while (q < end) {
+        q = scan_char(q, end, '>');
+        if (q >= end) return end;
+        if (q[-2] == '-' && q[-1] == '-') return q + 1;
+        q++;
+    }
+    return end;
+}
+
+/* Boyer-Moore-Horspool (case-insensitive) for "radient" (len=7) to bypass Pass 1 on gradient-free SVGs. */
+static bool has_gradient_keyword(const char *s, size_t len) {
+    static const char pat[7] = { 'r', 'a', 'd', 'i', 'e', 'n', 't' };
+    static const uint8_t shift_tbl[256] = {
+        ['r'] = 6, ['R'] = 6,
+        ['a'] = 5, ['A'] = 5,
+        ['d'] = 4, ['D'] = 4,
+        ['i'] = 3, ['I'] = 3,
+        ['e'] = 2, ['E'] = 2,
+        ['n'] = 1, ['N'] = 1
+    };
+    if (len < 7u) return false;
+    size_t i = 0u;
+    size_t limit = len - 7u;
+    while (i <= limit) {
+        unsigned char last = (unsigned char)s[i + 6u];
+        if (ascii_lower(last) == (unsigned char)'t') {
+            bool match = true;
+            for (int k = 5; k >= 0; --k) {
+                if (ascii_lower((unsigned char)s[i + (size_t)k]) != (unsigned char)pat[k]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) return true;
+        }
+        uint8_t step = shift_tbl[last];
+        i += (step != 0u) ? (size_t)step : 7u;
+    }
+    return false;
+}
+
+/* Skip tag body to closing '>' while respecting quoted attributes (without populating xml_attr_t[]). */
+static const char *skip_tag_body(const char *p, const char *end) {
+    while (p < end) {
+        char c = *p;
+        if (c == '>') return p + 1;
+        if (c == '"' || c == '\'') {
+            p = scan_char(p + 1, end, c);
+            if (p < end) p++;
+        } else {
+            p++;
+        }
+    }
+    return end;
+}
+
+/* =========================================================================
  * 文字列 / 数値 / 色 / transform パーサ
  * ========================================================================= */
-static bool streq_ci(const char *a, size_t a_len, const char *b) {
-    size_t b_len = strlen(b);
+static inline bool streq_ci_n(const char *a, size_t a_len, const char *b, size_t b_len) {
     if (a_len != b_len) return false;
     for (size_t i = 0; i < a_len; ++i) {
-        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return false;
+        if (ascii_lower((unsigned char)a[i]) != ascii_lower((unsigned char)b[i])) return false;
     }
     return true;
 }
 
-static void skip_ws_comma(const char **p, const char *end) {
-    while (*p < end && (isspace((unsigned char)**p) || **p == ',')) {
-        (*p)++;
-    }
+static bool streq_ci(const char *a, size_t a_len, const char *b) {
+    return streq_ci_n(a, a_len, b, strlen(b));
 }
 
-static bool parse_float_token(const char **p, const char *end, float *out) {
-    skip_ws_comma(p, end);
-    if (*p >= end) return false;
+#define STREQ_CI_LIT(a, a_len, lit) streq_ci_n((a), (a_len), (lit), sizeof(lit) - 1u)
 
+static inline void skip_ws_comma(const char **p, const char *end) {
     const char *s = *p;
+    while (s < end && cc_is_ws_comma(*s)) s++;
+    *p = s;
+}
+
+static const float k_pow10_neg[19] = {
+    1e0f,  1e-1f, 1e-2f, 1e-3f, 1e-4f, 1e-5f, 1e-6f, 1e-7f, 1e-8f, 1e-9f,
+    1e-10f, 1e-11f, 1e-12f, 1e-13f, 1e-14f, 1e-15f, 1e-16f, 1e-17f, 1e-18f
+};
+
+/* 整数アキュムレータ版 float パーサ (Xtensa LX7 でのソフト double 演算を排除) */
+static bool parse_float_token(const char **p, const char *end, float *out) {
+    const char *s = *p;
+    while (s < end && cc_is_ws_comma(*s)) s++;
+    if (s >= end) { *p = s; return false; }
+
     bool neg = false;
     if (*s == '+' || *s == '-') {
         neg = (*s == '-');
         s++;
     }
+
     bool has_digits = false;
-    double val = 0.0;
-    while (s < end && isdigit((unsigned char)*s)) {
-        val = val * 10.0 + (double)(*s - '0');
+    uint32_t m32 = 0u;
+    uint64_t m64 = 0u;
+    bool use64 = false;
+    int sig_digits = 0;
+    int exp10 = 0;
+
+    while (s < end && cc_is_digit(*s)) {
+        uint32_t d = (uint32_t)(*s - '0');
+        if (sig_digits < 9) {
+            m32 = m32 * 10u + d;
+            if (m32 != 0u) sig_digits++;
+        } else if (sig_digits < 18) {
+            if (!use64) { m64 = (uint64_t)m32; use64 = true; }
+            m64 = m64 * 10u + d;
+            sig_digits++;
+        } else {
+            exp10++;
+        }
         s++;
         has_digits = true;
     }
+
     if (s < end && *s == '.') {
         s++;
-        double frac = 0.1;
-        while (s < end && isdigit((unsigned char)*s)) {
-            val += (double)(*s - '0') * frac;
-            frac *= 0.1;
+        while (s < end && cc_is_digit(*s)) {
+            uint32_t d = (uint32_t)(*s - '0');
+            if (sig_digits < 9) {
+                m32 = m32 * 10u + d;
+                if (m32 != 0u) sig_digits++;
+                exp10--;
+            } else if (sig_digits < 18) {
+                if (!use64) { m64 = (uint64_t)m32; use64 = true; }
+                m64 = m64 * 10u + d;
+                sig_digits++;
+                exp10--;
+            }
             s++;
             has_digits = true;
         }
@@ -135,14 +278,13 @@ static bool parse_float_token(const char **p, const char *end, float *out) {
         }
         int exp_val = 0;
         bool has_exp = false;
-        while (es < end && isdigit((unsigned char)*es)) {
-            exp_val = exp_val * 10 + (*es - '0');
+        while (es < end && cc_is_digit(*es)) {
+            if (exp_val < 1000) exp_val = exp_val * 10 + (*es - '0');
             es++;
             has_exp = true;
         }
         if (has_exp) {
-            if (eneg) exp_val = -exp_val;
-            val *= pow(10.0, (double)exp_val);
+            exp10 += eneg ? -exp_val : exp_val;
             s = es;
         }
     }
@@ -151,8 +293,15 @@ static bool parse_float_token(const char **p, const char *end, float *out) {
         s += 2;
     }
 
+    float val = use64 ? (float)m64 : (float)m32;
+    if (exp10 < 0 && exp10 >= -18) {
+        val *= k_pow10_neg[-exp10];
+    } else if (exp10 != 0) {
+        val *= powf(10.0f, (float)exp10);
+    }
+
     *p = s;
-    *out = (float)(neg ? -val : val);
+    *out = neg ? -val : val;
     return true;
 }
 
@@ -376,8 +525,7 @@ static fmat2d_t parse_transform(const char *s, size_t len) {
         while (p < end && isspace((unsigned char)*p)) p++;
         if (p >= end || *p != '(') break;
         p++;
-        const char *arg_end = p;
-        while (arg_end < end && *arg_end != ')') arg_end++;
+        const char *arg_end = scan_char(p, end, ')');
 
         float v[6] = {0};
         int n = 0;
@@ -442,7 +590,7 @@ static size_t parse_tag_attrs(const char **p_io, const char *end, xml_attr_t *at
     *out_self_closing = false;
 
     while (p < end) {
-        while (p < end && isspace((unsigned char)*p)) p++;
+        while (p < end && cc_is_ws(*p)) p++;
         if (p >= end) break;
         if (*p == '>') { p++; break; }
         if (*p == '/' && p + 1 < end && p[1] == '>') {
@@ -451,23 +599,23 @@ static size_t parse_tag_attrs(const char **p_io, const char *end, xml_attr_t *at
             break;
         }
         const char *an = p;
-        while (p < end && *p != '=' && !isspace((unsigned char)*p) && *p != '>' && *p != '/') p++;
+        while (p < end && !cc_is_attr_end(*p)) p++;
         size_t an_len = (size_t)(p - an);
-        while (p < end && isspace((unsigned char)*p)) p++;
+        while (p < end && cc_is_ws(*p)) p++;
         const char *av = "";
         size_t av_len = 0;
         if (p < end && *p == '=') {
             p++;
-            while (p < end && isspace((unsigned char)*p)) p++;
+            while (p < end && cc_is_ws(*p)) p++;
             if (p < end && (*p == '"' || *p == '\'')) {
                 char q = *p++;
                 av = p;
-                while (p < end && *p != q) p++;
+                p = scan_char(p, end, q);
                 av_len = (size_t)(p - av);
                 if (p < end) p++;
             } else {
                 av = p;
-                while (p < end && !isspace((unsigned char)*p) && *p != '>' && *p != '/') p++;
+                while (p < end && !cc_is_tag_end(*p)) p++;
                 av_len = (size_t)(p - av);
             }
         }
@@ -496,6 +644,9 @@ static uint32_t apply_alpha_scale(uint32_t rgba, float scale) {
  * (<defs> が図形より後ろに書かれていても解決できる) */
 static void prescan_gradients(const char *svg_xml, size_t svg_len, svg_grad_table_t *gt) {
     gt->count = 0;
+    if (!has_gradient_keyword(svg_xml, svg_len)) {
+        return;
+    }
     const char *p = svg_xml;
     const char *end = svg_xml + svg_len;
 
@@ -503,17 +654,15 @@ static void prescan_gradients(const char *svg_xml, size_t svg_len, svg_grad_tabl
     uint32_t sum_r = 0, sum_g = 0, sum_b = 0, sum_a = 0, stop_cnt = 0;
 
     while (p < end) {
-        while (p < end && *p != '<') p++;
+        p = scan_char(p, end, '<');
         if (p >= end) break;
         p++;
         if (p >= end) break;
         if (*p == '!' || *p == '?') {
             if (p + 2 < end && p[0] == '!' && p[1] == '-' && p[2] == '-') {
-                p += 3;
-                while (p + 2 < end && !(p[0] == '-' && p[1] == '-' && p[2] == '>')) p++;
-                if (p + 2 < end) p += 3;
+                p = scan_comment_end(p + 3, end);
             } else {
-                while (p < end && *p != '>') p++;
+                p = scan_char(p, end, '>');
                 if (p < end) p++;
             }
             continue;
@@ -521,12 +670,12 @@ static void prescan_gradients(const char *svg_xml, size_t svg_len, svg_grad_tabl
         if (*p == '/') {
             p++;
             const char *ts = p;
-            while (p < end && !isspace((unsigned char)*p) && *p != '>') p++;
+            while (p < end && !cc_is_tag_end(*p)) p++;
             size_t tlen = (size_t)(p - ts);
-            while (p < end && *p != '>') p++;
+            p = scan_char(p, end, '>');
             if (p < end) p++;
             if (cur_grad >= 0 &&
-                (streq_ci(ts, tlen, "linearGradient") || streq_ci(ts, tlen, "radialGradient"))) {
+                (STREQ_CI_LIT(ts, tlen, "linearGradient") || STREQ_CI_LIT(ts, tlen, "radialGradient"))) {
                 if (stop_cnt > 0) {
                     gt->entries[cur_grad].rgba =
                         (((sum_r / stop_cnt) & 0xFFu) << 24) |
@@ -541,13 +690,21 @@ static void prescan_gradients(const char *svg_xml, size_t svg_len, svg_grad_tabl
         }
 
         const char *ts = p;
-        while (p < end && !isspace((unsigned char)*p) && *p != '>' && *p != '/') p++;
+        while (p < end && !cc_is_tag_end(*p)) p++;
         size_t tlen = (size_t)(p - ts);
+
+        bool is_grad = STREQ_CI_LIT(ts, tlen, "linearGradient") || STREQ_CI_LIT(ts, tlen, "radialGradient");
+        bool is_stop = (cur_grad >= 0) && STREQ_CI_LIT(ts, tlen, "stop");
+        if (!is_grad && !is_stop) {
+            p = skip_tag_body(p, end);
+            continue;
+        }
+
         xml_attr_t attrs[MAX_TAG_ATTRS];
         bool sc = false;
         size_t n_attr = parse_tag_attrs(&p, end, attrs, &sc);
 
-        if (streq_ci(ts, tlen, "linearGradient") || streq_ci(ts, tlen, "radialGradient")) {
+        if (is_grad) {
             const xml_attr_t *id_a = find_attr(attrs, n_attr, "id");
             if (id_a && id_a->val_len > 0 && gt->count < SVG_MAX_GRADIENTS && !sc) {
                 cur_grad = (int)gt->count++;
@@ -745,7 +902,7 @@ static bool compile_path_d(svg_interpreter_ctx_t *ctx, const fmat2d_t *m, const 
         skip_ws_comma(&p, end);
         if (p >= end) break;
 
-        if (isalpha((unsigned char)*p)) {
+        if (cc_is_alpha(*p)) {
             cmd = *p++;
         } else if (cmd == 0) {
             break;
@@ -1037,16 +1194,16 @@ typedef struct {
 
 static bool is_non_rendering_container(const char *tag, size_t len) {
     /* Issue #2: 参照されるまで直接描かない入れ物タグを網羅 */
-    return streq_ci(tag, len, "defs") ||
-           streq_ci(tag, len, "clipPath") ||
-           streq_ci(tag, len, "mask") ||
-           streq_ci(tag, len, "pattern") ||
-           streq_ci(tag, len, "marker") ||
-           streq_ci(tag, len, "symbol") ||
-           streq_ci(tag, len, "style") ||
-           streq_ci(tag, len, "title") ||
-           streq_ci(tag, len, "desc") ||
-           streq_ci(tag, len, "metadata");
+    return STREQ_CI_LIT(tag, len, "defs") ||
+           STREQ_CI_LIT(tag, len, "clipPath") ||
+           STREQ_CI_LIT(tag, len, "mask") ||
+           STREQ_CI_LIT(tag, len, "pattern") ||
+           STREQ_CI_LIT(tag, len, "marker") ||
+           STREQ_CI_LIT(tag, len, "symbol") ||
+           STREQ_CI_LIT(tag, len, "style") ||
+           STREQ_CI_LIT(tag, len, "title") ||
+           STREQ_CI_LIT(tag, len, "desc") ||
+           STREQ_CI_LIT(tag, len, "metadata");
 }
 
 static void apply_style_kv(
@@ -1055,56 +1212,56 @@ static void apply_style_kv(
     const char *k, size_t k_len,
     const char *v, size_t v_len
 ) {
-    if (streq_ci(k, k_len, "fill")) {
+    if (STREQ_CI_LIT(k, k_len, "fill")) {
         uint32_t rgba = 0;
         bool is_none = false;
         if (parse_paint(v, v_len, grads, &rgba, &is_none)) {
             st->fill_rgba = rgba;
             st->has_fill = !is_none;
         }
-    } else if (streq_ci(k, k_len, "stroke")) {
+    } else if (STREQ_CI_LIT(k, k_len, "stroke")) {
         uint32_t rgba = 0;
         bool is_none = false;
         if (parse_paint(v, v_len, grads, &rgba, &is_none)) {
             st->stroke_rgba = rgba;
             st->has_stroke = !is_none;
         }
-    } else if (streq_ci(k, k_len, "stroke-width")) {
+    } else if (STREQ_CI_LIT(k, k_len, "stroke-width")) {
         const char *p = v;
         float w = 1.0f;
         if (parse_float_token(&p, v + v_len, &w) && w >= 0.0f) {
             st->stroke_width = w;
         }
-    } else if (streq_ci(k, k_len, "fill-rule")) {
-        if (streq_ci(v, v_len, "evenodd")) st->fill_rule = IR_FILL_EVENODD;
+    } else if (STREQ_CI_LIT(k, k_len, "fill-rule")) {
+        if (STREQ_CI_LIT(v, v_len, "evenodd")) st->fill_rule = IR_FILL_EVENODD;
         else st->fill_rule = IR_FILL_NONZERO;
-    } else if (streq_ci(k, k_len, "opacity")) {
+    } else if (STREQ_CI_LIT(k, k_len, "opacity")) {
         const char *p = v;
         float o = 1.0f;
         if (parse_float_token(&p, v + v_len, &o)) st->opacity *= o;
-    } else if (streq_ci(k, k_len, "fill-opacity")) {
+    } else if (STREQ_CI_LIT(k, k_len, "fill-opacity")) {
         const char *p = v;
         float o = 1.0f;
         if (parse_float_token(&p, v + v_len, &o)) st->fill_opacity = o;
-    } else if (streq_ci(k, k_len, "stroke-opacity")) {
+    } else if (STREQ_CI_LIT(k, k_len, "stroke-opacity")) {
         const char *p = v;
         float o = 1.0f;
         if (parse_float_token(&p, v + v_len, &o)) st->stroke_opacity = o;
-    } else if (streq_ci(k, k_len, "font-size")) {
+    } else if (STREQ_CI_LIT(k, k_len, "font-size")) {
         const char *p = v;
         float fs = 16.0f;
         if (parse_float_token(&p, v + v_len, &fs) && fs > 0.0f) {
             st->font_size = fs;
         }
-    } else if (streq_ci(k, k_len, "text-anchor")) {
-        if (streq_ci(v, v_len, "middle")) st->text_anchor = SVG_ANCHOR_MIDDLE;
-        else if (streq_ci(v, v_len, "end")) st->text_anchor = SVG_ANCHOR_END;
+    } else if (STREQ_CI_LIT(k, k_len, "text-anchor")) {
+        if (STREQ_CI_LIT(v, v_len, "middle")) st->text_anchor = SVG_ANCHOR_MIDDLE;
+        else if (STREQ_CI_LIT(v, v_len, "end")) st->text_anchor = SVG_ANCHOR_END;
         else st->text_anchor = SVG_ANCHOR_START;
-    } else if (streq_ci(k, k_len, "display")) {
-        if (streq_ci(v, v_len, "none")) st->skip_render = true;
-    } else if (streq_ci(k, k_len, "visibility")) {
-        if (streq_ci(v, v_len, "hidden") || streq_ci(v, v_len, "collapse")) st->hidden = true;
-        else if (streq_ci(v, v_len, "visible")) st->hidden = false;
+    } else if (STREQ_CI_LIT(k, k_len, "display")) {
+        if (STREQ_CI_LIT(v, v_len, "none")) st->skip_render = true;
+    } else if (STREQ_CI_LIT(k, k_len, "visibility")) {
+        if (STREQ_CI_LIT(v, v_len, "hidden") || STREQ_CI_LIT(v, v_len, "collapse")) st->hidden = true;
+        else if (STREQ_CI_LIT(v, v_len, "visible")) st->hidden = false;
     }
 }
 
@@ -1313,7 +1470,7 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
     while (p < end) {
         /* タグ間のテキストノード処理 (<text> / <tspan> 内のみ) */
         const char *txt_start = p;
-        while (p < end && *p != '<') p++;
+        p = scan_char(p, end, '<');
         if (p > txt_start && stack[sp].in_text && !stack[sp].skip_render) {
             if (!emit_text_run(ctx, &stack[sp], txt_start, (size_t)(p - txt_start))) {
                 return false;
@@ -1325,18 +1482,16 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
 
         if (*p == '!' || *p == '?') {
             if (p + 2 < end && p[0] == '!' && p[1] == '-' && p[2] == '-') {
-                p += 3;
-                while (p + 2 < end && !(p[0] == '-' && p[1] == '-' && p[2] == '>')) p++;
-                if (p + 2 < end) p += 3;
+                p = scan_comment_end(p + 3, end);
             } else {
-                while (p < end && *p != '>') p++;
+                p = scan_char(p, end, '>');
                 if (p < end) p++;
             }
             continue;
         }
 
         if (*p == '/') {
-            while (p < end && *p != '>') p++;
+            p = scan_char(p, end, '>');
             if (p < end) p++;
             if (sp > 0) {
                 /* <tspan> 終了時にペン位置を親の <text> へ戻す */
@@ -1356,7 +1511,7 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
         }
 
         const char *tag_start = p;
-        while (p < end && !isspace((unsigned char)*p) && *p != '>' && *p != '/') p++;
+        while (p < end && !cc_is_tag_end(*p)) p++;
         size_t tag_len = (size_t)(p - tag_start);
 
         xml_attr_t attrs[MAX_TAG_ATTRS];
@@ -1401,7 +1556,7 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
         fmat2d_t local_xf = xf_attr ? parse_transform(xf_attr->val, xf_attr->val_len) : fmat_identity();
         const xml_attr_t *id_attr = find_attr(attrs, attr_count, "id");
 
-        if (streq_ci(tag_start, tag_len, "svg")) {
+        if (STREQ_CI_LIT(tag_start, tag_len, "svg")) {
             const xml_attr_t *vb = find_attr(attrs, attr_count, "viewBox");
             float vx = 0, vy = 0, vw = 0, vh = 0;
             bool has_vb = false;
@@ -1457,7 +1612,7 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
             cur.xform = fmat_mul(cur.xform, local_xf);
         }
 
-        if (streq_ci(tag_start, tag_len, "g")) {
+        if (STREQ_CI_LIT(tag_start, tag_len, "g")) {
             if (self_closing) {
                 if (opened_dynamic_node && !emit_u8(ctx, IR_OP_END_NODE)) return false;
             } else if (sp + 1 < IR_MAX_PATH_DEPTH) {
@@ -1467,8 +1622,8 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
         }
 
         /* Issue #4: <text> / <tspan> コンテナ */
-        if (streq_ci(tag_start, tag_len, "text") || streq_ci(tag_start, tag_len, "tspan")) {
-            bool is_root_text = streq_ci(tag_start, tag_len, "text");
+        if (STREQ_CI_LIT(tag_start, tag_len, "text") || STREQ_CI_LIT(tag_start, tag_len, "tspan")) {
+            bool is_root_text = STREQ_CI_LIT(tag_start, tag_len, "text");
             cur.in_text = true;
             if (is_root_text) {
                 cur.text_x = attr_length(attrs, attr_count, "x", vb_w, 0.0f);
@@ -1493,7 +1648,7 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
         float stroke_scale = fmat_avg_scale(m);
         if (stroke_scale < 1e-4f) stroke_scale = 1.0f;
 
-        if (!cur.hidden && streq_ci(tag_start, tag_len, "rect")) {
+        if (!cur.hidden && STREQ_CI_LIT(tag_start, tag_len, "rect")) {
             is_shape = true;
             float x = attr_length(attrs, attr_count, "x", vb_w, 0.0f);
             float y = attr_length(attrs, attr_count, "y", vb_h, 0.0f);
@@ -1528,12 +1683,12 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
                 }
                 if (!emit_u8(ctx, IR_OP_CLOSE_PATH) || !emit_u8(ctx, IR_OP_DRAW_PATH)) return false;
             }
-        } else if (!cur.hidden && (streq_ci(tag_start, tag_len, "circle") || streq_ci(tag_start, tag_len, "ellipse"))) {
+        } else if (!cur.hidden && (STREQ_CI_LIT(tag_start, tag_len, "circle") || STREQ_CI_LIT(tag_start, tag_len, "ellipse"))) {
             is_shape = true;
             float cx_v = attr_length(attrs, attr_count, "cx", vb_w, 0.0f);
             float cy_v = attr_length(attrs, attr_count, "cy", vb_h, 0.0f);
             float rx, ry;
-            if (streq_ci(tag_start, tag_len, "circle")) {
+            if (STREQ_CI_LIT(tag_start, tag_len, "circle")) {
                 rx = ry = attr_length(attrs, attr_count, "r", vb_diag, 0.0f);
             } else {
                 rx = attr_length(attrs, attr_count, "rx", vb_w, 0.0f);
@@ -1550,7 +1705,7 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
                 if (!emit_cubic_to(ctx, m, cx_v + kx, cy_v - ry, cx_v + rx, cy_v - ky, cx_v + rx, cy_v)) return false;
                 if (!emit_u8(ctx, IR_OP_CLOSE_PATH) || !emit_u8(ctx, IR_OP_DRAW_PATH)) return false;
             }
-        } else if (!cur.hidden && streq_ci(tag_start, tag_len, "line")) {
+        } else if (!cur.hidden && STREQ_CI_LIT(tag_start, tag_len, "line")) {
             is_shape = true;
             float x1 = attr_length(attrs, attr_count, "x1", vb_w, 0.0f);
             float y1 = attr_length(attrs, attr_count, "y1", vb_h, 0.0f);
@@ -1560,9 +1715,9 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
             if (!emit_paint_state(ctx, &cur, stroke_scale)) return false;
             if (!emit_move_to(ctx, m, x1, y1) || !emit_line_to(ctx, m, x2, y2)) return false;
             if (!emit_u8(ctx, IR_OP_DRAW_PATH)) return false;
-        } else if (!cur.hidden && (streq_ci(tag_start, tag_len, "polygon") || streq_ci(tag_start, tag_len, "polyline"))) {
+        } else if (!cur.hidden && (STREQ_CI_LIT(tag_start, tag_len, "polygon") || STREQ_CI_LIT(tag_start, tag_len, "polyline"))) {
             is_shape = true;
-            bool close_it = streq_ci(tag_start, tag_len, "polygon");
+            bool close_it = STREQ_CI_LIT(tag_start, tag_len, "polygon");
             const xml_attr_t *pts = find_attr(attrs, attr_count, "points");
             if (pts && pts->val_len > 0) {
                 if (!emit_paint_state(ctx, &cur, stroke_scale)) return false;
@@ -1583,7 +1738,7 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
                     if (!emit_u8(ctx, IR_OP_DRAW_PATH)) return false;
                 }
             }
-        } else if (!cur.hidden && streq_ci(tag_start, tag_len, "path")) {
+        } else if (!cur.hidden && STREQ_CI_LIT(tag_start, tag_len, "path")) {
             is_shape = true;
             const xml_attr_t *d_attr = find_attr(attrs, attr_count, "d");
             if (d_attr && d_attr->val_len > 0) {

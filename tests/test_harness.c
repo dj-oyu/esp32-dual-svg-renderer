@@ -628,6 +628,40 @@ static void test_pie_simd_kernels(void) {
     printf("[PASS] 8. ESP32-S3 PIE SIMD kernels (exact fixed-point math, alignment, swap & zero-heap) verified.\n");
 }
 
+static void test_fast_svg_scanner_edge_cases(void) {
+    svg_interpreter_ctx_t interp;
+    /* コメント内 '>'、属性値内 '>'、大文字混在 LINEARGRADIENT、指数表記・小数・負数・px 単位 */
+    const char *svg_edge =
+        "<svg viewBox=\"0 0 100 100\">"
+        "  <!-- comment with > and -- inside -->"
+        "  <rect data-note=\"a>b\" x=\"1.0e+1px\" y=\"10.0\" width=\"8.0e1\" height=\"80\" fill=\"url(#G1)\"/>"
+        "  <defs>"
+        "    <LINEARGRADIENT id=\"G1\">"
+        "      <stop offset=\"0\" stop-color=\"#00FF00\"/>"
+        "      <stop offset=\"1\" stop-color=\"#00FF00\"/>"
+        "    </LINEARGRADIENT>"
+        "  </defs>"
+        "  <path fill=\"#FF0000\" d=\"M2.5e1,25.0 L75,25 L75,75 L25,75 Z\"/>"
+        "</svg>";
+
+    svg_interpreter_init(&interp, g_ir_buf, sizeof(g_ir_buf));
+    assert(svg_interpreter_compile_svg(&interp, svg_edge, strlen(svg_edge)));
+
+    svg_renderer_init(&g_rend, g_fb_128, 128, 128);
+    g_forbid_heap = true;
+    assert(svg_renderer_render_ir(&g_rend, g_ir_buf, interp.out_len, 0x0000u));
+    g_forbid_heap = false;
+
+    /* 外側矩形 (20, 20) は url(#G1) の緑、内側パス (64, 64) は赤 */
+    uint8_t r, g, b;
+    rgb565_to_rgb888(g_fb_128[20 * 128 + 20], &r, &g, &b);
+    assert(g > 200 && r < 20 && b < 20);
+    rgb565_to_rgb888(g_fb_128[64 * 128 + 64], &r, &g, &b);
+    assert(r > 200 && g < 20 && b < 20);
+
+    printf("[PASS] 9. Fast SVG scanner (BMH gradient bypass, comment/quote '>' & integer float parser) verified.\n");
+}
+
 int main(void) {
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
@@ -638,6 +672,7 @@ int main(void) {
     test_issues_2_3_4_regressions();
     test_issue_5_antialias_and_bands();
     test_pie_simd_kernels();
+    test_fast_svg_scanner_edge_cases();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }
