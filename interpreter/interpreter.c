@@ -830,6 +830,116 @@ static void prescan_gradients(const char *svg_xml, size_t svg_len, svg_grad_tabl
 }
 
 /* =========================================================================
+ * Issue #18: <use> 参照先要素テーブル (ゼロヒープ・1パス事前スキャン)
+ * ========================================================================= */
+#define SVG_MAX_DEF_ELEMENTS 64u
+#define SVG_MAX_USE_DEPTH    8u
+
+typedef struct {
+    char        id[SVG_MAX_ID_NAME_LEN];
+    const char *elem_start;
+    size_t      elem_len;
+} svg_def_elem_t;
+
+typedef struct {
+    svg_def_elem_t items[SVG_MAX_DEF_ELEMENTS];
+    size_t         count;
+} svg_def_table_t;
+
+static const svg_def_elem_t *find_def_elem(const svg_def_table_t *defs, const char *id, size_t len) {
+    if (!defs || !id || len == 0) return NULL;
+    for (size_t i = 0; i < defs->count; ++i) {
+        if (strlen(defs->items[i].id) == len && memcmp(defs->items[i].id, id, len) == 0) {
+            return &defs->items[i];
+        }
+    }
+    return NULL;
+}
+
+static void prescan_def_elements(const char *svg_xml, size_t svg_len, svg_def_table_t *out) {
+    out->count = 0;
+    const char *p = svg_xml;
+    const char *end = svg_xml + svg_len;
+
+    typedef struct {
+        int         def_idx;
+        const char *tag;
+        size_t      tag_len;
+    } open_ent_t;
+    open_ent_t stk[IR_MAX_PATH_DEPTH * 2];
+    size_t sp = 0;
+
+    while (p < end) {
+        p = scan_char(p, end, '<');
+        if (p >= end) break;
+        const char *lt = p;
+        p++;
+        if (p >= end) break;
+
+        if (*p == '!' || *p == '?') {
+            if (p + 2 < end && p[0] == '!' && p[1] == '-' && p[2] == '-') {
+                p = scan_comment_end(p + 3, end);
+            } else {
+                p = scan_char(p, end, '>');
+                if (p < end) p++;
+            }
+            continue;
+        }
+
+        if (*p == '/') {
+            p++;
+            const char *ct = p;
+            while (p < end && !cc_is_tag_end(*p)) p++;
+            size_t ct_len = (size_t)(p - ct);
+            p = scan_char(p, end, '>');
+            if (p < end) p++;
+            while (sp > 0) {
+                sp--;
+                if (stk[sp].def_idx >= 0) {
+                    svg_def_elem_t *de = &out->items[stk[sp].def_idx];
+                    de->elem_len = (size_t)(p - de->elem_start);
+                }
+                if (stk[sp].tag_len == ct_len && memcmp(stk[sp].tag, ct, ct_len) == 0) {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        const char *tag_start = p;
+        while (p < end && !cc_is_tag_end(*p)) p++;
+        size_t tag_len = (size_t)(p - tag_start);
+
+        xml_attr_t attrs[MAX_TAG_ATTRS];
+        bool self_closing = false;
+        size_t attr_count = parse_tag_attrs(&p, end, attrs, &self_closing);
+
+        int def_idx = -1;
+        const xml_attr_t *id_attr = find_attr(attrs, attr_count, "id");
+        if (id_attr && id_attr->val_len > 0 && out->count < SVG_MAX_DEF_ELEMENTS &&
+            !STREQ_CI_LIT(tag_start, tag_len, "svg") &&
+            !STREQ_CI_LIT(tag_start, tag_len, "linearGradient") &&
+            !STREQ_CI_LIT(tag_start, tag_len, "radialGradient")) {
+            def_idx = (int)out->count++;
+            svg_def_elem_t *de = &out->items[def_idx];
+            size_t clen = (id_attr->val_len < SVG_MAX_ID_NAME_LEN - 1)
+                          ? id_attr->val_len : (SVG_MAX_ID_NAME_LEN - 1);
+            memcpy(de->id, id_attr->val, clen);
+            de->id[clen] = '\0';
+            de->elem_start = lt;
+            de->elem_len = (size_t)(p - lt);
+        }
+
+        if (!self_closing && sp < (IR_MAX_PATH_DEPTH * 2)) {
+            stk[sp].def_idx = def_idx;
+            stk[sp].tag = tag_start;
+            stk[sp].tag_len = tag_len;
+            sp++;
+        }
+    }
+}
+
+/* =========================================================================
  * パス正規化ヘルパ (すべて絶対座標の MOVE_TO / LINE_TO / CUBIC_TO へ)
  * ========================================================================= */
 static bool emit_move_to(svg_interpreter_ctx_t *ctx, const fmat2d_t *m, float x, float y) {
@@ -1240,6 +1350,9 @@ typedef struct {
     uint32_t stroke_rgba;
     bool     has_stroke;
     float    stroke_width;
+    float    dash_array[16];
+    uint8_t  dash_count;
+    float    dash_offset;
     float    opacity;
     float    fill_opacity;
     float    stroke_opacity;
@@ -1293,6 +1406,38 @@ static void apply_style_kv(
         float w = 1.0f;
         if (parse_float_token(&p, v + v_len, &w) && w >= 0.0f) {
             st->stroke_width = w;
+        }
+    } else if (STREQ_CI_LIT(k, k_len, "stroke-dasharray")) {
+        if (STREQ_CI_LIT(v, v_len, "none")) {
+            st->dash_count = 0;
+        } else {
+            const char *p = v;
+            const char *e = v + v_len;
+            float tmp[16];
+            uint8_t cnt = 0;
+            bool valid = true;
+            float sum = 0.0f;
+            while (cnt < 16u) {
+                float val = 0.0f;
+                if (!parse_float_token(&p, e, &val)) break;
+                if (val < 0.0f) { valid = false; break; }
+                tmp[cnt++] = val;
+                sum += val;
+            }
+            if (valid && cnt > 0u) {
+                if (sum <= 1e-6f) {
+                    st->dash_count = 0;
+                } else {
+                    memcpy(st->dash_array, tmp, (size_t)cnt * sizeof(float));
+                    st->dash_count = cnt;
+                }
+            }
+        }
+    } else if (STREQ_CI_LIT(k, k_len, "stroke-dashoffset")) {
+        const char *p = v;
+        float off = 0.0f;
+        if (parse_float_token(&p, v + v_len, &off)) {
+            st->dash_offset = off;
         }
     } else if (STREQ_CI_LIT(k, k_len, "fill-rule")) {
         if (STREQ_CI_LIT(v, v_len, "evenodd")) st->fill_rule = IR_FILL_EVENODD;
@@ -1384,6 +1529,275 @@ static bool emit_paint_state(svg_interpreter_ctx_t *ctx, const svg_state_t *st, 
     if (!emit_u8(ctx, IR_OP_SET_STROKE)) return false;
     if (!emit_u32(ctx, stroke_rgba)) return false;
     if (!emit_q16(ctx, stroke_w)) return false;
+    return true;
+}
+
+/* =========================================================================
+ * Issue #17: stroke-dasharray / stroke-dashoffset コンパイル時区間分割
+ * ========================================================================= */
+typedef struct {
+    svg_interpreter_ctx_t *ctx;
+    float   pat[32];
+    uint8_t pat_len_n;
+    float   pat_total;
+    float   dash_offset;
+    uint8_t idx;
+    float   rem;
+    bool    drawing;
+    bool    in_dash;
+} dash_walker_t;
+
+static void dash_walker_init(dash_walker_t *dw, svg_interpreter_ctx_t *ctx, const svg_state_t *st, float stroke_scale) {
+    dw->ctx = ctx;
+    uint8_t n = st->dash_count;
+    uint8_t eff = (n & 1u) ? (uint8_t)(n * 2u) : n;
+    if (eff > 32u) eff = 32u;
+    dw->pat_len_n = eff;
+    dw->pat_total = 0.0f;
+    for (uint8_t i = 0; i < eff; ++i) {
+        float v = st->dash_array[i % n] * stroke_scale;
+        dw->pat[i] = v;
+        dw->pat_total += v;
+    }
+    dw->dash_offset = st->dash_offset * stroke_scale;
+    dw->idx = 0;
+    dw->rem = 0.0f;
+    dw->drawing = true;
+    dw->in_dash = false;
+}
+
+static void dash_walker_reset_subpath(dash_walker_t *dw) {
+    dw->idx = 0;
+    dw->drawing = true;
+    dw->in_dash = false;
+    if (dw->pat_total <= 1e-6f) {
+        dw->rem = 1e9f;
+        return;
+    }
+    float off = fmodf(dw->dash_offset, dw->pat_total);
+    if (off < 0.0f) off += dw->pat_total;
+    dw->rem = dw->pat[0];
+    while (off >= dw->rem && dw->rem > 0.0f) {
+        off -= dw->rem;
+        dw->idx = (uint8_t)((dw->idx + 1u) % dw->pat_len_n);
+        dw->drawing = !dw->drawing;
+        dw->rem = dw->pat[dw->idx];
+        while (dw->rem <= 1e-6f) {
+            dw->idx = (uint8_t)((dw->idx + 1u) % dw->pat_len_n);
+            dw->drawing = !dw->drawing;
+            dw->rem = dw->pat[dw->idx];
+        }
+    }
+    dw->rem -= off;
+}
+
+static bool dash_emit_pt(svg_interpreter_ctx_t *ctx, uint8_t op, float x, float y) {
+    return emit_u8(ctx, op) &&
+           emit_q16(ctx, clamp_f_to_q16(x)) &&
+           emit_q16(ctx, clamp_f_to_q16(y));
+}
+
+static bool dash_advance_segment(dash_walker_t *dw, float x0, float y0, float x1, float y1) {
+    float dx = x1 - x0;
+    float dy = y1 - y0;
+    float seg_len = sqrtf(dx * dx + dy * dy);
+    if (seg_len < 1e-5f) return true;
+
+    float inv_len = 1.0f / seg_len;
+    float px = x0, py = y0;
+    float walked = 0.0f;
+
+    while (walked < seg_len - 1e-5f) {
+        float left = seg_len - walked;
+        float step = (left < dw->rem) ? left : dw->rem;
+        float next_w = walked + step;
+        float t = next_w * inv_len;
+        float nx = x0 + dx * t;
+        float ny = y0 + dy * t;
+
+        if (dw->drawing && step > 1e-5f) {
+            if (!dw->in_dash) {
+                if (!dash_emit_pt(dw->ctx, IR_OP_MOVE_TO, px, py)) return false;
+                dw->in_dash = true;
+            }
+            if (!dash_emit_pt(dw->ctx, IR_OP_LINE_TO, nx, ny)) return false;
+        }
+
+        px = nx;
+        py = ny;
+        walked = next_w;
+        dw->rem -= step;
+        if (dw->rem <= 1e-5f) {
+            dw->idx = (uint8_t)((dw->idx + 1u) % dw->pat_len_n);
+            dw->drawing = !dw->drawing;
+            dw->rem = dw->pat[dw->idx];
+            if (!dw->drawing) dw->in_dash = false;
+            for (uint8_t guard = 0; guard < dw->pat_len_n && dw->rem <= 1e-6f; ++guard) {
+                dw->idx = (uint8_t)((dw->idx + 1u) % dw->pat_len_n);
+                dw->drawing = !dw->drawing;
+                dw->rem = dw->pat[dw->idx];
+                if (!dw->drawing) dw->in_dash = false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool dash_advance_cubic(
+    dash_walker_t *dw,
+    float x0, float y0,
+    float x1, float y1,
+    float x2, float y2,
+    float x3, float y3
+) {
+    typedef struct {
+        float x0, y0, x1, y1, x2, y2, x3, y3;
+        uint8_t depth;
+    } dc_item_t;
+    dc_item_t stk[16];
+    int sp = 1;
+    stk[0].x0 = x0; stk[0].y0 = y0;
+    stk[0].x1 = x1; stk[0].y1 = y1;
+    stk[0].x2 = x2; stk[0].y2 = y2;
+    stk[0].x3 = x3; stk[0].y3 = y3;
+    stk[0].depth = 0;
+
+    const float tol_sq = 0.0625f;
+    while (sp > 0) {
+        dc_item_t c = stk[--sp];
+        float dx = c.x3 - c.x0;
+        float dy = c.y3 - c.y0;
+        float d2 = fabsf((c.x1 - c.x3) * dy - (c.y1 - c.y3) * dx);
+        float d3 = fabsf((c.x2 - c.x3) * dy - (c.y2 - c.y3) * dx);
+        float len_sq = dx * dx + dy * dy;
+        bool flat;
+        if (len_sq < 1e-6f) {
+            float m1 = (c.x1 - c.x0) * (c.x1 - c.x0) + (c.y1 - c.y0) * (c.y1 - c.y0);
+            float m2 = (c.x2 - c.x0) * (c.x2 - c.x0) + (c.y2 - c.y0) * (c.y2 - c.y0);
+            flat = (m1 <= tol_sq && m2 <= tol_sq);
+        } else {
+            float d = d2 + d3;
+            flat = (d * d <= tol_sq * len_sq);
+        }
+        if (flat || c.depth >= 8 || sp + 2 > 16) {
+            if (!dash_advance_segment(dw, c.x0, c.y0, c.x3, c.y3)) return false;
+        } else {
+            float x01 = 0.5f * (c.x0 + c.x1), y01 = 0.5f * (c.y0 + c.y1);
+            float x12 = 0.5f * (c.x1 + c.x2), y12 = 0.5f * (c.y1 + c.y2);
+            float x23 = 0.5f * (c.x2 + c.x3), y23 = 0.5f * (c.y2 + c.y3);
+            float x012 = 0.5f * (x01 + x12),  y012 = 0.5f * (y01 + y12);
+            float x123 = 0.5f * (x12 + x23),  y123 = 0.5f * (y12 + y23);
+            float x0123 = 0.5f * (x012 + x123), y0123 = 0.5f * (y012 + y123);
+
+            stk[sp].x0 = x0123; stk[sp].y0 = y0123;
+            stk[sp].x1 = x123;  stk[sp].y1 = y123;
+            stk[sp].x2 = x23;   stk[sp].y2 = y23;
+            stk[sp].x3 = c.x3;  stk[sp].y3 = c.y3;
+            stk[sp].depth = (uint8_t)(c.depth + 1);
+            sp++;
+
+            stk[sp].x0 = c.x0;  stk[sp].y0 = c.y0;
+            stk[sp].x1 = x01;   stk[sp].y1 = y01;
+            stk[sp].x2 = x012;  stk[sp].y2 = y012;
+            stk[sp].x3 = x0123; stk[sp].y3 = y0123;
+            stk[sp].depth = (uint8_t)(c.depth + 1);
+            sp++;
+        }
+    }
+    return true;
+}
+
+static bool finalize_shape_path(
+    svg_interpreter_ctx_t *ctx,
+    const svg_state_t *st,
+    float stroke_scale,
+    size_t paint_start,
+    size_t geom_start
+) {
+    bool is_dashed = (st->has_stroke && st->stroke_width > 0.0f && st->dash_count > 0u);
+    if (!is_dashed) {
+        return emit_u8(ctx, IR_OP_DRAW_PATH);
+    }
+
+    size_t geom_end = ctx->out_len;
+    if (st->has_fill) {
+        if (geom_start == paint_start + 15u) {
+            uint32_t zero_u32 = 0u;
+            q16_16_t zero_q16 = 0;
+            memcpy(ctx->out_buf + paint_start + 7u, &zero_u32, 4);
+            memcpy(ctx->out_buf + paint_start + 11u, &zero_q16, 4);
+        }
+        if (!emit_u8(ctx, IR_OP_DRAW_PATH)) return false;
+    }
+
+    size_t dash_start = ctx->out_len;
+    svg_state_t st_stroke_only = *st;
+    st_stroke_only.has_fill = false;
+    if (!emit_paint_state(ctx, &st_stroke_only, stroke_scale)) return false;
+
+    dash_walker_t dw;
+    dash_walker_init(&dw, ctx, st, stroke_scale);
+
+    float cx = 0.0f, cy = 0.0f, sx = 0.0f, sy = 0.0f;
+    bool has_sub = false;
+    size_t rp = geom_start;
+    while (rp < geom_end) {
+        uint8_t op = ctx->out_buf[rp++];
+        if (op == IR_OP_MOVE_TO && rp + 8u <= geom_end) {
+            q16_16_t qx, qy;
+            memcpy(&qx, ctx->out_buf + rp, 4); rp += 4;
+            memcpy(&qy, ctx->out_buf + rp, 4); rp += 4;
+            cx = sx = Q16_16_TO_FLOAT(qx);
+            cy = sy = Q16_16_TO_FLOAT(qy);
+            has_sub = true;
+            dash_walker_reset_subpath(&dw);
+        } else if (op == IR_OP_LINE_TO && rp + 8u <= geom_end) {
+            q16_16_t qx, qy;
+            memcpy(&qx, ctx->out_buf + rp, 4); rp += 4;
+            memcpy(&qy, ctx->out_buf + rp, 4); rp += 4;
+            float nx = Q16_16_TO_FLOAT(qx);
+            float ny = Q16_16_TO_FLOAT(qy);
+            if (!has_sub) {
+                cx = sx = nx; cy = sy = ny; has_sub = true;
+                dash_walker_reset_subpath(&dw);
+            } else {
+                if (!dash_advance_segment(&dw, cx, cy, nx, ny)) return false;
+                cx = nx; cy = ny;
+            }
+        } else if (op == IR_OP_CUBIC_TO && rp + 24u <= geom_end) {
+            q16_16_t qx1, qy1, qx2, qy2, qx3, qy3;
+            memcpy(&qx1, ctx->out_buf + rp, 4); rp += 4;
+            memcpy(&qy1, ctx->out_buf + rp, 4); rp += 4;
+            memcpy(&qx2, ctx->out_buf + rp, 4); rp += 4;
+            memcpy(&qy2, ctx->out_buf + rp, 4); rp += 4;
+            memcpy(&qx3, ctx->out_buf + rp, 4); rp += 4;
+            memcpy(&qy3, ctx->out_buf + rp, 4); rp += 4;
+            float x1 = Q16_16_TO_FLOAT(qx1), y1 = Q16_16_TO_FLOAT(qy1);
+            float x2 = Q16_16_TO_FLOAT(qx2), y2 = Q16_16_TO_FLOAT(qy2);
+            float x3 = Q16_16_TO_FLOAT(qx3), y3 = Q16_16_TO_FLOAT(qy3);
+            if (!has_sub) {
+                cx = sx = x3; cy = sy = y3; has_sub = true;
+                dash_walker_reset_subpath(&dw);
+            } else {
+                if (!dash_advance_cubic(&dw, cx, cy, x1, y1, x2, y2, x3, y3)) return false;
+                cx = x3; cy = y3;
+            }
+        } else if (op == IR_OP_CLOSE_PATH) {
+            if (has_sub) {
+                if (!dash_advance_segment(&dw, cx, cy, sx, sy)) return false;
+                cx = sx; cy = sy;
+            }
+        } else {
+            break;
+        }
+    }
+    if (!emit_u8(ctx, IR_OP_DRAW_PATH)) return false;
+
+    if (!st->has_fill) {
+        size_t dash_bytes = ctx->out_len - dash_start;
+        memmove(ctx->out_buf + paint_start, ctx->out_buf + dash_start, dash_bytes);
+        ctx->out_len = paint_start + dash_bytes;
+    }
     return true;
 }
 
@@ -1490,47 +1904,27 @@ uint16_t svg_interpreter_find_node_id(const svg_interpreter_ctx_t *ctx, const ch
     return 0;
 }
 
-bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml, size_t svg_len) {
-    if (!ctx) return false;
-    if (!ctx->out_buf || !svg_xml || svg_len == 0) {
-        ctx->last_error = SVG_ERR_INVALID_ARG;
-        return false;
-    }
-    ctx->out_len = 0;
-    ctx->next_node_id = 1;
-    ctx->id_count = 0;
-    ctx->last_error = SVG_OK;
-
-    /* 1st pass: グラデーション定義テーブル構築 (Issue #3) */
-    svg_grad_table_t grads;
-    prescan_gradients(svg_xml, svg_len, &grads);
-
-    svg_state_t stack[IR_MAX_PATH_DEPTH];
-    size_t sp = 0;
-
-    float vb_w = 0.0f;
-    float vb_h = 0.0f;
-    float vb_diag = 0.0f;
-
-    memset(&stack[0], 0, sizeof(stack[0]));
-    stack[0].xform = fmat_identity();
-    stack[0].fill_rgba = 0x000000FFu;
-    stack[0].has_fill = true;
-    stack[0].fill_rule = IR_FILL_NONZERO;
-    stack[0].stroke_rgba = 0u;
-    stack[0].has_stroke = false;
-    stack[0].stroke_width = 1.0f;
-    stack[0].opacity = 1.0f;
-    stack[0].fill_opacity = 1.0f;
-    stack[0].stroke_opacity = 1.0f;
-    stack[0].font_size = 16.0f;
-    stack[0].text_anchor = SVG_ANCHOR_START;
-
-    const char *p = svg_xml;
-    const char *end = svg_xml + svg_len;
+static bool compile_xml_fragment(
+    svg_interpreter_ctx_t *ctx,
+    const svg_grad_table_t *grads,
+    const svg_def_table_t *defs,
+    const char *xml,
+    size_t xml_len,
+    svg_state_t *stack,
+    size_t base_sp,
+    float *io_vb_w,
+    float *io_vb_h,
+    float *io_vb_diag,
+    uint8_t use_depth,
+    const char **active_use_ids,
+    uint8_t active_use_count
+) {
+    size_t sp = base_sp;
+    const char *p = xml;
+    const char *end = xml + xml_len;
+    bool is_use_root = (use_depth > 0);
 
     while (p < end) {
-        /* タグ間のテキストノード処理 (<text> / <tspan> 内のみ) */
         const char *txt_start = p;
         p = scan_char(p, end, '<');
         if (p > txt_start && stack[sp].in_text && !stack[sp].skip_render) {
@@ -1539,7 +1933,7 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
             }
         }
         if (p >= end) break;
-        p++; /* skip '<' */
+        p++;
         if (p >= end) break;
 
         if (*p == '!' || *p == '?') {
@@ -1555,8 +1949,7 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
         if (*p == '/') {
             p = scan_char(p, end, '>');
             if (p < end) p++;
-            if (sp > 0) {
-                /* <tspan> 終了時にペン位置を親の <text> へ戻す */
+            if (sp > base_sp) {
                 float child_tx = stack[sp].text_x;
                 float child_ty = stack[sp].text_y;
                 bool was_in_text = stack[sp].in_text;
@@ -1582,9 +1975,11 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
 
         svg_state_t cur = stack[sp];
         cur.emitted_begin_node = false;
+        bool was_use_root = is_use_root;
+        is_use_root = false;
 
-        /* Issue #2: 非描画コンテナは子要素ごと完全にスキップ */
-        if (is_non_rendering_container(tag_start, tag_len)) {
+        if (is_non_rendering_container(tag_start, tag_len) &&
+            !(was_use_root && STREQ_CI_LIT(tag_start, tag_len, "symbol"))) {
             cur.skip_render = true;
             if (!self_closing && sp + 1 < IR_MAX_PATH_DEPTH) {
                 stack[++sp] = cur;
@@ -1601,9 +1996,9 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
 
         for (size_t i = 0; i < attr_count; ++i) {
             if (streq_ci(attrs[i].name, attrs[i].name_len, "style")) {
-                parse_inline_style(&cur, &grads, attrs[i].val, attrs[i].val_len);
+                parse_inline_style(&cur, grads, attrs[i].val, attrs[i].val_len);
             } else {
-                apply_style_kv(&cur, &grads, attrs[i].name, attrs[i].name_len, attrs[i].val, attrs[i].val_len);
+                apply_style_kv(&cur, grads, attrs[i].name, attrs[i].name_len, attrs[i].val, attrs[i].val_len);
             }
         }
 
@@ -1614,9 +2009,21 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
             continue;
         }
 
+        float vb_w = *io_vb_w;
+        float vb_h = *io_vb_h;
+        float vb_diag = *io_vb_diag;
+
         const xml_attr_t *xf_attr = find_attr(attrs, attr_count, "transform");
         fmat2d_t local_xf = xf_attr ? parse_transform(xf_attr->val, xf_attr->val_len) : fmat_identity();
-        const xml_attr_t *id_attr = find_attr(attrs, attr_count, "id");
+        if (STREQ_CI_LIT(tag_start, tag_len, "use")) {
+            float ux = attr_length(attrs, attr_count, "x", vb_w, 0.0f);
+            float uy = attr_length(attrs, attr_count, "y", vb_h, 0.0f);
+            if (ux != 0.0f || uy != 0.0f) {
+                fmat2d_t ut = { 1.0f, 0.0f, 0.0f, 1.0f, ux, uy };
+                local_xf = fmat_mul(local_xf, ut);
+            }
+        }
+        const xml_attr_t *id_attr = (use_depth == 0) ? find_attr(attrs, attr_count, "id") : NULL;
 
         if (STREQ_CI_LIT(tag_start, tag_len, "svg")) {
             const xml_attr_t *vb = find_attr(attrs, attr_count, "viewBox");
@@ -1636,10 +2043,10 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
                 vh = attr_length(attrs, attr_count, "height", 0.0f, 0.0f);
                 if (vw > 0.0f && vh > 0.0f) has_vb = true;
             }
-            if (has_vb) {
-                vb_w = vw;
-                vb_h = vh;
-                vb_diag = sqrtf((vw * vw + vh * vh) * 0.5f);
+            if (has_vb && use_depth == 0) {
+                *io_vb_w = vw;
+                *io_vb_h = vh;
+                *io_vb_diag = sqrtf((vw * vw + vh * vh) * 0.5f);
                 if (!emit_u8(ctx, IR_OP_SET_VIEWBOX) ||
                     !emit_q16(ctx, clamp_f_to_q16(vx)) ||
                     !emit_q16(ctx, clamp_f_to_q16(vy)) ||
@@ -1674,7 +2081,51 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
             cur.xform = fmat_mul(cur.xform, local_xf);
         }
 
-        if (STREQ_CI_LIT(tag_start, tag_len, "g")) {
+        /* Issue #18: <use href="#id" x=".." y=".."/> */
+        if (STREQ_CI_LIT(tag_start, tag_len, "use")) {
+            const xml_attr_t *href = find_attr(attrs, attr_count, "href");
+            if (!href) href = find_attr(attrs, attr_count, "xlink:href");
+            if (href && href->val_len > 1 && href->val[0] == '#' &&
+                use_depth < SVG_MAX_USE_DEPTH && sp + 1 < IR_MAX_PATH_DEPTH) {
+                const char *ref_id = href->val + 1;
+                size_t ref_len = href->val_len - 1;
+                const svg_def_elem_t *target = find_def_elem(defs, ref_id, ref_len);
+                if (target) {
+                    bool cycle = false;
+                    for (uint8_t ci = 0; ci < active_use_count; ++ci) {
+                        if (strcmp(active_use_ids[ci], target->id) == 0) {
+                            cycle = true;
+                            break;
+                        }
+                    }
+                    if (!cycle && active_use_count < SVG_MAX_USE_DEPTH) {
+                        active_use_ids[active_use_count] = target->id;
+                        cur.emitted_begin_node = false;
+                        stack[sp + 1] = cur;
+                        if (!compile_xml_fragment(ctx, grads, defs,
+                                                  target->elem_start, target->elem_len,
+                                                  stack, sp + 1,
+                                                  io_vb_w, io_vb_h, io_vb_diag,
+                                                  (uint8_t)(use_depth + 1u),
+                                                  active_use_ids, (uint8_t)(active_use_count + 1u))) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if (opened_dynamic_node) {
+                if (!emit_u8(ctx, IR_OP_END_NODE)) return false;
+            }
+            if (!self_closing && sp + 1 < IR_MAX_PATH_DEPTH) {
+                cur.emitted_begin_node = false;
+                cur.skip_render = true;
+                stack[++sp] = cur;
+            }
+            continue;
+        }
+
+        if (STREQ_CI_LIT(tag_start, tag_len, "g") ||
+            (was_use_root && STREQ_CI_LIT(tag_start, tag_len, "symbol"))) {
             if (self_closing) {
                 if (opened_dynamic_node && !emit_u8(ctx, IR_OP_END_NODE)) return false;
             } else if (sp + 1 < IR_MAX_PATH_DEPTH) {
@@ -1683,7 +2134,6 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
             continue;
         }
 
-        /* Issue #4: <text> / <tspan> コンテナ */
         if (STREQ_CI_LIT(tag_start, tag_len, "text") || STREQ_CI_LIT(tag_start, tag_len, "tspan")) {
             bool is_root_text = STREQ_CI_LIT(tag_start, tag_len, "text");
             cur.in_text = true;
@@ -1724,7 +2174,9 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
             if (ry > h * 0.5f) ry = h * 0.5f;
 
             if (w > 0.0f && h > 0.0f) {
+                size_t paint_start = ctx->out_len;
                 if (!emit_paint_state(ctx, &cur, stroke_scale)) return false;
+                size_t geom_start = ctx->out_len;
                 if (rx > 0.0f && ry > 0.0f) {
                     const float k = 0.5522847498f;
                     float kx = rx * k, ky = ry * k;
@@ -1743,7 +2195,8 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
                     if (!emit_line_to(ctx, m, x + w, y + h)) return false;
                     if (!emit_line_to(ctx, m, x, y + h)) return false;
                 }
-                if (!emit_u8(ctx, IR_OP_CLOSE_PATH) || !emit_u8(ctx, IR_OP_DRAW_PATH)) return false;
+                if (!emit_u8(ctx, IR_OP_CLOSE_PATH)) return false;
+                if (!finalize_shape_path(ctx, &cur, stroke_scale, paint_start, geom_start)) return false;
             }
         } else if (!cur.hidden && (STREQ_CI_LIT(tag_start, tag_len, "circle") || STREQ_CI_LIT(tag_start, tag_len, "ellipse"))) {
             is_shape = true;
@@ -1759,13 +2212,16 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
             if (rx > 0.0f && ry > 0.0f) {
                 const float k = 0.5522847498f;
                 float kx = rx * k, ky = ry * k;
+                size_t paint_start = ctx->out_len;
                 if (!emit_paint_state(ctx, &cur, stroke_scale)) return false;
+                size_t geom_start = ctx->out_len;
                 if (!emit_move_to(ctx, m, cx_v + rx, cy_v)) return false;
                 if (!emit_cubic_to(ctx, m, cx_v + rx, cy_v + ky, cx_v + kx, cy_v + ry, cx_v, cy_v + ry)) return false;
                 if (!emit_cubic_to(ctx, m, cx_v - kx, cy_v + ry, cx_v - rx, cy_v + ky, cx_v - rx, cy_v)) return false;
                 if (!emit_cubic_to(ctx, m, cx_v - rx, cy_v - ky, cx_v - kx, cy_v - ry, cx_v, cy_v - ry)) return false;
                 if (!emit_cubic_to(ctx, m, cx_v + kx, cy_v - ry, cx_v + rx, cy_v - ky, cx_v + rx, cy_v)) return false;
-                if (!emit_u8(ctx, IR_OP_CLOSE_PATH) || !emit_u8(ctx, IR_OP_DRAW_PATH)) return false;
+                if (!emit_u8(ctx, IR_OP_CLOSE_PATH)) return false;
+                if (!finalize_shape_path(ctx, &cur, stroke_scale, paint_start, geom_start)) return false;
             }
         } else if (!cur.hidden && STREQ_CI_LIT(tag_start, tag_len, "line")) {
             is_shape = true;
@@ -1774,15 +2230,19 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
             float x2 = attr_length(attrs, attr_count, "x2", vb_w, 0.0f);
             float y2 = attr_length(attrs, attr_count, "y2", vb_h, 0.0f);
             cur.has_fill = false;
+            size_t paint_start = ctx->out_len;
             if (!emit_paint_state(ctx, &cur, stroke_scale)) return false;
+            size_t geom_start = ctx->out_len;
             if (!emit_move_to(ctx, m, x1, y1) || !emit_line_to(ctx, m, x2, y2)) return false;
-            if (!emit_u8(ctx, IR_OP_DRAW_PATH)) return false;
+            if (!finalize_shape_path(ctx, &cur, stroke_scale, paint_start, geom_start)) return false;
         } else if (!cur.hidden && (STREQ_CI_LIT(tag_start, tag_len, "polygon") || STREQ_CI_LIT(tag_start, tag_len, "polyline"))) {
             is_shape = true;
             bool close_it = STREQ_CI_LIT(tag_start, tag_len, "polygon");
             const xml_attr_t *pts = find_attr(attrs, attr_count, "points");
             if (pts && pts->val_len > 0) {
+                size_t paint_start = ctx->out_len;
                 if (!emit_paint_state(ctx, &cur, stroke_scale)) return false;
+                size_t geom_start = ctx->out_len;
                 const char *pp = pts->val;
                 const char *pe = pts->val + pts->val_len;
                 float px, py;
@@ -1797,16 +2257,18 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
                 }
                 if (!first) {
                     if (close_it && !emit_u8(ctx, IR_OP_CLOSE_PATH)) return false;
-                    if (!emit_u8(ctx, IR_OP_DRAW_PATH)) return false;
+                    if (!finalize_shape_path(ctx, &cur, stroke_scale, paint_start, geom_start)) return false;
                 }
             }
         } else if (!cur.hidden && STREQ_CI_LIT(tag_start, tag_len, "path")) {
             is_shape = true;
             const xml_attr_t *d_attr = find_attr(attrs, attr_count, "d");
             if (d_attr && d_attr->val_len > 0) {
+                size_t paint_start = ctx->out_len;
                 if (!emit_paint_state(ctx, &cur, stroke_scale)) return false;
+                size_t geom_start = ctx->out_len;
                 if (!compile_path_d(ctx, m, d_attr->val, d_attr->val_len)) return false;
-                if (!emit_u8(ctx, IR_OP_DRAW_PATH)) return false;
+                if (!finalize_shape_path(ctx, &cur, stroke_scale, paint_start, geom_start)) return false;
             }
         }
 
@@ -1825,11 +2287,54 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
         }
     }
 
-    while (sp > 0) {
+    while (sp > base_sp) {
         if (stack[sp].emitted_begin_node) {
             if (!emit_u8(ctx, IR_OP_END_NODE)) return false;
         }
         sp--;
+    }
+    return true;
+}
+
+bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml, size_t svg_len) {
+    if (!ctx) return false;
+    if (!ctx->out_buf || !svg_xml || svg_len == 0) {
+        ctx->last_error = SVG_ERR_INVALID_ARG;
+        return false;
+    }
+    ctx->out_len = 0;
+    ctx->next_node_id = 1;
+    ctx->id_count = 0;
+    ctx->last_error = SVG_OK;
+
+    /* 1st pass: グラデーション定義 (#3) と <use> 参照先要素 (#18) を事前収集 */
+    svg_grad_table_t grads;
+    prescan_gradients(svg_xml, svg_len, &grads);
+    svg_def_table_t defs;
+    prescan_def_elements(svg_xml, svg_len, &defs);
+
+    svg_state_t stack[IR_MAX_PATH_DEPTH];
+    memset(&stack[0], 0, sizeof(stack[0]));
+    stack[0].xform = fmat_identity();
+    stack[0].fill_rgba = 0x000000FFu;
+    stack[0].has_fill = true;
+    stack[0].fill_rule = IR_FILL_NONZERO;
+    stack[0].stroke_rgba = 0u;
+    stack[0].has_stroke = false;
+    stack[0].stroke_width = 1.0f;
+    stack[0].opacity = 1.0f;
+    stack[0].fill_opacity = 1.0f;
+    stack[0].stroke_opacity = 1.0f;
+    stack[0].font_size = 16.0f;
+    stack[0].text_anchor = SVG_ANCHOR_START;
+
+    float vb_w = 0.0f, vb_h = 0.0f, vb_diag = 0.0f;
+    const char *active_use_ids[SVG_MAX_USE_DEPTH];
+
+    if (!compile_xml_fragment(ctx, &grads, &defs, svg_xml, svg_len,
+                              stack, 0, &vb_w, &vb_h, &vb_diag,
+                              0, active_use_ids, 0)) {
+        return false;
     }
 
     if (ctx->out_len == 0) {

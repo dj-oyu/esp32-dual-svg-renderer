@@ -905,6 +905,124 @@ static void test_issues_11_12_bg_skip_and_band_cache(void) {
     printf("[PASS] 12. Issues #11/#12 (fullscreen static bg skip, 64-bit fill, band path Y-cache & invalidation) verified.\n");
 }
 
+static void test_issues_17_18_dasharray_and_use(void) {
+    svg_interpreter_ctx_t interp, interp2;
+    static uint8_t ir_a[8192], ir_b[8192];
+
+    /* 1. Issue #17: 直線の stroke-dasharray="14 9" と stroke-dashoffset */
+    const char *svg_dash_line =
+        "<svg viewBox=\"0 0 200 80\">"
+        "  <path d=\"M20 40 H170\" fill=\"none\" stroke=\"#FFFFFF\" stroke-width=\"5\" stroke-dasharray=\"14 9\"/>"
+        "</svg>";
+    svg_interpreter_init(&interp, ir_a, sizeof(ir_a));
+    assert(svg_interpreter_compile_svg(&interp, svg_dash_line, strlen(svg_dash_line)));
+    svg_renderer_init(&g_rend, g_fb_320, 200, 80);
+    g_forbid_heap = true;
+    assert(svg_renderer_render_ir(&g_rend, ir_a, interp.out_len, 0x0000u));
+    g_forbid_heap = false;
+    /* dash 1: [20..34], gap 1: [34..43], dash 2: [43..57], gap 2: [57..66] */
+    assert(g_fb_320[40 * 200 + 27] == 0xFFFFu);
+    assert(g_fb_320[40 * 200 + 38] == 0x0000u);
+    assert(g_fb_320[40 * 200 + 50] == 0xFFFFu);
+    assert(g_fb_320[40 * 200 + 61] == 0x0000u);
+
+    /* stroke-dashoffset="14" で位相が1ダッシュ分ずれる */
+    const char *svg_dash_off =
+        "<svg viewBox=\"0 0 200 80\">"
+        "  <path d=\"M20 40 H170\" fill=\"none\" stroke=\"#FFFFFF\" stroke-width=\"5\" stroke-dasharray=\"14 9\" stroke-dashoffset=\"14\"/>"
+        "</svg>";
+    svg_interpreter_init(&interp, ir_a, sizeof(ir_a));
+    assert(svg_interpreter_compile_svg(&interp, svg_dash_off, strlen(svg_dash_off)));
+    g_forbid_heap = true;
+    assert(svg_renderer_render_ir(&g_rend, ir_a, interp.out_len, 0x0000u));
+    g_forbid_heap = false;
+    assert(g_fb_320[40 * 200 + 24] == 0x0000u);
+    assert(g_fb_320[40 * 200 + 35] == 0xFFFFu);
+
+    /* 閉じた曲線 (circle) の塗り + 点線ストローク */
+    const char *svg_dash_circle =
+        "<svg viewBox=\"0 0 128 128\">"
+        "  <circle cx=\"64\" cy=\"64\" r=\"40\" fill=\"#00FF00\" stroke=\"#FFFFFF\" stroke-width=\"4\" stroke-dasharray=\"20 20\"/>"
+        "</svg>";
+    svg_interpreter_init(&interp, ir_a, sizeof(ir_a));
+    assert(svg_interpreter_compile_svg(&interp, svg_dash_circle, strlen(svg_dash_circle)));
+    svg_renderer_init(&g_rend, g_fb_128, 128, 128);
+    g_forbid_heap = true;
+    assert(svg_renderer_render_ir(&g_rend, ir_a, interp.out_len, 0x0000u));
+    g_forbid_heap = false;
+    assert(g_fb_128[64 * 128 + 64] == 0x07E0u); /* 中心は緑 */
+    size_t white_ring = 0, dark_ring = 0;
+    for (int i = 0; i < 64; ++i) {
+        double a = (double)i * (6.283185307179586 / 64.0);
+        int px = (int)(64.0 + 40.0 * cos(a) + 0.5);
+        int py = (int)(64.0 + 40.0 * sin(a) + 0.5);
+        if (g_fb_128[py * 128 + px] == 0xFFFFu) white_ring++;
+        else dark_ring++;
+    }
+    assert(white_ring > 15 && dark_ring > 15);
+
+    /* 2. Issue #18: <use href="#u" x=".." y=".."/> が <g transform="translate(x y)"> と完全同一 IR */
+    const char *svg_use =
+        "<svg viewBox=\"0 0 200 120\">"
+        "  <defs><g id=\"u\"><circle r=\"16\" fill=\"#fc3\"/></g></defs>"
+        "  <use href=\"#u\" x=\"45\" y=\"60\"/>"
+        "  <use xlink:href=\"#u\" x=\"94\" y=\"60\"/>"
+        "</svg>";
+    const char *svg_expanded =
+        "<svg viewBox=\"0 0 200 120\">"
+        "  <g transform=\"translate(45 60)\"><circle r=\"16\" fill=\"#fc3\"/></g>"
+        "  <g transform=\"translate(94 60)\"><circle r=\"16\" fill=\"#fc3\"/></g>"
+        "</svg>";
+    svg_interpreter_init(&interp, ir_a, sizeof(ir_a));
+    svg_interpreter_init(&interp2, ir_b, sizeof(ir_b));
+    assert(svg_interpreter_compile_svg(&interp, svg_use, strlen(svg_use)));
+    assert(svg_interpreter_compile_svg(&interp2, svg_expanded, strlen(svg_expanded)));
+    assert(interp.out_len == interp2.out_len);
+    assert(memcmp(ir_a, ir_b, interp.out_len) == 0);
+
+    /* <use id="mover"> を svg_interpreter_find_node_id で引いて NODE_XFORM で動かせる */
+    const char *svg_use_id =
+        "<svg viewBox=\"0 0 128 128\">"
+        "  <defs><circle id=\"dot\" r=\"10\" fill=\"#FF0000\"/></defs>"
+        "  <use id=\"mover\" href=\"#dot\" x=\"20\" y=\"20\"/>"
+        "</svg>";
+    svg_interpreter_init(&interp, ir_a, sizeof(ir_a));
+    assert(svg_interpreter_compile_svg(&interp, svg_use_id, strlen(svg_use_id)));
+    uint16_t mover_id = svg_interpreter_find_node_id(&interp, "mover");
+    assert(mover_id > 0);
+    static uint8_t slot_a[4096], slot_b[4096], pkt[4200];
+    svg_renderer_init(&g_rend, g_fb_128, 128, 128);
+    svg_renderer_attach_ir_buffers(&g_rend, slot_a, slot_b, sizeof(slot_a));
+    size_t plen = ir_packet_pack(pkt, sizeof(pkt), IR_PKT_SCENE_FULL, 1, ir_a, interp.out_len);
+    assert(plen > 0 && svg_renderer_apply_packet(&g_rend, pkt, plen));
+    plen = ir_packet_pack(pkt, sizeof(pkt), IR_PKT_FRAME_COMMIT, 2, NULL, 0);
+    assert(plen > 0 && svg_renderer_apply_packet(&g_rend, pkt, plen));
+    ir_node_xform_payload_t xf = { mover_id, 0, { Q16_16_ONE, 0, 0, Q16_16_ONE, FLOAT_TO_Q16_16(80.0f), FLOAT_TO_Q16_16(80.0f) } };
+    plen = ir_packet_pack(pkt, sizeof(pkt), IR_PKT_NODE_XFORM, 3, (const uint8_t *)&xf, sizeof(xf));
+    assert(plen > 0 && svg_renderer_apply_packet(&g_rend, pkt, plen));
+    g_forbid_heap = true;
+    assert(svg_renderer_render_active(&g_rend, 0x0000u));
+    g_forbid_heap = false;
+    assert(g_fb_128[80 * 128 + 80] == 0xF800u);
+    assert(g_fb_128[20 * 128 + 20] == 0x0000u);
+
+    /* 循環参照 (<use> が自分自身・相互参照) で無限ループせず安全終了 */
+    const char *svg_cycle =
+        "<svg viewBox=\"0 0 100 100\">"
+        "  <defs>"
+        "    <g id=\"a\"><use href=\"#b\"/></g>"
+        "    <g id=\"b\"><use href=\"#a\"/></g>"
+        "    <g id=\"self\"><use href=\"#self\"/><rect width=\"10\" height=\"10\" fill=\"#00FF00\"/></g>"
+        "  </defs>"
+        "  <use href=\"#a\"/>"
+        "  <use href=\"#self\" x=\"20\" y=\"20\"/>"
+        "</svg>";
+    svg_interpreter_init(&interp, ir_a, sizeof(ir_a));
+    assert(svg_interpreter_compile_svg(&interp, svg_cycle, strlen(svg_cycle)));
+
+    printf("[PASS] 13. Issues #17/#18 (stroke-dasharray/dashoffset, <use> IR equivalence, dynamic id & cycle guard) verified.\n");
+}
+
 int main(void) {
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
@@ -919,6 +1037,7 @@ int main(void) {
     test_issue_16_hsl_colors();
     test_issues_7_8_9_13_renderer_optimizations();
     test_issues_11_12_bg_skip_and_band_cache();
+    test_issues_17_18_dasharray_and_use();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }
