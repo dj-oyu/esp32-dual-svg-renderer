@@ -39,6 +39,18 @@ typedef struct {
     int16_t  y_max;
 } svg_band_path_entry_t;
 
+typedef struct {
+    uint16_t x;
+    uint16_t y;
+    uint16_t w;
+    uint16_t h;
+} svg_rect_t;
+
+typedef struct {
+    int16_t x0, y0, x1, y1; /* half-open [x0, x1) x [y0, y1) */
+    bool    valid;
+} svg_node_bbox_t;
+
 /* 動的アニメーション用ノード変換・スタイル上書き表（A/B スロットごとに1枚）。
  * node_id はコンパイルごとに 1 から振り直されるため、シーンをまたいで共有しない。 */
 typedef struct {
@@ -98,6 +110,19 @@ typedef struct {
     uint32_t                       band_cache_gen;
     size_t                         band_cache_count;
     svg_band_path_entry_t          band_paths[SVG_RENDER_MAX_BAND_PATHS];
+
+    /* Issue #10: 差分ダーティ矩形描画 (svg_renderer_render_changes) 用状態 */
+    uint32_t        slot_scene_id[2];
+    uint32_t        next_scene_id;
+    bool            node_dirty[2][IR_MAX_NODES];
+    bool            has_last_frame;
+    uint8_t         last_frame_slot;
+    uint32_t        last_frame_scene_id;
+    uint16_t        last_clear_color;
+    bool            last_antialias;
+    bool            last_byte_swap;
+    svg_node_bbox_t last_node_bbox[IR_MAX_NODES];
+    svg_node_bbox_t cur_node_bbox[IR_MAX_NODES];
 } svg_renderer_ctx_t;
 
 void svg_renderer_init(svg_renderer_ctx_t *ctx, uint16_t *fb, uint16_t width, uint16_t height);
@@ -179,6 +204,17 @@ bool svg_renderer_render_ir_band(
  * 予約済みの FRAME_COMMIT があれば表裏を切り替えてから、表スロットを描画する。
  */
 bool svg_renderer_render_active(svg_renderer_ctx_t *ctx, uint16_t clear_color);
+
+/**
+ * Issue #10: 前回描画後に変化したノードの前後バウンディングボックスのみを再描画し、
+ * 変更領域を *changed に返す。シーン切替直後は全画面、変化がなければ w = h = 0。
+ * フレームバッファには前回の描画結果が残っている前提で、毎回 render_active した結果とビット完全一致する。
+ */
+bool svg_renderer_render_changes(
+    svg_renderer_ctx_t *ctx,
+    uint16_t clear_color,
+    svg_rect_t *changed
+);
 
 /**
  * アクティブスロットの帯（バンド）描画版。
