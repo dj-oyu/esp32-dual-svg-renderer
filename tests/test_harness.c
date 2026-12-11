@@ -705,6 +705,98 @@ static void test_issue_16_hsl_colors(void) {
     printf("[PASS] 10. Issue #16 hsl()/hsla() IR equivalence with #rrggbb & invalid-color inheritance verified.\n");
 }
 
+static void test_issues_7_8_9_13_renderer_optimizations(void) {
+    svg_interpreter_ctx_t interp;
+
+    /* 1. Issue #7: オフスクリーン左右クリップ + Even-Odd AA + 全画面半透明ブレンド (#9) + 帯描画完全一致 */
+    const char *svg_clip_aa =
+        "<svg viewBox=\"0 0 320 240\">"
+        "  <rect x=\"0\" y=\"0\" width=\"320\" height=\"240\" fill=\"#112233\"/>"
+        "  <rect x=\"0\" y=\"0\" width=\"320\" height=\"240\" fill=\"#FF8800\" fill-opacity=\"0.5\"/>"
+        "  <circle cx=\"-10\" cy=\"120\" r=\"40\" fill=\"#00FF00\"/>"
+        "  <circle cx=\"330\" cy=\"120\" r=\"40\" fill=\"#0000FF\"/>"
+        "  <circle cx=\"-100\" cy=\"120\" r=\"20\" fill=\"#FFFFFF\"/>"
+        "  <circle cx=\"420\" cy=\"120\" r=\"20\" fill=\"#FFFFFF\"/>"
+        "  <path fill=\"#FFFF00\" fill-rule=\"evenodd\" d=\"M100 60 H220 V180 H100 Z M130 90 H190 V150 H130 Z\"/>"
+        "</svg>";
+    svg_interpreter_init(&interp, g_ir_buf, sizeof(g_ir_buf));
+    assert(svg_interpreter_compile_svg(&interp, svg_clip_aa, strlen(svg_clip_aa)));
+
+    svg_renderer_init(&g_rend, g_fb_320, 320, 240);
+    svg_renderer_set_antialias(&g_rend, true);
+    g_forbid_heap = true;
+    assert(svg_renderer_render_ir(&g_rend, g_ir_buf, interp.out_len, 0x0000u));
+    g_forbid_heap = false;
+
+    /* 左端クリップ円 (5, 120) は緑、右端クリップ円 (315, 120) は青 */
+    uint8_t r, g, b;
+    rgb565_to_rgb888(g_fb_320[120 * 320 + 5], &r, &g, &b);
+    assert(g > 200 && r < 20 && b < 20);
+    rgb565_to_rgb888(g_fb_320[120 * 320 + 315], &r, &g, &b);
+    assert(b > 200 && r < 20 && g < 20);
+    /* Even-Odd ドーナツの外輪 (110, 120) は黄、中央穴 (160, 120) は背景ブレンド色と一致 */
+    rgb565_to_rgb888(g_fb_320[120 * 320 + 110], &r, &g, &b);
+    assert(r > 200 && g > 200 && b < 20);
+    assert(g_fb_320[120 * 320 + 160] == g_fb_320[10 * 320 + 10]);
+
+    /* 帯描画 (320x10) とフルフレームがビット完全一致 */
+    static uint16_t band_fb[320 * 10];
+    for (uint16_t by = 0; by < 240; by += 10) {
+        g_forbid_heap = true;
+        assert(svg_renderer_render_ir_band(&g_rend, g_ir_buf, interp.out_len, band_fb, by, 10, 320, 0x0000u));
+        g_forbid_heap = false;
+        assert(memcmp(band_fb, g_fb_320 + (size_t)by * 320u, sizeof(band_fb)) == 0);
+    }
+
+    /* 2. Issue #8: 対角・水平・垂直ストローク (AA OFF/ON, 不透明/半透明) */
+    const char *svg_diag =
+        "<svg viewBox=\"0 0 128 128\">"
+        "  <path d=\"M10 10 L118 118 M10 118 L118 10 M10 64 H118 M64 10 V118\" "
+        "        fill=\"none\" stroke=\"#FF0000\" stroke-width=\"4\"/>"
+        "</svg>";
+    svg_interpreter_init(&interp, g_ir_buf, sizeof(g_ir_buf));
+    assert(svg_interpreter_compile_svg(&interp, svg_diag, strlen(svg_diag)));
+    for (int aa = 0; aa < 2; ++aa) {
+        svg_renderer_init(&g_rend, g_fb_128, 128, 128);
+        svg_renderer_set_antialias(&g_rend, aa != 0);
+        g_forbid_heap = true;
+        assert(svg_renderer_render_ir(&g_rend, g_ir_buf, interp.out_len, 0x0000u));
+        g_forbid_heap = false;
+        assert(g_fb_128[64 * 128 + 64] == 0xF800u);
+        assert(g_fb_128[30 * 128 + 30] == 0xF800u);
+        assert(g_fb_128[30 * 128 + 98] == 0xF800u);
+        assert(g_fb_128[10 * 128 + 64] == 0xF800u);
+        assert(g_fb_128[64 * 128 + 10] == 0xF800u);
+        assert(g_fb_128[20 * 128 + 100] == 0x0000u);
+    }
+
+    /* 3. Issue #13: 400辺スターポリゴン AET (AA OFF/ON, ゼロヒープ & 帯描画一致) */
+    static char star_svg[16384];
+    size_t pos = (size_t)snprintf(star_svg, sizeof(star_svg),
+        "<svg viewBox=\"0 0 128 128\"><polygon fill=\"#00FF00\" points=\"");
+    for (int i = 0; i < 400; ++i) {
+        double ang = (double)i * (6.283185307179586 / 400.0);
+        double rad = (i & 1) ? 24.0 : 54.0;
+        double px = 64.0 + rad * cos(ang);
+        double py = 64.0 + rad * sin(ang);
+        pos += (size_t)snprintf(star_svg + pos, sizeof(star_svg) - pos, "%.2f,%.2f ", px, py);
+    }
+    pos += (size_t)snprintf(star_svg + pos, sizeof(star_svg) - pos, "\"/></svg>");
+    svg_interpreter_init(&interp, g_ir_buf, sizeof(g_ir_buf));
+    assert(svg_interpreter_compile_svg(&interp, star_svg, pos));
+    for (int aa = 0; aa < 2; ++aa) {
+        svg_renderer_init(&g_rend, g_fb_128, 128, 128);
+        svg_renderer_set_antialias(&g_rend, aa != 0);
+        g_forbid_heap = true;
+        assert(svg_renderer_render_ir(&g_rend, g_ir_buf, interp.out_len, 0x0000u));
+        g_forbid_heap = false;
+        assert(g_fb_128[64 * 128 + 64] == 0x07E0u);
+        assert(g_fb_128[2 * 128 + 2] == 0x0000u);
+    }
+
+    printf("[PASS] 11. Issues #7/#8/#9/#13 (AA X-clamp+flat-run, capsule X-bounds, div-free blend, AET 400-edge star) verified.\n");
+}
+
 int main(void) {
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
@@ -717,6 +809,7 @@ int main(void) {
     test_pie_simd_kernels();
     test_fast_svg_scanner_edge_cases();
     test_issue_16_hsl_colors();
+    test_issues_7_8_9_13_renderer_optimizations();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }

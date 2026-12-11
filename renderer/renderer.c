@@ -19,6 +19,11 @@ static uint16_t rgba8888_to_rgb565(uint32_t rgba) {
                       ((uint16_t)(b >> 3)));
 }
 
+static inline uint32_t div255_exact(uint32_t x) {
+    /* 0 <= x <= 65534 に対して floor(x / 255) とビット完全一致 */
+    return ((x >> 8) + x + 1u) >> 8;
+}
+
 static uint16_t blend_rgb565_native(uint16_t dst, uint32_t src_rgba) {
     uint32_t sa = src_rgba & 0xFFu;
     if (sa == 0u) return dst;
@@ -28,14 +33,15 @@ static uint16_t blend_rgb565_native(uint16_t dst, uint32_t src_rgba) {
     uint32_t sg = (src_rgba >> 16) & 0xFFu;
     uint32_t sb = (src_rgba >> 8)  & 0xFFu;
 
-    uint32_t dr = ((uint32_t)(dst >> 11) & 0x1Fu) * 255u / 31u;
-    uint32_t dg = ((uint32_t)(dst >> 5)  & 0x3Fu) * 255u / 63u;
-    uint32_t db = ((uint32_t)(dst)       & 0x1Fu) * 255u / 31u;
+    /* 乗算シフトによるビット完全一致 5/6->8bit 展開 (除算ゼロ) */
+    uint32_t dr = (((uint32_t)(dst >> 11) & 0x1Fu) * 16847u) >> 11;
+    uint32_t dg = (((uint32_t)(dst >> 5)  & 0x3Fu) * 8290u)  >> 11;
+    uint32_t db = (((uint32_t)(dst)       & 0x1Fu) * 16847u) >> 11;
 
     uint32_t inv_a = 255u - sa;
-    uint32_t or_ = (sr * sa + dr * inv_a + 127u) / 255u;
-    uint32_t og  = (sg * sa + dg * inv_a + 127u) / 255u;
-    uint32_t ob  = (sb * sa + db * inv_a + 127u) / 255u;
+    uint32_t or_ = div255_exact(sr * sa + dr * inv_a + 127u);
+    uint32_t og  = div255_exact(sg * sa + dg * inv_a + 127u);
+    uint32_t ob  = div255_exact(sb * sa + db * inv_a + 127u);
 
     return (uint16_t)(((or_ & 0xF8u) << 8) | ((og & 0xFCu) << 3) | (ob >> 3));
 }
@@ -107,6 +113,8 @@ typedef struct {
     svg_renderer_ctx_t *ctx;
     size_t edge_count;
     size_t seg_count;
+    float  min_x;
+    float  max_x;
     float  min_y;
     float  max_y;
 } path_builder_t;
@@ -115,6 +123,8 @@ static void pb_reset(path_builder_t *pb, svg_renderer_ctx_t *ctx) {
     pb->ctx = ctx;
     pb->edge_count = 0;
     pb->seg_count = 0;
+    pb->min_x = 1e9f;
+    pb->max_x = -1e9f;
     pb->min_y = 1e9f;
     pb->max_y = -1e9f;
 }
@@ -135,6 +145,12 @@ static void pb_add_segment(path_builder_t *pb, float x0, float y0, float x1, flo
     } else {
         e->x0 = x1; e->y0 = y1; e->x1 = x0; e->y1 = y0; e->dir = -1;
     }
+    e->dxdy = (e->x1 - e->x0) / (e->y1 - e->y0);
+
+    float ex_min = (e->x0 < e->x1) ? e->x0 : e->x1;
+    float ex_max = (e->x0 > e->x1) ? e->x0 : e->x1;
+    if (ex_min < pb->min_x) pb->min_x = ex_min;
+    if (ex_max > pb->max_x) pb->max_x = ex_max;
     if (e->y0 < pb->min_y) pb->min_y = e->y0;
     if (e->y1 > pb->max_y) pb->max_y = e->y1;
 }
@@ -213,6 +229,24 @@ static void pb_flatten_cubic(
 /* =========================================================================
  * スキャンラインポリゴン充填 (Non-Zero / Even-Odd + RGB565 アルファブレンド)
  * ========================================================================= */
+/* ゼロヒープ・非再帰インプレース Shell sort (Knuth ギャップ列) で y0 昇順ソート */
+static void sort_edges_by_y0(svg_render_edge_t *edges, size_t n) {
+    size_t gap = 1u;
+    while (gap < n / 3u) gap = gap * 3u + 1u;
+    while (gap >= 1u) {
+        for (size_t i = gap; i < n; ++i) {
+            svg_render_edge_t key = edges[i];
+            size_t j = i;
+            while (j >= gap && edges[j - gap].y0 > key.y0) {
+                edges[j] = edges[j - gap];
+                j -= gap;
+            }
+            edges[j] = key;
+        }
+        gap /= 3u;
+    }
+}
+
 static void rasterize_fill_aa(
     path_builder_t *pb,
     const render_target_t *rt,
@@ -226,88 +260,129 @@ static void rasterize_fill_aa(
     if (y_end >= (int32_t)rt->band_end_y) y_end = (int32_t)rt->band_end_y - 1;
     if (y_start > y_end) return;
 
+    int32_t w = (int32_t)ctx->width;
+    int32_t x_min = (int32_t)floorf(pb->min_x);
+    int32_t x_max = (int32_t)ceilf(pb->max_x) + 1;
+    if (x_min < 0) x_min = 0;
+    if (x_max > w) x_max = w;
+    if (x_min >= x_max) return;
+
+    sort_edges_by_y0(ctx->edges, pb->edge_count);
+
     uint32_t base_a = fill_rgba & 0xFFu;
     uint32_t rgb_only = fill_rgba & 0xFFFFFF00u;
+    uint16_t solid565 = encode_pixel(rgba8888_to_rgb565(fill_rgba), rt->swap);
     float *area = ctx->aa_row.area;
-    int32_t w = (int32_t)ctx->width;
     float wf = (float)w;
+    size_t clear_bytes = (size_t)(x_max - x_min + 2) * sizeof(float);
+
+    uint16_t *active = ctx->active_edges;
+    size_t n_active = 0u;
+    size_t next_edge = 0u;
 
     for (int32_t y = y_start; y <= y_end; ++y) {
         float yf0 = (float)y;
         float yf1 = (float)(y + 1);
-        memset(area, 0, (size_t)(w + 2) * sizeof(float));
 
-        for (size_t i = 0; i < pb->edge_count; ++i) {
-            const svg_render_edge_t *e = &ctx->edges[i];
-            if (e->y1 <= yf0 || e->y0 >= yf1) continue;
+        while (next_edge < pb->edge_count && ctx->edges[next_edge].y0 < yf1) {
+            if (ctx->edges[next_edge].y1 > yf0) {
+                active[n_active++] = (uint16_t)next_edge;
+            }
+            next_edge++;
+        }
+        if (n_active == 0u) continue;
+
+        memset(area + x_min, 0, clear_bytes);
+
+        size_t w_idx = 0u;
+        for (size_t k = 0u; k < n_active; ++k) {
+            uint16_t idx = active[k];
+            const svg_render_edge_t *e = &ctx->edges[idx];
+            if (e->y1 <= yf0) continue;
 
             float cy0 = (e->y0 > yf0) ? e->y0 : yf0;
             float cy1 = (e->y1 < yf1) ? e->y1 : yf1;
             float dy = cy1 - cy0;
-            if (dy <= 0.0f) continue;
+            if (dy > 0.0f) {
+                float dxdy = e->dxdy;
+                float xt = e->x0 + (cy0 - e->y0) * dxdy;
+                float xb_raw = e->x0 + (cy1 - e->y0) * dxdy;
+                float xa = (xt < xb_raw) ? xt : xb_raw;
+                float xb = (xt < xb_raw) ? xb_raw : xt;
+                float d = dy * (float)e->dir;
 
-            float dxdy = (e->x1 - e->x0) / (e->y1 - e->y0);
-            float xt = e->x0 + (cy0 - e->y0) * dxdy;
-            float xb_raw = e->x0 + (cy1 - e->y0) * dxdy;
-            float xa = (xt < xb_raw) ? xt : xb_raw;
-            float xb = (xt < xb_raw) ? xb_raw : xt;
-            float d = dy * (float)e->dir;
-
-            if (xb <= 0.0f) {
-                area[0] += d;
-                continue;
-            }
-            if (xa >= wf) {
-                continue;
-            }
-            if (xa < 0.0f) {
-                float d_left = d * ((0.0f - xa) / (xb - xa));
-                area[0] += d_left;
-                d -= d_left;
-                xa = 0.0f;
-            }
-            if (xb > wf) {
-                d *= (wf - xa) / (xb - xa);
-                xb = wf;
-            }
-
-            /* Raph Levien font-rs / mu_ttf 方式: 台形面積を隣接ピクセルへ解析配分 */
-            int32_t ia = (int32_t)xa;
-            int32_t ib = (int32_t)xb;
-            if ((float)ib < xb) ib++;
-            if (ib <= ia + 1) {
-                float xm = 0.5f * (xa + xb) - (float)ia;
-                area[ia]     += d * (1.0f - xm);
-                area[ia + 1] += d * xm;
-            } else {
-                float s = 1.0f / (xb - xa);
-                float xaf = xa - (float)ia;
-                float a0 = 0.5f * s * (1.0f - xaf) * (1.0f - xaf);
-                float xbf = xb - (float)ib + 1.0f;
-                float am = 0.5f * s * xbf * xbf;
-                area[ia] += d * a0;
-                if (ib == ia + 2) {
-                    area[ia + 1] += d * (1.0f - a0 - am);
-                } else {
-                    float a1 = s * (1.5f - xaf);
-                    area[ia + 1] += d * (a1 - a0);
-                    float ds = d * s;
-                    for (int32_t k = ia + 2; k < ib - 1; ++k) {
-                        area[k] += ds;
+                if (xb <= 0.0f) {
+                    area[0] += d;
+                } else if (xa < wf) {
+                    if (xa < 0.0f) {
+                        float d_left = d * ((0.0f - xa) / (xb - xa));
+                        area[0] += d_left;
+                        d -= d_left;
+                        xa = 0.0f;
                     }
-                    float a2 = a1 + (float)(ib - ia - 3) * s;
-                    area[ib - 1] += d * (1.0f - a2 - am);
+                    if (xb > wf) {
+                        d *= (wf - xa) / (xb - xa);
+                        xb = wf;
+                    }
+
+                    /* Raph Levien font-rs / mu_ttf 方式: 台形面積を隣接ピクセルへ解析配分 */
+                    int32_t ia = (int32_t)xa;
+                    int32_t ib = (int32_t)xb;
+                    if ((float)ib < xb) ib++;
+                    if (ib <= ia + 1) {
+                        float xm = 0.5f * (xa + xb) - (float)ia;
+                        area[ia]     += d * (1.0f - xm);
+                        area[ia + 1] += d * xm;
+                    } else {
+                        float s = 1.0f / (xb - xa);
+                        float xaf = xa - (float)ia;
+                        float a0 = 0.5f * s * (1.0f - xaf) * (1.0f - xaf);
+                        float xbf = xb - (float)ib + 1.0f;
+                        float am = 0.5f * s * xbf * xbf;
+                        area[ia] += d * a0;
+                        if (ib == ia + 2) {
+                            area[ia + 1] += d * (1.0f - a0 - am);
+                        } else {
+                            float a1 = s * (1.5f - xaf);
+                            area[ia + 1] += d * (a1 - a0);
+                            float ds = d * s;
+                            for (int32_t m = ia + 2; m < ib - 1; ++m) {
+                                area[m] += ds;
+                            }
+                            float a2 = a1 + (float)(ib - ia - 3) * s;
+                            area[ib - 1] += d * (1.0f - a2 - am);
+                        }
+                        area[ib] += d * am;
+                    }
                 }
-                area[ib] += d * am;
+            }
+
+            if (e->y1 > yf1) {
+                active[w_idx++] = idx;
             }
         }
+        n_active = w_idx;
 
         uint16_t *row = rt->fb + (size_t)(y - (int32_t)rt->band_y) * (size_t)rt->stride_px;
-        uint8_t *alpha_row = ctx->aa_alpha;
         float acc = 0.0f;
-        int32_t dirty_x0 = w;
-        int32_t dirty_x1 = -1;
-        for (int32_t x = 0; x < w; ++x) {
+        uint8_t cur_eff_a = 0u;
+        int32_t x = x_min;
+        while (x < x_max) {
+            if (area[x] == 0.0f) {
+                int32_t run_end = x + 1;
+                while (run_end < x_max && area[run_end] == 0.0f) {
+                    run_end++;
+                }
+                if (cur_eff_a == 255u) {
+                    svg_pie_fill_u16(row + x, (size_t)(run_end - x), solid565);
+                } else if (cur_eff_a > 0u) {
+                    svg_pie_blend_const_rgb565(
+                        row + x, (size_t)(run_end - x), rgb_only | (uint32_t)cur_eff_a, rt->swap);
+                }
+                x = run_end;
+                continue;
+            }
+
             acc += area[x];
             float cov;
             if (fill_rule == IR_FILL_EVENODD) {
@@ -322,22 +397,15 @@ static void rasterize_fill_aa(
             if (cov > (0.5f / 255.0f)) {
                 uint32_t cov8 = (uint32_t)(cov * 255.0f + 0.5f);
                 if (cov8 > 255u) cov8 = 255u;
-                eff_a = (uint8_t)((base_a * cov8 + 127u) / 255u);
-                if (eff_a > 0u) {
-                    if (x < dirty_x0) dirty_x0 = x;
-                    dirty_x1 = x;
-                }
+                eff_a = (uint8_t)div255_exact(base_a * cov8 + 127u);
             }
-            alpha_row[x] = eff_a;
-        }
-        if (dirty_x1 >= dirty_x0) {
-            svg_pie_blend_alpha_rgb565(
-                row + dirty_x0,
-                alpha_row + dirty_x0,
-                (size_t)(dirty_x1 - dirty_x0 + 1),
-                rgb_only,
-                rt->swap
-            );
+            cur_eff_a = eff_a;
+            if (eff_a == 255u) {
+                row[x] = solid565;
+            } else if (eff_a > 0u) {
+                row[x] = blend_pixel(row[x], rgb_only | (uint32_t)eff_a, rt->swap);
+            }
+            x++;
         }
     }
 }
@@ -361,25 +429,40 @@ static void rasterize_fill(
     if (y_end >= (int32_t)rt->band_end_y) y_end = (int32_t)rt->band_end_y - 1;
     if (y_start > y_end) return;
 
+    sort_edges_by_y0(ctx->edges, pb->edge_count);
+
     bool opaque = ((fill_rgba & 0xFFu) == 255u);
     uint16_t solid565 = encode_pixel(rgba8888_to_rgb565(fill_rgba), rt->swap);
 
+    uint16_t *active = ctx->active_edges;
+    size_t n_active = 0u;
+    size_t next_edge = 0u;
+
     for (int32_t y = y_start; y <= y_end; ++y) {
         float sy = (float)y + 0.5f;
-        size_t n_cross = 0;
 
-        for (size_t i = 0; i < pb->edge_count; ++i) {
-            const svg_render_edge_t *e = &ctx->edges[i];
-            /* 半開区間 [y0, y1) で頂点二重カウントを防止 */
-            if (sy >= e->y0 && sy < e->y1) {
-                if (n_cross < SVG_RENDER_MAX_CROSSINGS) {
-                    float t = (sy - e->y0) / (e->y1 - e->y0);
-                    ctx->crossings[n_cross].x = e->x0 + t * (e->x1 - e->x0);
-                    ctx->crossings[n_cross].dir = e->dir;
-                    n_cross++;
-                }
+        /* 半開区間 [y0, y1) に該当する新規エッジを AET へ追加 */
+        while (next_edge < pb->edge_count && ctx->edges[next_edge].y0 <= sy) {
+            if (ctx->edges[next_edge].y1 > sy) {
+                active[n_active++] = (uint16_t)next_edge;
+            }
+            next_edge++;
+        }
+
+        size_t n_cross = 0u;
+        size_t w_idx = 0u;
+        for (size_t k = 0u; k < n_active; ++k) {
+            uint16_t idx = active[k];
+            const svg_render_edge_t *e = &ctx->edges[idx];
+            if (sy >= e->y1) continue;
+            active[w_idx++] = idx;
+            if (n_cross < SVG_RENDER_MAX_CROSSINGS) {
+                ctx->crossings[n_cross].x = e->x0 + (sy - e->y0) * e->dxdy;
+                ctx->crossings[n_cross].dir = e->dir;
+                n_cross++;
             }
         }
+        n_active = w_idx;
         if (n_cross < 2) continue;
 
         /* 挿入ソート (ゼロヒープ、少数交点で高速) */
@@ -457,10 +540,10 @@ static void rasterize_stroke_aa(
     uint32_t rgb_only = stroke_rgba & 0xFFFFFF00u;
     uint8_t *cov_row = ctx->aa_row.cov;
     int32_t w = (int32_t)ctx->width;
+    memset(cov_row, 0, (size_t)w);
 
     for (int32_t y = y_start; y <= y_end; ++y) {
         float py = (float)y + 0.5f;
-        bool touched = false;
         int32_t dirty_x0 = w;
         int32_t dirty_x1 = -1;
 
@@ -470,36 +553,39 @@ static void rasterize_stroke_aa(
             float sy1 = (s->y0 > s->y1) ? s->y0 : s->y1;
             if (py < sy0 - r_outer || py > sy1 + r_outer) continue;
 
+            float dx = s->x1 - s->x0;
+            float dy = s->y1 - s->y0;
+            float len_sq = dx * dx + dy * dy;
+            float inv_len_sq = (len_sq > 1e-6f) ? (1.0f / len_sq) : 0.0f;
+
             float sx0 = (s->x0 < s->x1) ? s->x0 : s->x1;
             float sx1 = (s->x0 > s->x1) ? s->x0 : s->x1;
             int32_t x0 = (int32_t)floorf(sx0 - r_outer);
             int32_t x1 = (int32_t)ceilf(sx1 + r_outer);
+            if (fabsf(dy) > 1e-5f) {
+                float x_mid = s->x0 + (py - s->y0) * (dx / dy);
+                float hx = r_outer * sqrtf(len_sq) / fabsf(dy);
+                int32_t cx0 = (int32_t)floorf(x_mid - hx);
+                int32_t cx1 = (int32_t)ceilf(x_mid + hx);
+                if (cx0 > x0) x0 = cx0;
+                if (cx1 < x1) x1 = cx1;
+            }
             if (x0 < 0) x0 = 0;
             if (x1 >= w) x1 = w - 1;
             if (x0 > x1) continue;
 
-            if (!touched) {
-                memset(cov_row, 0, (size_t)w);
-                touched = true;
-            }
             if (x0 < dirty_x0) dirty_x0 = x0;
             if (x1 > dirty_x1) dirty_x1 = x1;
 
-            float dx = s->x1 - s->x0;
-            float dy = s->y1 - s->y0;
-            float len_sq = dx * dx + dy * dy;
-
+            float vy = py - s->y0;
+            float vy_dy = vy * dy;
             for (int32_t x = x0; x <= x1; ++x) {
                 if (cov_row[x] == 255u) continue;
                 float px = (float)x + 0.5f;
                 float vx = px - s->x0;
-                float vy = py - s->y0;
-                float t = 0.0f;
-                if (len_sq > 1e-6f) {
-                    t = (vx * dx + vy * dy) / len_sq;
-                    if (t < 0.0f) t = 0.0f;
-                    else if (t > 1.0f) t = 1.0f;
-                }
+                float t = (vx * dx + vy_dy) * inv_len_sq;
+                if (t < 0.0f) t = 0.0f;
+                else if (t > 1.0f) t = 1.0f;
                 float cx = s->x0 + t * dx - px;
                 float cy = s->y0 + t * dy - py;
                 float d2 = cx * cx + cy * cy;
@@ -517,7 +603,7 @@ static void rasterize_stroke_aa(
             }
         }
 
-        if (!touched) continue;
+        if (dirty_x1 < dirty_x0) continue;
         uint16_t *row = rt->fb + (size_t)(y - (int32_t)rt->band_y) * (size_t)rt->stride_px;
         size_t span_len = (size_t)(dirty_x1 - dirty_x0 + 1);
         if (base_a == 255u) {
@@ -526,10 +612,11 @@ static void rasterize_stroke_aa(
             uint8_t *alpha_row = ctx->aa_alpha;
             for (int32_t x = dirty_x0; x <= dirty_x1; ++x) {
                 uint32_t c = cov_row[x];
-                alpha_row[x] = (c == 0u) ? 0u : (uint8_t)((base_a * c + 127u) / 255u);
+                alpha_row[x] = (c == 0u) ? 0u : (uint8_t)div255_exact(base_a * c + 127u);
             }
             svg_pie_blend_alpha_rgb565(row + dirty_x0, alpha_row + dirty_x0, span_len, rgb_only, rt->swap);
         }
+        memset(cov_row + dirty_x0, 0, span_len);
     }
 }
 
@@ -574,20 +661,32 @@ static void rasterize_stroke(
         float dx = s->x1 - s->x0;
         float dy = s->y1 - s->y0;
         float len_sq = dx * dx + dy * dy;
+        float inv_len_sq = (len_sq > 1e-6f) ? (1.0f / len_sq) : 0.0f;
+        bool use_diag_bounds = (fabsf(dy) > 1e-5f);
+        float slope_x = use_diag_bounds ? (dx / dy) : 0.0f;
+        float hx = use_diag_bounds ? (half_w * sqrtf(len_sq) / fabsf(dy)) : 0.0f;
 
         for (int32_t y = y0; y <= y1; ++y) {
             float py = (float)y + 0.5f;
+            int32_t rx0 = x0;
+            int32_t rx1 = x1;
+            if (use_diag_bounds) {
+                float x_mid = s->x0 + (py - s->y0) * slope_x;
+                int32_t cx0 = (int32_t)floorf(x_mid - hx);
+                int32_t cx1 = (int32_t)ceilf(x_mid + hx);
+                if (cx0 > rx0) rx0 = cx0;
+                if (cx1 < rx1) rx1 = cx1;
+                if (rx0 > rx1) continue;
+            }
             uint16_t *row = rt->fb + (size_t)(y - (int32_t)rt->band_y) * (size_t)rt->stride_px;
-            for (int32_t x = x0; x <= x1; ++x) {
+            float vy = py - s->y0;
+            float vy_dy = vy * dy;
+            for (int32_t x = rx0; x <= rx1; ++x) {
                 float px = (float)x + 0.5f;
                 float vx = px - s->x0;
-                float vy = py - s->y0;
-                float t = 0.0f;
-                if (len_sq > 1e-6f) {
-                    t = (vx * dx + vy * dy) / len_sq;
-                    if (t < 0.0f) t = 0.0f;
-                    else if (t > 1.0f) t = 1.0f;
-                }
+                float t = (vx * dx + vy_dy) * inv_len_sq;
+                if (t < 0.0f) t = 0.0f;
+                else if (t > 1.0f) t = 1.0f;
                 float cx = s->x0 + t * dx - px;
                 float cy = s->y0 + t * dy - py;
                 if (cx * cx + cy * cy <= half_w_sq) {
