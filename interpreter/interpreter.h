@@ -3,6 +3,7 @@
 
 #include "ir_spec.h"
 #include "ir_framing.h"
+#include "svg_anim.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -80,6 +81,9 @@ typedef struct {
         uint16_t byte_len;
     } glyph_cache[SVG_MAX_GLYPH_CACHE];
     size_t glyph_cache_count;
+
+    /* Issue #29: 任意の SVG アニメーションタイムライン抽出先 (NULL なら無効) */
+    svg_anim_timeline_t *anim_timeline;
 } svg_interpreter_ctx_t;
 
 void svg_interpreter_init(svg_interpreter_ctx_t *ctx, uint8_t *out_buf, size_t out_cap);
@@ -87,6 +91,14 @@ void svg_interpreter_init(svg_interpreter_ctx_t *ctx, uint8_t *out_buf, size_t o
 /**
  * <text> / <tspan> 用のグリフ輪郭プロバイダを登録する。
  */
+/**
+ * Issue #29: <animate> / <animateTransform> / <set> の抽出先タイムラインを登録する。
+ */
+void svg_interpreter_set_anim_timeline(
+    svg_interpreter_ctx_t *ctx,
+    svg_anim_timeline_t *timeline
+);
+
 void svg_interpreter_set_glyph_provider(
     svg_interpreter_ctx_t *ctx,
     svg_glyph_provider_fn provider,

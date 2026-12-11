@@ -1455,6 +1455,138 @@ static void test_issue_14_text_ir_compression(void) {
            jp_ir_len, max_dr, max_dg, max_db);
 }
 
+/* =========================================================================
+ * 16. Issue #29: SVG アニメーションタグ (<animate> / <animateTransform> / <set>)
+ * ========================================================================= */
+typedef struct {
+    svg_renderer_ctx_t *r1;
+    svg_renderer_ctx_t *r2;
+} dual_sink_ctx_t;
+
+static bool anim_dual_sink(const uint8_t *pkt, size_t pkt_len, void *user_arg) {
+    dual_sink_ctx_t *ds = (dual_sink_ctx_t *)user_arg;
+    return svg_renderer_apply_packet(ds->r1, pkt, pkt_len) &&
+           svg_renderer_apply_packet(ds->r2, pkt, pkt_len);
+}
+
+static void test_issue_29_svg_animate(void) {
+    const char *svg_anim =
+        "<svg viewBox='0 0 320 240'>"
+        "  <rect x='0' y='0' width='320' height='240' fill='#000000'/>"
+        /* 1. id なし <circle> での cx 移動 + fill 色補間 + fill="freeze" */
+        "  <circle cx='40' cy='60' r='16' fill='#ff0000'>"
+        "    <animate attributeName='cx' from='40' to='240' dur='1s' fill='freeze'/>"
+        "    <animate attributeName='fill' from='#ff0000' to='#0000ff' dur='1s' fill='freeze'/>"
+        "  </circle>"
+        /* 2. <g transform> + <animateTransform rotate> + additive="sum" translate + repeatCount="indefinite" */
+        "  <g id='arm' transform='translate(60, 140)'>"
+        "    <rect x='0' y='-6' width='40' height='12' fill='#ffff00'/>"
+        "    <animateTransform attributeName='transform' type='rotate' from='0 0 0' to='90 0 0' dur='1s' repeatCount='indefinite'/>"
+        "    <animateTransform attributeName='transform' type='translate' from='0 0' to='40 0' dur='1s' additive='sum' repeatCount='indefinite'/>"
+        "  </g>"
+        /* 3. values + keyTimes + keySplines (ease-out) による opacity イージング */
+        "  <rect id='fade' x='200' y='140' width='30' height='30' fill='#00ffff' opacity='0'>"
+        "    <animate attributeName='opacity' values='0;1' keyTimes='0;1' calcMode='spline' keySplines='0 0 0.2 1' dur='1s' fill='freeze'/>"
+        "  </rect>"
+        /* 4. 初期 visibility="hidden" を <set> で 500ms 後に表示 */
+        "  <rect x='260' y='140' width='30' height='30' fill='#00ff00' visibility='hidden'>"
+        "    <set attributeName='visibility' to='visible' begin='500ms'/>"
+        "  </rect>"
+        "</svg>";
+
+    static uint8_t ir_buf[8192];
+    static svg_anim_timeline_t tl;
+    svg_interpreter_ctx_t interp;
+
+    /* タイムライン未登録 (NULL) でも安全にコンパイルできること */
+    svg_interpreter_init(&interp, ir_buf, sizeof(ir_buf));
+    assert(svg_interpreter_compile_svg(&interp, svg_anim, strlen(svg_anim)));
+
+    /* タイムライン登録ありでコンパイル */
+    svg_interpreter_init(&interp, ir_buf, sizeof(ir_buf));
+    svg_interpreter_set_anim_timeline(&interp, &tl);
+    assert(svg_interpreter_compile_svg(&interp, svg_anim, strlen(svg_anim)));
+    assert(tl.node_count == 4u);
+    assert(tl.track_count == 6u);
+
+    static svg_renderer_ctx_t rend_inc, rend_ref;
+    static uint16_t fb_inc[320 * 240], fb_ref[320 * 240];
+    static uint8_t slot_inc_a[8192], slot_inc_b[8192], slot_ref_a[8192], slot_ref_b[8192];
+    static uint8_t pkt[16384];
+
+    svg_renderer_init(&rend_inc, fb_inc, 320, 240);
+    svg_renderer_init(&rend_ref, fb_ref, 320, 240);
+    svg_renderer_attach_ir_buffers(&rend_inc, slot_inc_a, slot_inc_b, sizeof(slot_inc_a));
+    svg_renderer_attach_ir_buffers(&rend_ref, slot_ref_a, slot_ref_b, sizeof(slot_ref_a));
+
+    size_t plen = svg_interpreter_build_scene_packet(pkt, sizeof(pkt), ir_buf, interp.out_len);
+    assert(plen > 0);
+    dual_sink_ctx_t ds = { &rend_inc, &rend_ref };
+    assert(anim_dual_sink(pkt, plen, &ds));
+    plen = ir_packet_pack(pkt, sizeof(pkt), IR_PKT_FRAME_COMMIT, 0, NULL, 0);
+    assert(plen > 0 && anim_dual_sink(pkt, plen, &ds));
+
+    uint8_t scratch[64];
+    svg_rect_t chg;
+    uint8_t r, g, b;
+
+    /* t = 0 ms: 円は (40, 60) 赤、fade は透明、hidden rect は非表示 */
+    g_forbid_heap = true;
+    int sent0 = svg_anim_step(&tl, 0.0f, true, true, scratch, sizeof(scratch), anim_dual_sink, &ds);
+    assert(sent0 > 0);
+    assert(svg_renderer_render_changes(&rend_inc, 0x0000u, &chg));
+    assert(svg_renderer_render_active(&rend_ref, 0x0000u));
+    g_forbid_heap = false;
+    assert(memcmp(fb_inc, fb_ref, sizeof(fb_inc)) == 0);
+
+    rgb565_to_rgb888(fb_inc[60 * 320 + 40], &r, &g, &b);
+    assert(r > 220 && g < 20 && b < 20);
+    /* hidden rect (275, 155) は黒（非表示） */
+    assert(fb_inc[155 * 320 + 275] == 0x0000u);
+    /* fade rect (215, 155) は opacity=0 で黒 */
+    assert(fb_inc[155 * 320 + 215] == 0x0000u);
+
+    /* t = 500 ms: 円は (140, 60) 紫、fade は ease-out なので 0.5 より明るく、hidden rect が緑表示 */
+    g_forbid_heap = true;
+    int sent500 = svg_anim_step(&tl, 500.0f, false, true, scratch, sizeof(scratch), anim_dual_sink, &ds);
+    assert(sent500 > 0);
+    assert(svg_renderer_render_changes(&rend_inc, 0x0000u, &chg));
+    assert(svg_renderer_render_active(&rend_ref, 0x0000u));
+    g_forbid_heap = false;
+    assert(memcmp(fb_inc, fb_ref, sizeof(fb_inc)) == 0);
+
+    /* 旧位置 (40, 60) は消去され、(140, 60) に紫が描画 */
+    assert(fb_inc[60 * 320 + 40] == 0x0000u);
+    rgb565_to_rgb888(fb_inc[60 * 320 + 140], &r, &g, &b);
+    assert(r > 100 && r < 160 && g < 20 && b > 100 && b < 160);
+    /* ease-out (0 0 0.2 1) at t=0.5 -> progress > 0.7 -> cyan G,B > 175 */
+    rgb565_to_rgb888(fb_inc[155 * 320 + 215], &r, &g, &b);
+    assert(r < 20 && g > 175 && b > 175);
+    /* <set visibility="visible" begin="500ms"/> で緑表示 */
+    rgb565_to_rgb888(fb_inc[155 * 320 + 275], &r, &g, &b);
+    assert(r < 20 && g > 220 && b < 20);
+
+    /* t = 1500 ms: 円は (240, 60) 青で freeze、arm は indefinite ループで 500ms 時点と同じ位置 */
+    g_forbid_heap = true;
+    int sent1500 = svg_anim_step(&tl, 1500.0f, false, true, scratch, sizeof(scratch), anim_dual_sink, &ds);
+    assert(sent1500 > 0);
+    assert(svg_renderer_render_changes(&rend_inc, 0x0000u, &chg));
+    assert(svg_renderer_render_active(&rend_ref, 0x0000u));
+    g_forbid_heap = false;
+    assert(memcmp(fb_inc, fb_ref, sizeof(fb_inc)) == 0);
+
+    rgb565_to_rgb888(fb_inc[60 * 320 + 240], &r, &g, &b);
+    assert(r < 20 && g < 20 && b > 220);
+
+    /* 同一時刻再評価時は変化ゼロなのでパケット送出 0 件 */
+    g_forbid_heap = true;
+    int sent_noop = svg_anim_step(&tl, 1500.0f, false, true, scratch, sizeof(scratch), anim_dual_sink, &ds);
+    g_forbid_heap = false;
+    assert(sent_noop == 0);
+
+    printf("[PASS] 16. Issue #29 SVG animation tags (<animate>/<animateTransform>/<set>, keySplines, freeze, additive, dirty-rect & zero-heap) verified.\n");
+}
+
 int main(void) {
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
@@ -1472,6 +1604,7 @@ int main(void) {
     test_issues_17_18_dasharray_and_use();
     test_issue_10_dirty_rect_changes();
     test_issue_14_text_ir_compression();
+    test_issue_29_svg_animate();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }

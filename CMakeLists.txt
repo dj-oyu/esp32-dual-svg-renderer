@@ -5,6 +5,7 @@ set(COMPONENT_SRCS
     "protocol/ir_framing.c"
     "interpreter/interpreter.c"
     "interpreter/svg_ttf_provider.c"
+    "interpreter/svg_anim.c"
     "renderer/renderer.c"
     "renderer/renderer_pie.c"
 )

@@ -2,8 +2,8 @@ CC ?= gcc
 CFLAGS ?= -std=c99 -Wall -Wextra -Werror -O2 -Iprotocol -Iinterpreter -Irenderer
 LDFLAGS ?= -lm -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc
 
-LIB_SRCS = protocol/ir_framing.c renderer/renderer.c renderer/renderer_pie.c interpreter/interpreter.c interpreter/svg_ttf_provider.c
-HDRS = protocol/ir_spec.h protocol/ir_framing.h interpreter/interpreter.h interpreter/svg_ttf_provider.h renderer/renderer.h renderer/renderer_pie.h
+LIB_SRCS = protocol/ir_framing.c renderer/renderer.c renderer/renderer_pie.c interpreter/interpreter.c interpreter/svg_ttf_provider.c interpreter/svg_anim.c
+HDRS = protocol/ir_spec.h protocol/ir_framing.h interpreter/interpreter.h interpreter/svg_ttf_provider.h interpreter/svg_anim.h renderer/renderer.h renderer/renderer_pie.h
 
 HARNESS_BIN = build/test_harness
 PROPS_BIN   = build/test_properties

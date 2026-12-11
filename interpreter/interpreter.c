@@ -1512,6 +1512,7 @@ typedef struct {
     bool     emitted_begin_node;
     bool     skip_render;
     bool     hidden;
+    int16_t  anim_node_idx;
 } svg_state_t;
 
 static bool is_non_rendering_container(const char *tag, size_t len) {
@@ -2097,6 +2098,15 @@ void svg_interpreter_init(svg_interpreter_ctx_t *ctx, uint8_t *out_buf, size_t o
     ctx->glyph_user_arg = NULL;
     ctx->id_count = 0;
     ctx->glyph_cache_count = 0;
+    ctx->anim_timeline = NULL;
+}
+
+void svg_interpreter_set_anim_timeline(
+    svg_interpreter_ctx_t *ctx,
+    svg_anim_timeline_t *timeline
+) {
+    if (!ctx) return;
+    ctx->anim_timeline = timeline;
 }
 
 void svg_interpreter_set_glyph_provider(
@@ -2117,6 +2127,516 @@ uint16_t svg_interpreter_find_node_id(const svg_interpreter_ctx_t *ctx, const ch
         }
     }
     return 0;
+}
+
+/* =========================================================================
+ * Issue #29: <animate> / <animateTransform> / <set> パース & タイムライン登録
+ * ========================================================================= */
+static bool is_anim_tag(const char *tag, size_t len) {
+    return STREQ_CI_LIT(tag, len, "animate") ||
+           STREQ_CI_LIT(tag, len, "animateTransform") ||
+           STREQ_CI_LIT(tag, len, "set");
+}
+
+/* 開きタグ直後から閉じタグまでを軽量走査し、直下に <animate*>/<set> 子要素があるか判定 */
+static bool element_has_direct_anim_child(const char *p, const char *end) {
+    int depth = 0;
+    while (p < end) {
+        const char *lt = (const char *)memchr(p, '<', (size_t)(end - p));
+        if (!lt) return false;
+        p = lt + 1;
+        if (p >= end) return false;
+        if (*p == '!') {
+            if ((size_t)(end - p) >= 3u && p[1] == '-' && p[2] == '-') {
+                p += 3;
+                while (p + 2 < end && !(p[0] == '-' && p[1] == '-' && p[2] == '>')) p++;
+                p = (p + 2 < end) ? (p + 3) : end;
+            } else {
+                const char *gt = (const char *)memchr(p, '>', (size_t)(end - p));
+                p = gt ? (gt + 1) : end;
+            }
+            continue;
+        }
+        if (*p == '?') {
+            const char *gt = (const char *)memchr(p, '>', (size_t)(end - p));
+            p = gt ? (gt + 1) : end;
+            continue;
+        }
+        bool closing = false;
+        if (*p == '/') {
+            closing = true;
+            p++;
+        }
+        while (p < end && isspace((unsigned char)*p)) p++;
+        const char *ts = p;
+        while (p < end && !isspace((unsigned char)*p) && *p != '>' && *p != '/') p++;
+        size_t tlen = (size_t)(p - ts);
+
+        /* タグ終端 '>' を引用符考慮で探す */
+        bool self_close = false;
+        while (p < end && *p != '>') {
+            if (*p == '"' || *p == '\'') {
+                char q = *p++;
+                while (p < end && *p != q) p++;
+                if (p < end) p++;
+                continue;
+            }
+            if (*p == '/' && p + 1 < end && p[1] == '>') {
+                self_close = true;
+                p++;
+                break;
+            }
+            p++;
+        }
+        if (p < end && *p == '>') p++;
+
+        if (closing) {
+            if (depth == 0) return false; /* 自身の閉じタグ到達 */
+            depth--;
+        } else {
+            if (depth == 0 && is_anim_tag(ts, tlen)) {
+                return true;
+            }
+            if (!self_close) depth++;
+        }
+    }
+    return false;
+}
+
+static bool parse_anim_time_ms(const char *s, size_t len, float *out_ms) {
+    while (len > 0 && isspace((unsigned char)*s)) { s++; len--; }
+    while (len > 0 && isspace((unsigned char)s[len - 1])) { len--; }
+    if (len == 0) return false;
+
+    /* clock-value: mm:ss(.f) または hh:mm:ss(.f) */
+    const char *colon = (const char *)memchr(s, ':', len);
+    if (colon) {
+        const char *p = s;
+        const char *e = s + len;
+        float a = 0.0f, b = 0.0f, c = 0.0f;
+        if (!parse_float_token(&p, e, &a)) return false;
+        if (p >= e || *p != ':') return false;
+        p++;
+        if (!parse_float_token(&p, e, &b)) return false;
+        if (p < e && *p == ':') {
+            p++;
+            if (!parse_float_token(&p, e, &c)) return false;
+            *out_ms = (a * 3600.0f + b * 60.0f + c) * 1000.0f;
+        } else {
+            *out_ms = (a * 60.0f + b) * 1000.0f;
+        }
+        return true;
+    }
+
+    const char *p = s;
+    const char *e = s + len;
+    float v = 0.0f;
+    if (!parse_float_token(&p, e, &v)) return false;
+    while (p < e && isspace((unsigned char)*p)) p++;
+    size_t ulen = (size_t)(e - p);
+    if (ulen == 2 && (p[0] == 'm' || p[0] == 'M') && (p[1] == 's' || p[1] == 'S')) {
+        *out_ms = v;
+    } else if (ulen == 3 && (p[0] == 'm' || p[0] == 'M') && (p[1] == 'i' || p[1] == 'I') && (p[2] == 'n' || p[2] == 'N')) {
+        *out_ms = v * 60000.0f;
+    } else if (ulen == 1 && (p[0] == 'h' || p[0] == 'H')) {
+        *out_ms = v * 3600000.0f;
+    } else {
+        /* 's' または無単位は秒扱い */
+        *out_ms = v * 1000.0f;
+    }
+    return true;
+}
+
+static bool parse_anim_key_value(
+    const char *s,
+    size_t len,
+    svg_anim_prop_t prop,
+    const svg_grad_table_t *grads,
+    float vb_ref,
+    float out[4],
+    uint8_t *out_arity
+) {
+    while (len > 0 && isspace((unsigned char)*s)) { s++; len--; }
+    while (len > 0 && isspace((unsigned char)s[len - 1])) { len--; }
+    if (len == 0) return false;
+    out[0] = out[1] = out[2] = out[3] = 0.0f;
+
+    switch (prop) {
+        case SVG_ANIM_ATTR_FILL:
+        case SVG_ANIM_ATTR_STROKE: {
+            uint32_t rgba = 0u;
+            bool is_none = false;
+            if (!parse_paint(s, len, grads, &rgba, &is_none)) return false;
+            if (is_none) rgba = 0u;
+            out[0] = (float)((rgba >> 24) & 0xFFu);
+            out[1] = (float)((rgba >> 16) & 0xFFu);
+            out[2] = (float)((rgba >> 8)  & 0xFFu);
+            out[3] = (float)(rgba & 0xFFu);
+            *out_arity = 4u;
+            return true;
+        }
+        case SVG_ANIM_ATTR_VISIBILITY: {
+            bool vis = !(STREQ_CI_LIT(s, len, "hidden") ||
+                         STREQ_CI_LIT(s, len, "collapse") ||
+                         STREQ_CI_LIT(s, len, "none"));
+            out[0] = vis ? 1.0f : 0.0f;
+            *out_arity = 1u;
+            return true;
+        }
+        case SVG_ANIM_XFORM_TRANSLATE:
+        case SVG_ANIM_XFORM_ROTATE:
+        case SVG_ANIM_XFORM_SCALE:
+        case SVG_ANIM_XFORM_SKEWX:
+        case SVG_ANIM_XFORM_SKEWY: {
+            const char *p = s;
+            const char *e = s + len;
+            uint8_t cnt = 0u;
+            while (cnt < 3u && parse_float_token(&p, e, &out[cnt])) {
+                cnt++;
+            }
+            if (cnt == 0u) return false;
+            *out_arity = cnt;
+            return true;
+        }
+        default: {
+            const char *lp = s;
+            float v = 0.0f;
+            if (!parse_length_token(&lp, s + len, vb_ref, &v)) return false;
+            out[0] = v;
+            *out_arity = 1u;
+            return true;
+        }
+    }
+}
+
+static void get_anim_base_value(
+    const svg_anim_node_t *nd,
+    svg_anim_prop_t prop,
+    float out[4],
+    uint8_t *out_arity
+) {
+    out[0] = out[1] = out[2] = out[3] = 0.0f;
+    *out_arity = 1u;
+    switch (prop) {
+        case SVG_ANIM_XFORM_TRANSLATE: out[0] = 0.0f; out[1] = 0.0f; *out_arity = 2u; break;
+        case SVG_ANIM_XFORM_ROTATE:    out[0] = 0.0f; *out_arity = 1u; break;
+        case SVG_ANIM_XFORM_SCALE:     out[0] = 1.0f; out[1] = 1.0f; *out_arity = 2u; break;
+        case SVG_ANIM_XFORM_SKEWX:
+        case SVG_ANIM_XFORM_SKEWY:     out[0] = 0.0f; *out_arity = 1u; break;
+        case SVG_ANIM_ATTR_X:          out[0] = nd->base_pos_x; break;
+        case SVG_ANIM_ATTR_Y:          out[0] = nd->base_pos_y; break;
+        case SVG_ANIM_ATTR_FILL:
+            out[0] = (float)((nd->base_fill_rgba >> 24) & 0xFFu);
+            out[1] = (float)((nd->base_fill_rgba >> 16) & 0xFFu);
+            out[2] = (float)((nd->base_fill_rgba >> 8)  & 0xFFu);
+            out[3] = (float)(nd->base_fill_rgba & 0xFFu);
+            *out_arity = 4u;
+            break;
+        case SVG_ANIM_ATTR_STROKE:
+            out[0] = (float)((nd->base_stroke_rgba >> 24) & 0xFFu);
+            out[1] = (float)((nd->base_stroke_rgba >> 16) & 0xFFu);
+            out[2] = (float)((nd->base_stroke_rgba >> 8)  & 0xFFu);
+            out[3] = (float)(nd->base_stroke_rgba & 0xFFu);
+            *out_arity = 4u;
+            break;
+        case SVG_ANIM_ATTR_STROKE_WIDTH:   out[0] = nd->base_stroke_width; break;
+        case SVG_ANIM_ATTR_OPACITY:        out[0] = nd->base_opacity; break;
+        case SVG_ANIM_ATTR_FILL_OPACITY:   out[0] = nd->base_fill_opacity; break;
+        case SVG_ANIM_ATTR_STROKE_OPACITY: out[0] = nd->base_stroke_opacity; break;
+        case SVG_ANIM_ATTR_VISIBILITY:     out[0] = nd->base_visible ? 1.0f : 0.0f; break;
+        default: break;
+    }
+}
+
+static int16_t register_anim_node(
+    svg_anim_timeline_t *tl,
+    uint16_t node_id,
+    const fmat2d_t *parent_xf,
+    const fmat2d_t *local_xf,
+    const svg_state_t *st,
+    float stroke_scale,
+    float base_x,
+    float base_y,
+    bool base_visible
+) {
+    if (!tl || node_id == 0u) return -1;
+    for (size_t i = 0; i < tl->node_count; ++i) {
+        if (tl->nodes[i].node_id == node_id) return (int16_t)i;
+    }
+    if (tl->node_count >= SVG_ANIM_MAX_NODES) return -1;
+    size_t idx = tl->node_count++;
+    svg_anim_node_t *nd = &tl->nodes[idx];
+    memset(nd, 0, sizeof(*nd));
+    nd->node_id = node_id;
+    nd->parent_xform[0] = parent_xf->a;  nd->parent_xform[1] = parent_xf->b;
+    nd->parent_xform[2] = parent_xf->c;  nd->parent_xform[3] = parent_xf->d;
+    nd->parent_xform[4] = parent_xf->tx; nd->parent_xform[5] = parent_xf->ty;
+    nd->local_xform[0]  = local_xf->a;   nd->local_xform[1]  = local_xf->b;
+    nd->local_xform[2]  = local_xf->c;   nd->local_xform[3]  = local_xf->d;
+    nd->local_xform[4]  = local_xf->tx;  nd->local_xform[5]  = local_xf->ty;
+    nd->base_fill_rgba      = st->fill_rgba;
+    nd->base_stroke_rgba    = st->stroke_rgba;
+    nd->base_stroke_width   = st->stroke_width;
+    nd->base_opacity        = st->opacity;
+    nd->base_fill_opacity   = st->fill_opacity;
+    nd->base_stroke_opacity = st->stroke_opacity;
+    nd->base_pos_x          = base_x;
+    nd->base_pos_y          = base_y;
+    nd->stroke_scale        = stroke_scale;
+    nd->has_fill            = st->has_fill;
+    nd->has_stroke          = st->has_stroke;
+    nd->base_visible        = base_visible;
+    return (int16_t)idx;
+}
+
+static void parse_anim_element(
+    svg_interpreter_ctx_t *ctx,
+    const svg_state_t *parent_st,
+    const svg_grad_table_t *grads,
+    const char *tag_start,
+    size_t tag_len,
+    const xml_attr_t *attrs,
+    size_t attr_count,
+    float vb_w,
+    float vb_h
+) {
+    svg_anim_timeline_t *tl = ctx->anim_timeline;
+    if (!tl || tl->track_count >= SVG_ANIM_MAX_TRACKS) return;
+
+    int16_t node_idx = parent_st->anim_node_idx;
+    /* href="#id" / xlink:href="#id" 指定があれば該当登録ノードを優先検索 */
+    const xml_attr_t *href = find_attr(attrs, attr_count, "href");
+    if (!href) href = find_attr(attrs, attr_count, "xlink:href");
+    if (href && href->val_len > 1 && href->val[0] == '#') {
+        char id_buf[SVG_MAX_ID_NAME_LEN];
+        size_t n = href->val_len - 1u;
+        if (n >= sizeof(id_buf)) n = sizeof(id_buf) - 1u;
+        memcpy(id_buf, href->val + 1, n);
+        id_buf[n] = '\0';
+        uint16_t ref_nid = svg_interpreter_find_node_id(ctx, id_buf);
+        if (ref_nid > 0u) {
+            for (size_t i = 0; i < tl->node_count; ++i) {
+                if (tl->nodes[i].node_id == ref_nid) {
+                    node_idx = (int16_t)i;
+                    break;
+                }
+            }
+        }
+    }
+    if (node_idx < 0 || (size_t)node_idx >= tl->node_count) return;
+    svg_anim_node_t *nd = &tl->nodes[node_idx];
+
+    bool is_xform_tag = STREQ_CI_LIT(tag_start, tag_len, "animateTransform");
+    bool is_set_tag   = STREQ_CI_LIT(tag_start, tag_len, "set");
+
+    svg_anim_prop_t prop = SVG_ANIM_PROP_NONE;
+    float vb_ref = vb_w;
+
+    if (is_xform_tag) {
+        const xml_attr_t *t_attr = find_attr(attrs, attr_count, "type");
+        if (!t_attr || STREQ_CI_LIT(t_attr->val, t_attr->val_len, "translate")) {
+            prop = SVG_ANIM_XFORM_TRANSLATE;
+        } else if (STREQ_CI_LIT(t_attr->val, t_attr->val_len, "rotate")) {
+            prop = SVG_ANIM_XFORM_ROTATE;
+        } else if (STREQ_CI_LIT(t_attr->val, t_attr->val_len, "scale")) {
+            prop = SVG_ANIM_XFORM_SCALE;
+        } else if (STREQ_CI_LIT(t_attr->val, t_attr->val_len, "skewX")) {
+            prop = SVG_ANIM_XFORM_SKEWX;
+        } else if (STREQ_CI_LIT(t_attr->val, t_attr->val_len, "skewY")) {
+            prop = SVG_ANIM_XFORM_SKEWY;
+        }
+    } else {
+        const xml_attr_t *an = find_attr(attrs, attr_count, "attributeName");
+        if (!an) return;
+        if (STREQ_CI_LIT(an->val, an->val_len, "x") || STREQ_CI_LIT(an->val, an->val_len, "cx")) {
+            prop = SVG_ANIM_ATTR_X; vb_ref = vb_w;
+        } else if (STREQ_CI_LIT(an->val, an->val_len, "y") || STREQ_CI_LIT(an->val, an->val_len, "cy")) {
+            prop = SVG_ANIM_ATTR_Y; vb_ref = vb_h;
+        } else if (STREQ_CI_LIT(an->val, an->val_len, "fill")) {
+            prop = SVG_ANIM_ATTR_FILL;
+        } else if (STREQ_CI_LIT(an->val, an->val_len, "stroke")) {
+            prop = SVG_ANIM_ATTR_STROKE;
+        } else if (STREQ_CI_LIT(an->val, an->val_len, "stroke-width")) {
+            prop = SVG_ANIM_ATTR_STROKE_WIDTH;
+        } else if (STREQ_CI_LIT(an->val, an->val_len, "opacity")) {
+            prop = SVG_ANIM_ATTR_OPACITY;
+        } else if (STREQ_CI_LIT(an->val, an->val_len, "fill-opacity")) {
+            prop = SVG_ANIM_ATTR_FILL_OPACITY;
+        } else if (STREQ_CI_LIT(an->val, an->val_len, "stroke-opacity")) {
+            prop = SVG_ANIM_ATTR_STROKE_OPACITY;
+        } else if (STREQ_CI_LIT(an->val, an->val_len, "visibility") || STREQ_CI_LIT(an->val, an->val_len, "display")) {
+            prop = SVG_ANIM_ATTR_VISIBILITY;
+        }
+    }
+    if (prop == SVG_ANIM_PROP_NONE) return;
+
+    svg_anim_track_t tr;
+    memset(&tr, 0, sizeof(tr));
+    tr.node_idx = (uint16_t)node_idx;
+    tr.prop = prop;
+    tr.is_set = is_set_tag;
+    tr.calc_mode = (prop == SVG_ANIM_ATTR_VISIBILITY || is_set_tag)
+                   ? SVG_ANIM_CALC_DISCRETE : SVG_ANIM_CALC_LINEAR;
+    tr.repeat_count = 1.0f;
+
+    const xml_attr_t *a_begin = find_attr(attrs, attr_count, "begin");
+    if (a_begin) (void)parse_anim_time_ms(a_begin->val, a_begin->val_len, &tr.begin_ms);
+
+    const xml_attr_t *a_dur = find_attr(attrs, attr_count, "dur");
+    if (a_dur) {
+        if (STREQ_CI_LIT(a_dur->val, a_dur->val_len, "indefinite")) {
+            tr.dur_ms = 0.0f;
+        } else {
+            (void)parse_anim_time_ms(a_dur->val, a_dur->val_len, &tr.dur_ms);
+        }
+    }
+
+    const xml_attr_t *a_rep = find_attr(attrs, attr_count, "repeatCount");
+    if (a_rep) {
+        if (STREQ_CI_LIT(a_rep->val, a_rep->val_len, "indefinite")) {
+            tr.repeat_indefinite = true;
+        } else {
+            const char *rp = a_rep->val;
+            float rv = 1.0f;
+            if (parse_float_token(&rp, a_rep->val + a_rep->val_len, &rv) && rv >= 0.0f) {
+                tr.repeat_count = rv;
+            }
+        }
+    }
+
+    const xml_attr_t *a_fill = find_attr(attrs, attr_count, "fill");
+    if (a_fill && STREQ_CI_LIT(a_fill->val, a_fill->val_len, "freeze")) {
+        tr.fill_freeze = true;
+    }
+
+    const xml_attr_t *a_add = find_attr(attrs, attr_count, "additive");
+    if (a_add && STREQ_CI_LIT(a_add->val, a_add->val_len, "sum")) {
+        tr.additive_sum = true;
+    }
+
+    const xml_attr_t *a_cm = find_attr(attrs, attr_count, "calcMode");
+    if (a_cm && !is_set_tag) {
+        if (STREQ_CI_LIT(a_cm->val, a_cm->val_len, "discrete")) tr.calc_mode = SVG_ANIM_CALC_DISCRETE;
+        else if (STREQ_CI_LIT(a_cm->val, a_cm->val_len, "spline")) tr.calc_mode = SVG_ANIM_CALC_SPLINE;
+        else if (STREQ_CI_LIT(a_cm->val, a_cm->val_len, "linear")) tr.calc_mode = SVG_ANIM_CALC_LINEAR;
+    }
+
+    /* キーフレーム値パース (values 優先、次に from/to/by) */
+    const xml_attr_t *a_vals = find_attr(attrs, attr_count, "values");
+    const xml_attr_t *a_from = find_attr(attrs, attr_count, "from");
+    const xml_attr_t *a_to   = find_attr(attrs, attr_count, "to");
+    const xml_attr_t *a_by   = find_attr(attrs, attr_count, "by");
+
+    if (is_set_tag) {
+        if (!a_to) return;
+        uint8_t ar = 1u;
+        if (!parse_anim_key_value(a_to->val, a_to->val_len, prop, grads, vb_ref, tr.vals[0], &ar)) return;
+        tr.key_count = 1u;
+        tr.val_arity = ar;
+    } else if (a_vals && a_vals->val_len > 0) {
+        const char *vp = a_vals->val;
+        const char *ve = a_vals->val + a_vals->val_len;
+        uint8_t max_ar = 0u;
+        while (vp < ve && tr.key_count < SVG_ANIM_MAX_KEYS) {
+            const char *semi = (const char *)memchr(vp, ';', (size_t)(ve - vp));
+            const char *seg_end = semi ? semi : ve;
+            uint8_t ar = 0u;
+            if (parse_anim_key_value(vp, (size_t)(seg_end - vp), prop, grads, vb_ref,
+                                     tr.vals[tr.key_count], &ar)) {
+                if (ar > max_ar) max_ar = ar;
+                tr.key_count++;
+            }
+            vp = semi ? (semi + 1) : ve;
+        }
+        if (tr.key_count == 0u) return;
+        tr.val_arity = max_ar;
+    } else {
+        float v0[4] = {0}, v1[4] = {0};
+        uint8_t ar0 = 0u, ar1 = 0u;
+        if (a_from) {
+            if (!parse_anim_key_value(a_from->val, a_from->val_len, prop, grads, vb_ref, v0, &ar0)) return;
+        } else {
+            get_anim_base_value(nd, prop, v0, &ar0);
+        }
+        if (a_to) {
+            if (!parse_anim_key_value(a_to->val, a_to->val_len, prop, grads, vb_ref, v1, &ar1)) return;
+        } else if (a_by) {
+            float dv[4] = {0};
+            if (!parse_anim_key_value(a_by->val, a_by->val_len, prop, grads, vb_ref, dv, &ar1)) return;
+            for (int k = 0; k < 4; ++k) v1[k] = v0[k] + dv[k];
+        } else {
+            return;
+        }
+        memcpy(tr.vals[0], v0, sizeof(v0));
+        memcpy(tr.vals[1], v1, sizeof(v1));
+        tr.key_count = 2u;
+        tr.val_arity = (ar1 > ar0) ? ar1 : ar0;
+    }
+
+    /* keyTimes パース（省略時・個数不一致時は等間隔） */
+    bool has_kt = false;
+    const xml_attr_t *a_kt = find_attr(attrs, attr_count, "keyTimes");
+    if (a_kt && tr.key_count > 1u) {
+        const char *kp = a_kt->val;
+        const char *ke = a_kt->val + a_kt->val_len;
+        uint8_t kc = 0u;
+        while (kp < ke && kc < tr.key_count) {
+            const char *semi = (const char *)memchr(kp, ';', (size_t)(ke - kp));
+            const char *seg_end = semi ? semi : ke;
+            const char *tp = kp;
+            float tv = 0.0f;
+            if (parse_float_token(&tp, seg_end, &tv)) {
+                tr.key_times[kc++] = tv;
+            }
+            kp = semi ? (semi + 1) : ke;
+        }
+        if (kc == tr.key_count) has_kt = true;
+    }
+    if (!has_kt && tr.key_count > 1u) {
+        if (tr.calc_mode == SVG_ANIM_CALC_DISCRETE) {
+            for (uint8_t i = 0; i < tr.key_count; ++i) {
+                tr.key_times[i] = (float)i / (float)tr.key_count;
+            }
+        } else {
+            for (uint8_t i = 0; i < tr.key_count; ++i) {
+                tr.key_times[i] = (float)i / (float)(tr.key_count - 1u);
+            }
+        }
+    }
+
+    /* keySplines パース（calcMode="spline" 時、省略時は線形 0 0 1 1） */
+    for (uint8_t i = 0; i + 1u < tr.key_count; ++i) {
+        tr.splines[i][0] = 0.0f; tr.splines[i][1] = 0.0f;
+        tr.splines[i][2] = 1.0f; tr.splines[i][3] = 1.0f;
+    }
+    const xml_attr_t *a_ks = find_attr(attrs, attr_count, "keySplines");
+    if (a_ks && tr.key_count > 1u) {
+        const char *kp = a_ks->val;
+        const char *ke = a_ks->val + a_ks->val_len;
+        uint8_t sc = 0u;
+        while (kp < ke && sc + 1u < tr.key_count) {
+            const char *semi = (const char *)memchr(kp, ';', (size_t)(ke - kp));
+            const char *seg_end = semi ? semi : ke;
+            const char *tp = kp;
+            float s0, s1, s2, s3;
+            if (parse_float_token(&tp, seg_end, &s0) &&
+                parse_float_token(&tp, seg_end, &s1) &&
+                parse_float_token(&tp, seg_end, &s2) &&
+                parse_float_token(&tp, seg_end, &s3)) {
+                tr.splines[sc][0] = s0; tr.splines[sc][1] = s1;
+                tr.splines[sc][2] = s2; tr.splines[sc][3] = s3;
+                sc++;
+            }
+            kp = semi ? (semi + 1) : ke;
+        }
+    }
+
+    if (prop >= SVG_ANIM_XFORM_TRANSLATE && prop <= SVG_ANIM_ATTR_Y) {
+        nd->has_xform_anim = true;
+    } else {
+        nd->has_style_anim = true;
+    }
+    tl->tracks[tl->track_count++] = tr;
 }
 
 static bool compile_xml_fragment(
@@ -2209,6 +2729,23 @@ static bool compile_xml_fragment(
             continue;
         }
 
+        /* Issue #29: <animate> / <animateTransform> / <set> はスタイル適用前にタイムラインへ抽出 */
+        if (is_anim_tag(tag_start, tag_len)) {
+            if (ctx->anim_timeline) {
+                parse_anim_element(ctx, &stack[sp], grads, tag_start, tag_len,
+                                   attrs, attr_count, *io_vb_w, *io_vb_h);
+            }
+            if (!self_closing && sp + 1 < IR_MAX_PATH_DEPTH) {
+                cur.skip_render = true;
+                stack[++sp] = cur;
+            }
+            continue;
+        }
+
+        bool has_anim_child = (ctx->anim_timeline != NULL && !self_closing && use_depth == 0)
+                              ? element_has_direct_anim_child(p, end)
+                              : false;
+
         for (size_t i = 0; i < attr_count; ++i) {
             if (streq_ci(attrs[i].name, attrs[i].name_len, "style")) {
                 parse_inline_style(&cur, grads, attrs[i].val, attrs[i].val_len);
@@ -2217,11 +2754,18 @@ static bool compile_xml_fragment(
             }
         }
 
-        if (cur.skip_render) {
-            if (!self_closing && sp + 1 < IR_MAX_PATH_DEPTH) {
-                stack[++sp] = cur;
+        bool anim_initially_hidden = false;
+        if (cur.skip_render || cur.hidden) {
+            if (has_anim_child) {
+                anim_initially_hidden = true;
+                cur.skip_render = false;
+                cur.hidden = false;
+            } else if (cur.skip_render) {
+                if (!self_closing && sp + 1 < IR_MAX_PATH_DEPTH) {
+                    stack[++sp] = cur;
+                }
+                continue;
             }
-            continue;
         }
 
         float vb_w = *io_vb_w;
@@ -2277,8 +2821,14 @@ static bool compile_xml_fragment(
         }
 
         bool opened_dynamic_node = false;
-        if (id_attr && id_attr->val_len > 0) {
-            uint16_t nid = register_node_id(ctx, id_attr->val, id_attr->val_len);
+        fmat2d_t anim_parent_xf = cur.xform;
+        if ((id_attr && id_attr->val_len > 0) || has_anim_child) {
+            uint16_t nid = 0u;
+            if (id_attr && id_attr->val_len > 0) {
+                nid = register_node_id(ctx, id_attr->val, id_attr->val_len);
+            } else if (ctx->next_node_id < IR_MAX_NODES) {
+                nid = ctx->next_node_id++;
+            }
             if (nid > 0) {
                 fmat2d_t node_base = fmat_mul(cur.xform, local_xf);
                 ir_matrix2d_t ir_m = fmat_to_ir(node_base);
@@ -2291,9 +2841,30 @@ static bool compile_xml_fragment(
                 cur.xform = fmat_identity();
                 cur.emitted_begin_node = true;
                 opened_dynamic_node = true;
+                if (ctx->anim_timeline) {
+                    float bx = 0.0f, by = 0.0f;
+                    if (STREQ_CI_LIT(tag_start, tag_len, "circle") || STREQ_CI_LIT(tag_start, tag_len, "ellipse")) {
+                        bx = attr_length(attrs, attr_count, "cx", vb_w, 0.0f);
+                        by = attr_length(attrs, attr_count, "cy", vb_h, 0.0f);
+                    } else {
+                        bx = attr_length(attrs, attr_count, "x", vb_w, 0.0f);
+                        by = attr_length(attrs, attr_count, "y", vb_h, 0.0f);
+                    }
+                    float s_scale = fmat_avg_scale(&cur.xform);
+                    if (s_scale < 1e-4f) s_scale = 1.0f;
+                    cur.anim_node_idx = register_anim_node(
+                        ctx->anim_timeline, nid, &anim_parent_xf, &local_xf,
+                        &cur, s_scale, bx, by, !anim_initially_hidden);
+                }
             }
         } else {
             cur.xform = fmat_mul(cur.xform, local_xf);
+        }
+
+        /* 初期非表示だが <animate>/<set> で再表示される要素は初期透明度 0 で幾何だけ出力 */
+        float saved_opacity = cur.opacity;
+        if (anim_initially_hidden) {
+            cur.opacity = 0.0f;
         }
 
         /* Issue #18: <use href="#id" x=".." y=".."/> */
@@ -2487,6 +3058,7 @@ static bool compile_xml_fragment(
             }
         }
 
+        cur.opacity = saved_opacity;
         if (is_shape) {
             if (opened_dynamic_node) {
                 if (!emit_u8(ctx, IR_OP_END_NODE)) return false;
@@ -2522,6 +3094,9 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
     ctx->id_count = 0;
     ctx->glyph_cache_count = 0;
     ctx->last_error = SVG_OK;
+    if (ctx->anim_timeline) {
+        svg_anim_timeline_reset(ctx->anim_timeline);
+    }
 
     /* 1st pass: グラデーション定義 (#3) と <use> 参照先要素 (#18) を事前収集 */
     svg_grad_table_t grads;
@@ -2539,6 +3114,7 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
     stack[0].has_stroke = false;
     stack[0].stroke_width = 1.0f;
     stack[0].opacity = 1.0f;
+    stack[0].anim_node_idx = -1;
     stack[0].fill_opacity = 1.0f;
     stack[0].stroke_opacity = 1.0f;
     stack[0].font_size = 16.0f;

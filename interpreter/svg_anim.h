@@ -1,0 +1,135 @@
+#ifndef ESP32_SVG_ANIM_H
+#define ESP32_SVG_ANIM_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include "ir_spec.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define SVG_ANIM_MAX_NODES   32u
+#define SVG_ANIM_MAX_TRACKS  48u
+#define SVG_ANIM_MAX_KEYS    12u
+
+typedef enum {
+    SVG_ANIM_PROP_NONE = 0,
+    SVG_ANIM_XFORM_TRANSLATE,
+    SVG_ANIM_XFORM_ROTATE,
+    SVG_ANIM_XFORM_SCALE,
+    SVG_ANIM_XFORM_SKEWX,
+    SVG_ANIM_XFORM_SKEWY,
+    SVG_ANIM_ATTR_X,
+    SVG_ANIM_ATTR_Y,
+    SVG_ANIM_ATTR_FILL,
+    SVG_ANIM_ATTR_STROKE,
+    SVG_ANIM_ATTR_STROKE_WIDTH,
+    SVG_ANIM_ATTR_OPACITY,
+    SVG_ANIM_ATTR_FILL_OPACITY,
+    SVG_ANIM_ATTR_STROKE_OPACITY,
+    SVG_ANIM_ATTR_VISIBILITY
+} svg_anim_prop_t;
+
+typedef enum {
+    SVG_ANIM_CALC_LINEAR = 0,
+    SVG_ANIM_CALC_DISCRETE = 1,
+    SVG_ANIM_CALC_SPLINE = 2
+} svg_anim_calc_mode_t;
+
+typedef struct {
+    uint16_t node_id;
+    float    parent_xform[6]; /* a, b, c, d, tx, ty */
+    float    local_xform[6];  /* a, b, c, d, tx, ty */
+    uint32_t base_fill_rgba;  /* 要素本来の色（opacity 乗算前） */
+    uint32_t base_stroke_rgba;/* 要素本来の線色（opacity 乗算前） */
+    float    base_stroke_width;
+    float    base_opacity;
+    float    base_fill_opacity;
+    float    base_stroke_opacity;
+    float    base_pos_x;
+    float    base_pos_y;
+    float    stroke_scale;
+    bool     has_fill;
+    bool     has_stroke;
+    bool     base_visible;
+    bool     has_xform_anim;
+    bool     has_style_anim;
+    /* 差分送出用キャッシュ */
+    bool                    has_emitted_xform;
+    bool                    has_emitted_style;
+    ir_matrix2d_t           last_xform;
+    ir_node_style_payload_t last_style;
+} svg_anim_node_t;
+
+typedef struct {
+    uint16_t             node_idx;
+    svg_anim_prop_t      prop;
+    svg_anim_calc_mode_t calc_mode;
+    bool                 additive_sum;
+    bool                 fill_freeze;
+    bool                 repeat_indefinite;
+    bool                 is_set;
+    float                repeat_count;
+    float                begin_ms;
+    float                dur_ms;
+    uint8_t              key_count;
+    uint8_t              val_arity;
+    float                key_times[SVG_ANIM_MAX_KEYS];
+    float                splines[SVG_ANIM_MAX_KEYS - 1u][4];
+    float                vals[SVG_ANIM_MAX_KEYS][4];
+} svg_anim_track_t;
+
+/**
+ * ゼロヒープ固定長アニメーションタイムライン。
+ * 呼び出し側が静的領域等に確保し、svg_interpreter_set_anim_timeline() で渡す。
+ */
+typedef struct {
+    svg_anim_node_t  nodes[SVG_ANIM_MAX_NODES];
+    size_t           node_count;
+    svg_anim_track_t tracks[SVG_ANIM_MAX_TRACKS];
+    size_t           track_count;
+    uint16_t         packet_seq;
+} svg_anim_timeline_t;
+
+typedef bool (*svg_anim_packet_sink_fn)(const uint8_t *pkt, size_t pkt_len, void *user_arg);
+
+/**
+ * タイムラインを空状態へリセットする。
+ */
+void svg_anim_timeline_reset(svg_anim_timeline_t *tl);
+
+/**
+ * 指定時刻 t_ms における 1 ノード分の変換行列・スタイルを評価する。
+ */
+bool svg_anim_eval_node(
+    const svg_anim_timeline_t *tl,
+    size_t node_idx,
+    float t_ms,
+    ir_matrix2d_t *out_xform,
+    ir_node_style_payload_t *out_style
+);
+
+/**
+ * 時刻 t_ms で全アニメ対象ノードを評価し、前回送出値から変化したノードのみ
+ * IR_PKT_NODE_XFORM / IR_PKT_NODE_STYLE パケットを sink へ送出する。
+ * send_commit が true かつ 1 件以上送出した場合、末尾に IR_PKT_FRAME_COMMIT も送出する。
+ * 戻り値: 送出した総パケット数（引数不正・バッファ不足・sink 失敗時は -1）。
+ */
+int svg_anim_step(
+    svg_anim_timeline_t *tl,
+    float t_ms,
+    bool force_all,
+    bool send_commit,
+    uint8_t *pkt_scratch,
+    size_t pkt_scratch_cap,
+    svg_anim_packet_sink_fn sink,
+    void *user_arg
+);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* ESP32_SVG_ANIM_H */
