@@ -1,0 +1,317 @@
+/*
+ * Property-based / fuzz tests for the transport and renderer protocol layer.
+ * Deterministic PRNG (xorshift32): every failure prints the seed to reproduce.
+ *
+ *   ./test_properties [seed] [scale]
+ *
+ * spec/renderer_protocol.qnt states the protocol invariants; this file checks
+ * the byte-level properties the model abstracts away (COBS, CRC32, header
+ * validation), replays the model's invariants on the real C state, and pins
+ * the counterexamples Quint found in protocol v2 as regressions.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ir_spec.h"
+#include "ir_framing.h"
+#include "interpreter.h"
+#include "renderer.h"
+
+/* Same link flags as test_harness: pass-through wrappers. */
+extern void *__real_malloc(size_t size);
+extern void *__real_calloc(size_t nmemb, size_t size);
+extern void *__real_realloc(void *ptr, size_t size);
+void *__wrap_malloc(size_t size) { return __real_malloc(size); }
+void *__wrap_calloc(size_t n, size_t s) { return __real_calloc(n, s); }
+void *__wrap_realloc(void *p, size_t s) { return __real_realloc(p, s); }
+
+static uint32_t g_rng = 0x2545F491u;
+static uint32_t rnd(void) {
+    g_rng ^= g_rng << 13;
+    g_rng ^= g_rng >> 17;
+    g_rng ^= g_rng << 5;
+    return g_rng;
+}
+
+static int g_failures = 0;
+static unsigned g_scale = 1; /* iteration multiplier (nightly CI runs a larger scale) */
+static int g_section_base = 0;
+static void section_begin(void) { g_section_base = g_failures; }
+static void section_end(const char *name) {
+    printf("%s %s\n", g_failures == g_section_base ? "[PASS]" : "[FAIL]", name);
+}
+
+#define CHECK(cond, ...) do { \
+    if (!(cond)) { g_failures++; fprintf(stderr, "[FAIL] %s:%d: ", __FILE__, __LINE__); \
+                   fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } } while (0)
+
+#define MAX_RAW 2048u
+static uint8_t g_raw[MAX_RAW];
+static uint8_t g_enc[MAX_RAW + MAX_RAW / 254u + 16u];
+static uint8_t g_dec[MAX_RAW + 16u];
+
+static uint8_t g_slot_a[4096];
+static uint8_t g_slot_b[4096];
+static uint8_t g_pkt[4096];
+static uint8_t g_mut[4096];
+static uint16_t g_fb[32 * 32];
+static svg_renderer_ctx_t g_rend;
+
+/* ---------------------------------------------------------------------------
+ * P1. COBS: decode(encode(x)) == x, encoded frame has exactly one 0x00 (the
+ *     delimiter), and the documented output bound is sufficient.
+ * ------------------------------------------------------------------------- */
+static void prop_cobs_roundtrip(void) {
+    static const size_t edge_lens[] = { 1, 2, 253, 254, 255, 256, 507, 508, 509, 510, 1024, MAX_RAW };
+    section_begin();
+    for (unsigned iter = 0; iter < 4000u * g_scale; ++iter) {
+        size_t len = (iter < 12 * 4) ? edge_lens[iter % 12] : 1u + rnd() % MAX_RAW;
+        unsigned zero_pct = (iter % 4 == 0) ? 0u : (iter % 4 == 1) ? 100u : rnd() % 50u;
+        for (size_t i = 0; i < len; ++i) {
+            g_raw[i] = (rnd() % 100u < zero_pct) ? 0u : (uint8_t)(1u + rnd() % 255u);
+        }
+        size_t bound = len + len / 254u + 2u;
+        size_t enc_len = ir_cobs_encode(g_raw, len, g_enc, sizeof(g_enc));
+        CHECK(enc_len > 0 && enc_len <= bound, "cobs encode len=%zu enc=%zu bound=%zu", len, enc_len, bound);
+        if (enc_len == 0) continue;
+        CHECK(g_enc[enc_len - 1] == 0u, "missing delimiter len=%zu", len);
+        for (size_t i = 0; i + 1 < enc_len; ++i) {
+            if (g_enc[i] == 0u) { CHECK(0, "0x00 inside frame len=%zu at %zu", len, i); break; }
+        }
+        CHECK(ir_cobs_encode(g_raw, len, g_enc, bound) == enc_len, "encode fails at documented bound len=%zu", len);
+        size_t dec_len = ir_cobs_decode(g_enc, enc_len, g_dec, sizeof(g_dec));
+        CHECK(dec_len == len && memcmp(g_raw, g_dec, len) == 0, "cobs roundtrip len=%zu zero%%=%u dec=%zu", len, zero_pct, dec_len);
+        dec_len = ir_cobs_decode(g_enc, enc_len - 1, g_dec, sizeof(g_dec));
+        CHECK(dec_len == len && memcmp(g_raw, g_dec, len) == 0, "cobs roundtrip (no delimiter) len=%zu", len);
+    }
+    section_end("P1. COBS round-trip / single delimiter / documented size bound");
+}
+
+/* ---------------------------------------------------------------------------
+ * P2. COBS decoder never writes past out_cap, on arbitrary garbage.
+ * ------------------------------------------------------------------------- */
+static void prop_cobs_decode_bounded(void) {
+    uint8_t out[64 + 8];
+    section_begin();
+    for (unsigned iter = 0; iter < 20000u * g_scale; ++iter) {
+        size_t len = 1u + rnd() % 200u;
+        for (size_t i = 0; i < len; ++i) g_raw[i] = (uint8_t)rnd();
+        size_t cap = rnd() % 64u;
+        memset(out, 0xA5, sizeof(out));
+        size_t n = ir_cobs_decode(g_raw, len, out, cap);
+        CHECK(n <= cap, "decode returned %zu > cap %zu", n, cap);
+        for (size_t i = cap; i < sizeof(out); ++i) {
+            if (out[i] != 0xA5u) { CHECK(0, "decode wrote past cap=%zu at %zu", cap, i); break; }
+        }
+    }
+    section_end("P2. COBS decode never writes past out_cap on garbage input");
+}
+
+/* ---------------------------------------------------------------------------
+ * P3. Every single-bit error anywhere in a packet (header or payload) is
+ *     rejected and leaves the renderer state untouched (axiom 6).
+ *     Regression: before protocol v3 the CRC covered only the payload, so a
+ *     NODE_STYLE with pkt_type 0x03 -> 0x01 was accepted as a 16-byte SCENE_FULL.
+ * ------------------------------------------------------------------------- */
+static bool ctx_equal(const svg_renderer_ctx_t *a, const svg_renderer_ctx_t *b) {
+    return a->active_slot == b->active_slot && a->pending_swap == b->pending_swap &&
+           a->commit_requested == b->commit_requested &&
+           a->ir_slot_len[0] == b->ir_slot_len[0] && a->ir_slot_len[1] == b->ir_slot_len[1] &&
+           memcmp(a->node_tables, b->node_tables, sizeof(a->node_tables)) == 0;
+}
+
+static void check_all_bitflips(const char *name, const uint8_t *pkt, size_t len) {
+    static svg_renderer_ctx_t before;
+    int accepted = 0;
+    for (size_t bit = 0; bit < len * 8u; ++bit) {
+        svg_renderer_init(&g_rend, g_fb, 32, 32);
+        svg_renderer_attach_ir_buffers(&g_rend, g_slot_a, g_slot_b, sizeof(g_slot_a));
+        memcpy(&before, &g_rend, sizeof(before));
+        memcpy(g_mut, pkt, len);
+        g_mut[bit / 8u] ^= (uint8_t)(1u << (bit % 8u));
+        bool ok = svg_renderer_apply_packet(&g_rend, g_mut, len);
+        if (ok || !ctx_equal(&before, &g_rend)) {
+            if (accepted++ == 0) {
+                ir_packet_header_t h; memcpy(&h, g_mut, sizeof(h));
+                fprintf(stderr, "       %s: bit %zu (byte %zu) flip accepted -> pkt_type=0x%02X payload_len=%u\n",
+                        name, bit, bit / 8u, h.pkt_type, (unsigned)h.payload_len);
+            }
+        }
+    }
+    CHECK(accepted == 0, "%s: %d of %zu single-bit corruptions were accepted", name, accepted, len * 8u);
+}
+
+static void prop_single_bit_errors_rejected(void) {
+    ir_matrix2d_t m = { Q16_16_ONE, 0, 0, Q16_16_ONE, 0, 0 };
+    size_t n;
+    section_begin();
+
+    n = svg_interpreter_build_node_xform_packet(g_pkt, sizeof(g_pkt), 1, &m);
+    check_all_bitflips("NODE_XFORM", g_pkt, n);
+
+    n = svg_interpreter_build_node_style_packet(g_pkt, sizeof(g_pkt), 1, IR_STYLE_MASK_FILL, 0xFF0000FFu, 0, 0);
+    check_all_bitflips("NODE_STYLE", g_pkt, n);
+
+    n = svg_interpreter_build_frame_commit_packet(g_pkt, sizeof(g_pkt));
+    check_all_bitflips("FRAME_COMMIT", g_pkt, n);
+
+    uint8_t ir[64];
+    for (size_t i = 0; i < sizeof(ir); ++i) ir[i] = (uint8_t)rnd();
+    n = svg_interpreter_build_scene_packet(g_pkt, sizeof(g_pkt), ir, sizeof(ir));
+    check_all_bitflips("SCENE_FULL", g_pkt, n);
+
+    section_end("P3. Every single-bit error in header+payload rejected without state change");
+}
+
+/* ---------------------------------------------------------------------------
+ * P4. Random packet/render sequences (valid + corrupted), checking the
+ *     invariants of spec/renderer_protocol.qnt on the real C state.
+ *     Scenes are tagged by their first payload byte (rendering them may fail;
+ *     only protocol state is checked). Node overrides carry the id of the scene
+ *     they were addressed to in the matrix ty field.
+ * ------------------------------------------------------------------------- */
+static uint8_t slot_scene(uint8_t s) {
+    return g_rend.ir_slot_len[s] ? g_rend.ir_slots[s][0] : 0u;
+}
+
+static void prop_model_replay(void) {
+    section_begin();
+    for (unsigned run = 0; run < 2000u * g_scale; ++run) {
+        svg_renderer_init(&g_rend, g_fb, 32, 32);
+        svg_renderer_attach_ir_buffers(&g_rend, g_slot_a, g_slot_b, sizeof(g_slot_a));
+        uint8_t sent = 0;
+        bool committed[256] = { true }; /* scene 0 == empty slot */
+        for (int step = 0; step < 30; ++step) {
+            unsigned kind = rnd() % 5u;
+            if (kind == 4) {
+                (void)svg_renderer_render_active(&g_rend, 0);
+            } else {
+                size_t n = 0;
+                bool corrupt = (rnd() % 5u) == 0u;
+                if (kind == 0 && sent < 255) {
+                    uint8_t ir[8] = { (uint8_t)(sent + 1) };
+                    n = svg_interpreter_build_scene_packet(g_pkt, sizeof(g_pkt), ir, sizeof(ir));
+                } else if (kind == 1) {
+                    n = svg_interpreter_build_frame_commit_packet(g_pkt, sizeof(g_pkt));
+                } else {
+                    ir_matrix2d_t m = { Q16_16_ONE, 0, 0, Q16_16_ONE, 0, (q16_16_t)sent };
+                    n = svg_interpreter_build_node_xform_packet(g_pkt, sizeof(g_pkt), (uint16_t)(1u + rnd() % 3u), &m);
+                }
+                if (n == 0) continue;
+                if (corrupt) g_pkt[rnd() % n] ^= (uint8_t)(1u + rnd() % 255u);
+                bool ok = svg_renderer_apply_packet(&g_rend, g_pkt, n);
+                CHECK(ok != corrupt, "corrupt=%d but apply=%d", corrupt, ok);
+                if (ok && kind == 0) sent++;
+                if (ok && kind == 1) committed[sent] = true;
+            }
+
+            uint8_t act = g_rend.active_slot, back = (uint8_t)(1u - act);
+            CHECK(committed[slot_scene(act)], "displayedIsCommitted: shown=%u", slot_scene(act));
+            CHECK(!g_rend.pending_swap || slot_scene(back) == sent, "pendingHoldsLatest: staged=%u sent=%u", slot_scene(back), sent);
+            CHECK(!g_rend.commit_requested || g_rend.pending_swap, "requestedImpliesPending");
+            CHECK(g_rend.pending_swap || slot_scene(act) == sent, "idleShowsLatest: shown=%u sent=%u", slot_scene(act), sent);
+            for (uint8_t s = 0; s < 2; ++s) {
+                const svg_render_node_table_t *t = &g_rend.node_tables[s];
+                for (uint16_t nid = 1; nid <= 3; ++nid) {
+                    CHECK(!t->xform_override[nid] || (uint8_t)t->xforms[nid].ty == slot_scene(s),
+                          "slotOverridesMatch: slot %u node %u addressed to scene %d but slot holds %u",
+                          s, nid, (int)t->xforms[nid].ty, slot_scene(s));
+                }
+            }
+            if (g_failures != g_section_base) {
+                fprintf(stderr, "       (run %u step %d)\n", run, step);
+                goto done;
+            }
+        }
+    }
+done:
+    section_end("P4. Quint invariants hold on C state over random packet/render sequences");
+}
+
+/* ---------------------------------------------------------------------------
+ * P5. Regressions for the counterexamples Quint found in protocol v2.
+ * ------------------------------------------------------------------------- */
+static int g_lock_depth = 0, g_lock_calls = 0;
+static void test_lock(void *arg)   { (void)arg; CHECK(g_lock_depth == 0, "lock re-entered"); g_lock_depth++; g_lock_calls++; }
+static void test_unlock(void *arg) { (void)arg; CHECK(g_lock_depth == 1, "unlock without lock"); g_lock_depth--; }
+
+static bool send_scene(uint8_t tag) {
+    uint8_t ir[8] = { tag };
+    size_t n = svg_interpreter_build_scene_packet(g_pkt, sizeof(g_pkt), ir, sizeof(ir));
+    return svg_renderer_apply_packet(&g_rend, g_pkt, n);
+}
+static bool send_commit(void) {
+    size_t n = svg_interpreter_build_frame_commit_packet(g_pkt, sizeof(g_pkt));
+    return svg_renderer_apply_packet(&g_rend, g_pkt, n);
+}
+static bool send_xform(uint16_t nid, q16_16_t tx) {
+    ir_matrix2d_t m = { Q16_16_ONE, 0, 0, Q16_16_ONE, tx, 0 };
+    size_t n = svg_interpreter_build_node_xform_packet(g_pkt, sizeof(g_pkt), nid, &m);
+    return svg_renderer_apply_packet(&g_rend, g_pkt, n);
+}
+
+static void regress_quint_counterexamples(void) {
+    static uint8_t snapshot[sizeof(g_slot_a)];
+    static svg_render_node_table_t nt_snapshot;
+    section_begin();
+
+    /* noTornRead (v2 trace: renderBegin, SCENE_FULL, COMMIT, SCENE_FULL).
+       Once render_active has picked slot S, no packet sequence may write slot S. */
+    svg_renderer_init(&g_rend, g_fb, 32, 32);
+    svg_renderer_attach_ir_buffers(&g_rend, g_slot_a, g_slot_b, sizeof(g_slot_a));
+    svg_renderer_set_lock(&g_rend, test_lock, test_unlock, NULL);
+    CHECK(send_scene(1) && send_commit(), "setup");
+    (void)svg_renderer_render_active(&g_rend, 0); /* frame-boundary swap: S = scene 1 */
+    uint8_t S = g_rend.active_slot;
+    memcpy(snapshot, g_rend.ir_slots[S], sizeof(snapshot));
+    memcpy(&nt_snapshot, &g_rend.node_tables[S], sizeof(nt_snapshot));
+    /* ...the lock-free render of S is still "in progress" from here on... */
+    CHECK(send_scene(2) && send_commit() && send_scene(3) && send_xform(1, 7), "packets");
+    CHECK(g_rend.active_slot == S, "active slot changed outside render_active");
+    CHECK(memcmp(snapshot, g_rend.ir_slots[S], sizeof(snapshot)) == 0, "slot being rendered was overwritten");
+    CHECK(memcmp(&nt_snapshot, &g_rend.node_tables[S], sizeof(nt_snapshot)) == 0, "override table being rendered was modified");
+    /* Scene 3 superseded the committed scene 2 before display: the COMMIT is cancelled. */
+    CHECK(!g_rend.commit_requested && g_rend.pending_swap, "superseded commit must be cancelled");
+    CHECK(g_lock_depth == 0 && g_lock_calls > 0, "lock hooks unbalanced or unused");
+    svg_renderer_set_lock(&g_rend, NULL, NULL, NULL);
+
+    /* noStaleOverride: node 1 of scene A must not animate node 1 of scene B. */
+    svg_renderer_init(&g_rend, g_fb, 32, 32);
+    svg_renderer_attach_ir_buffers(&g_rend, g_slot_a, g_slot_b, sizeof(g_slot_a));
+    CHECK(send_scene(1) && send_commit(), "setup A");
+    (void)svg_renderer_render_active(&g_rend, 0);
+    CHECK(send_xform(1, 123), "xform A");
+    CHECK(g_rend.node_tables[g_rend.active_slot].xform_override[1], "xform A applied to displayed scene");
+    CHECK(send_scene(2), "scene B");
+    /* XFORM sent before COMMIT is addressed to B and must not touch displayed A. */
+    CHECK(send_xform(2, 456), "xform B");
+    CHECK(!g_rend.node_tables[g_rend.active_slot].xform_override[2], "pre-COMMIT xform leaked into displayed scene");
+    CHECK(send_commit(), "commit B");
+    (void)svg_renderer_render_active(&g_rend, 0);
+    const svg_render_node_table_t *nb = &g_rend.node_tables[g_rend.active_slot];
+    CHECK(!nb->xform_override[1], "stale override from scene A leaked into scene B");
+    CHECK(nb->xform_override[2] && nb->xforms[2].tx == 456, "pre-staged xform for scene B lost");
+
+    section_end("P5. Regressions: torn slot read, stale / pre-COMMIT node override leakage");
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1) g_rng = (uint32_t)strtoul(argv[1], NULL, 0);
+    if (argc > 2) g_scale = (unsigned)strtoul(argv[2], NULL, 0);
+    if (g_rng == 0) g_rng = 0x2545F491u;
+    if (g_scale == 0) g_scale = 1;
+    const uint32_t seed = g_rng;
+    printf("=== Property / fuzz tests (seed=0x%08X scale=%u) ===\n", (unsigned)seed, g_scale);
+    prop_cobs_roundtrip();
+    prop_cobs_decode_bounded();
+    prop_single_bit_errors_rejected();
+    prop_model_replay();
+    regress_quint_counterexamples();
+    if (g_failures) {
+        printf("=== %d PROPERTY FAILURE(S) — reproduce: %s 0x%08X %u ===\n", g_failures, argv[0], (unsigned)seed, g_scale);
+        return 1;
+    }
+    printf("=== ALL PROPERTIES HOLD ===\n");
+    return 0;
+}

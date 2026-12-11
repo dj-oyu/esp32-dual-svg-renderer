@@ -16,7 +16,10 @@ description: StackChan (CoreS3 / ESP32-S3) と Guition (JC4880P443C / ESP32-P4) 
    - 受信側は `0x00` を検出するまでリング/ラインバッファへ蓄積し、`svg_renderer_apply_cobs_frame()` へ渡す。フレーム途中の欠損やノイズは CRC32 不一致で確実に弾かれる。
 2. **A/B ダブルバッファ遷移則 (公理4):**
    - `IR_PKT_SCENE_FULL` は常に裏スロット `1 - active_slot` へ書き込み、`pending_swap = true` を立てる（現在描画中の表スロットは一切変更しない）。
-   - `IR_PKT_FRAME_COMMIT` 受信時のみ `active_slot` を切り替え、次フレーム描画へ反映する。
+   - `IR_PKT_FRAME_COMMIT` は `commit_requested` を立てるだけ。`active_slot` の切替は `svg_renderer_render_active()` 冒頭（ロック下）でのみ行う。描画中のスロットが裏に回って上書きされる競合（v2で Quint が4手の反例を発見）を構造的に排除するため。
+   - 切替前に新しい `SCENE_FULL` が来たら、予約済み COMMIT は取り消す（最新優先のフレームドロップ）。
+   - XFORM/STYLE は「最新シーン」宛て（未表示の新シーンがあれば裏、なければ表）のスロット別上書き表へ入る。COMMIT 前に新シーンのアニメ初期値を先送りしてよい。
+   - 正本は `spec/renderer_protocol.qnt`。遷移則を変えるときはモデルを先に直して `make spec`。
 3. **実機ターゲット統合ガイド:**
    - **送信側 (`StackChan-dazo`, CoreS3 / ESP-IDF v6.0.1):**
      - `components/esp32-dual-svg-renderer` へ本ライブラリを配置。
@@ -28,3 +31,5 @@ description: StackChan (CoreS3 / ESP32-S3) と Guition (JC4880P443C / ESP32-P4) 
 
 ## 検証オラクル
 - `make test` のテスト1（CRC32既知ベクタ `0xCBF43926`、COBS 0x00混在往復、1bit破損拒否）およびテスト2（A/B裏バッファ隔離と `FRAME_COMMIT` 切替）がパスすること。
+- `test_properties` の P3（ヘッダ含む全ビット反転の拒否）・P4（Quint不変条件のC状態への再生）・P5（v2反例の回帰）がパスすること。
+- `make spec` で `safety` が成立し、witness が到達可能（モデルが空虚でない）こと。

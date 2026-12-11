@@ -328,17 +328,32 @@ static void rasterize_stroke(
 /* =========================================================================
  * 公開 API 実装
  * ========================================================================= */
+static void node_table_reset(svg_render_node_table_t *t) {
+    for (size_t i = 0; i < IR_MAX_NODES; ++i) {
+        t->xforms[i] = matrix_identity();
+        t->xform_override[i] = false;
+        t->style_override[i] = false;
+    }
+}
+
+static void ctx_lock(svg_renderer_ctx_t *ctx)   { if (ctx->lock)   ctx->lock(ctx->lock_arg); }
+static void ctx_unlock(svg_renderer_ctx_t *ctx) { if (ctx->unlock) ctx->unlock(ctx->lock_arg); }
+
 void svg_renderer_init(svg_renderer_ctx_t *ctx, uint16_t *fb, uint16_t width, uint16_t height) {
     if (!ctx) return;
     memset(ctx, 0, sizeof(*ctx));
     ctx->framebuffer = fb;
     ctx->width = width;
     ctx->height = height;
-    for (size_t i = 0; i < IR_MAX_NODES; ++i) {
-        ctx->node_xforms[i] = matrix_identity();
-        ctx->node_xform_override[i] = false;
-        ctx->node_style_override[i] = false;
-    }
+    node_table_reset(&ctx->node_tables[0]);
+    node_table_reset(&ctx->node_tables[1]);
+}
+
+void svg_renderer_set_lock(svg_renderer_ctx_t *ctx, svg_renderer_lock_fn lock, svg_renderer_lock_fn unlock, void *arg) {
+    if (!ctx) return;
+    ctx->lock = lock;
+    ctx->unlock = unlock;
+    ctx->lock_arg = arg;
 }
 
 void svg_renderer_attach_ir_buffers(
@@ -355,16 +370,17 @@ void svg_renderer_attach_ir_buffers(
     ctx->ir_slot_len[1] = 0;
     ctx->active_slot = 0;
     ctx->pending_swap = false;
+    ctx->commit_requested = false;
+    node_table_reset(&ctx->node_tables[0]);
+    node_table_reset(&ctx->node_tables[1]);
 }
 
-bool svg_renderer_apply_packet(svg_renderer_ctx_t *ctx, const uint8_t *pkt_buf, size_t pkt_len) {
-    if (!ctx) return false;
-
-    ir_packet_header_t hdr;
-    const uint8_t *payload = NULL;
-    if (!ir_packet_validate(pkt_buf, pkt_len, &hdr, &payload)) {
-        return false;
-    }
+/* spec/renderer_protocol.qnt の sceneFull / nodeUpdate / commit に対応。ロック下で呼ぶ。 */
+static bool apply_validated(svg_renderer_ctx_t *ctx, const ir_packet_header_t *hp, const uint8_t *payload) {
+    const ir_packet_header_t hdr = *hp;
+    /* NODE_* の宛先: 未表示の新シーンがあればそちら（裏）、なければ表 */
+    svg_render_node_table_t *latest =
+        &ctx->node_tables[ctx->pending_swap ? (1u - ctx->active_slot) : ctx->active_slot];
 
     switch (hdr.pkt_type) {
         case IR_PKT_SCENE_FULL: {
@@ -376,7 +392,9 @@ bool svg_renderer_apply_packet(svg_renderer_ctx_t *ctx, const uint8_t *pkt_buf, 
                 memcpy(ctx->ir_slots[back], payload, hdr.payload_len);
             }
             ctx->ir_slot_len[back] = hdr.payload_len;
+            node_table_reset(&ctx->node_tables[back]);
             ctx->pending_swap = true;
+            ctx->commit_requested = false; /* 未適用の COMMIT は新シーンで上書きされた: 最新優先 */
             return true;
         }
         case IR_PKT_NODE_XFORM: {
@@ -384,8 +402,8 @@ bool svg_renderer_apply_packet(svg_renderer_ctx_t *ctx, const uint8_t *pkt_buf, 
             ir_node_xform_payload_t p;
             memcpy(&p, payload, sizeof(p));
             if (p.node_id >= IR_MAX_NODES) return false;
-            ctx->node_xforms[p.node_id] = p.transform;
-            ctx->node_xform_override[p.node_id] = true;
+            latest->xforms[p.node_id] = p.transform;
+            latest->xform_override[p.node_id] = true;
             return true;
         }
         case IR_PKT_NODE_STYLE: {
@@ -393,21 +411,33 @@ bool svg_renderer_apply_packet(svg_renderer_ctx_t *ctx, const uint8_t *pkt_buf, 
             ir_node_style_payload_t p;
             memcpy(&p, payload, sizeof(p));
             if (p.node_id >= IR_MAX_NODES) return false;
-            ctx->node_styles[p.node_id] = p;
-            ctx->node_style_override[p.node_id] = true;
+            latest->styles[p.node_id] = p;
+            latest->style_override[p.node_id] = true;
             return true;
         }
         case IR_PKT_FRAME_COMMIT: {
             if (hdr.payload_len != 0) return false;
-            if (ctx->pending_swap) {
-                ctx->active_slot = (uint8_t)(1u - ctx->active_slot);
-                ctx->pending_swap = false;
-            }
+            /* 切替は render_active 冒頭（フレーム境界）で行う。描画中の表スロットを裏にしない。 */
+            ctx->commit_requested = ctx->pending_swap;
             return true;
         }
         default:
             return false;
     }
+}
+
+bool svg_renderer_apply_packet(svg_renderer_ctx_t *ctx, const uint8_t *pkt_buf, size_t pkt_len) {
+    if (!ctx) return false;
+
+    ir_packet_header_t hdr;
+    const uint8_t *payload = NULL;
+    if (!ir_packet_validate(pkt_buf, pkt_len, &hdr, &payload)) {
+        return false;
+    }
+    ctx_lock(ctx);
+    bool ok = apply_validated(ctx, &hdr, payload);
+    ctx_unlock(ctx);
+    return ok;
 }
 
 bool svg_renderer_apply_cobs_frame(
@@ -428,8 +458,9 @@ typedef struct {
     ir_matrix2d_t xform;
 } node_stack_entry_t;
 
-bool svg_renderer_render_ir(svg_renderer_ctx_t *ctx, const uint8_t *ir_buf, size_t ir_len, uint16_t clear_color) {
-    if (!ctx || !ctx->framebuffer || !ir_buf || ctx->width == 0 || ctx->height == 0) {
+static bool render_ir_with(svg_renderer_ctx_t *ctx, const svg_render_node_table_t *nt,
+                           const uint8_t *ir_buf, size_t ir_len, uint16_t clear_color) {
+    if (!ctx || !nt || !ctx->framebuffer || !ir_buf || ctx->width == 0 || ctx->height == 0) {
         return false;
     }
     if (ir_len > IR_MAX_BUFFER_BYTES) {
@@ -500,8 +531,8 @@ bool svg_renderer_render_ir(svg_renderer_ctx_t *ctx, const uint8_t *ir_buf, size
                 pos += sizeof(ir_matrix2d_t);
 
                 if (nsp + 1 >= IR_MAX_PATH_DEPTH) return false;
-                ir_matrix2d_t local_m = (node_id < IR_MAX_NODES && ctx->node_xform_override[node_id])
-                                        ? ctx->node_xforms[node_id]
+                ir_matrix2d_t local_m = (node_id < IR_MAX_NODES && nt->xform_override[node_id])
+                                        ? nt->xforms[node_id]
                                         : base_xform;
                 node_stack[nsp + 1].node_id = node_id;
                 node_stack[nsp + 1].xform = matrix_mul_q16(&node_stack[nsp].xform, &local_m);
@@ -605,8 +636,8 @@ bool svg_renderer_render_ir(svg_renderer_ctx_t *ctx, const uint8_t *ir_buf, size
                 uint32_t eff_stroke = stroke_rgba;
                 float    eff_sw = stroke_width;
 
-                if (active_node > 0 && active_node < IR_MAX_NODES && ctx->node_style_override[active_node]) {
-                    const ir_node_style_payload_t *ov = &ctx->node_styles[active_node];
+                if (active_node > 0 && active_node < IR_MAX_NODES && nt->style_override[active_node]) {
+                    const ir_node_style_payload_t *ov = &nt->styles[active_node];
                     if (ov->mask & IR_STYLE_MASK_FILL)         eff_fill = ov->fill_rgba;
                     if (ov->mask & IR_STYLE_MASK_STROKE)       eff_stroke = ov->stroke_rgba;
                     if (ov->mask & IR_STYLE_MASK_STROKE_WIDTH) eff_sw = Q16_16_TO_FLOAT(ov->stroke_width);
@@ -630,9 +661,27 @@ bool svg_renderer_render_ir(svg_renderer_ctx_t *ctx, const uint8_t *ir_buf, size
     return true;
 }
 
+bool svg_renderer_render_ir(svg_renderer_ctx_t *ctx, const uint8_t *ir_buf, size_t ir_len, uint16_t clear_color) {
+    if (!ctx) return false;
+    return render_ir_with(ctx, &ctx->node_tables[ctx->active_slot], ir_buf, ir_len, clear_color);
+}
+
 bool svg_renderer_render_active(svg_renderer_ctx_t *ctx, uint16_t clear_color) {
     if (!ctx) return false;
+
+    /* spec/renderer_protocol.qnt renderBegin: ロック下でフレーム境界スワップ＋描画スロット確定 */
+    ctx_lock(ctx);
+    if (ctx->commit_requested) {
+        ctx->active_slot = (uint8_t)(1u - ctx->active_slot);
+        ctx->pending_swap = false;
+        ctx->commit_requested = false;
+    }
     uint8_t slot = ctx->active_slot;
-    if (!ctx->ir_slots[slot] || ctx->ir_slot_len[slot] == 0) return false;
-    return svg_renderer_render_ir(ctx, ctx->ir_slots[slot], ctx->ir_slot_len[slot], clear_color);
+    const uint8_t *buf = ctx->ir_slots[slot];
+    size_t len = ctx->ir_slot_len[slot];
+    ctx_unlock(ctx);
+
+    /* ロックなし描画: 以後 SCENE_FULL が書くのは裏 (= 1 - slot) のみ、active_slot を変えるのは本関数のみ */
+    if (!buf || len == 0) return false;
+    return render_ir_with(ctx, &ctx->node_tables[slot], buf, len, clear_color);
 }

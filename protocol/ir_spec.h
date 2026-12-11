@@ -16,7 +16,8 @@ extern "C" {
  */
 
 #define IR_MAGIC            0x53564732u /* "SVG2" */
-#define IR_PROTOCOL_VERSION 2u
+/* v3: crc32 はヘッダ（crc32 欄を 0 とみなす）＋ペイロード全体を保護する */
+#define IR_PROTOCOL_VERSION 3u
 
 /* ハードウェアメモリ予算の境界定数 */
 #define IR_MAX_BUFFER_BYTES (64u * 1024u)
@@ -77,7 +78,7 @@ typedef struct __attribute__((packed)) {
     uint8_t  pkt_type;
     uint16_t flags;
     uint32_t payload_len;
-    uint32_t crc32;
+    uint32_t crc32;       /* IEEE CRC32 over (header with crc32 = 0) || payload */
 } ir_packet_header_t;
 
 /* 動的ノード変形パケットペイロード (28 bytes) */
