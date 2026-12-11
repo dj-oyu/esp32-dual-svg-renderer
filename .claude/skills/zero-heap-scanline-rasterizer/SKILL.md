@@ -1,0 +1,29 @@
+---
+name: zero-heap-scanline-rasterizer
+description: ゼロヒープ・省スタック(<1KB)制約下でバイナリIRをDe Casteljau分割・Non-Zero/Even-Oddスキャンライン充填・RGB565アルファ合成・ストローク描画するRenderer専門スキル。
+---
+
+# Zero-Heap Scanline Rasterizer (Renderer 専門ドメインスキル)
+
+## 責務分界点 (Boundary)
+- **Input:** 検証済みバイナリIRバッファ、`svg_renderer_ctx_t`（事前確保済み）、RGB565フレームバッファ `(width, height)`。
+- **Output:** RGB565 ピクセル配列への直接描画（`guition-jc4880p443c` の `panel_ui_show(uint16_t *pixels)` へそのまま渡せる形式）。
+- **触れてはいけない領域:** XML文字列、動的メモリ確保 (`malloc`/`calloc`/`realloc`)、通信ドライバ。
+
+## 圧縮ドメイン知識と不変条件
+1. **ゼロヒープ & 省スタック強制 (公理4):**
+   - `edges[SVG_RENDER_MAX_EDGES]`・`crossings[SVG_RENDER_MAX_CROSSINGS]`・`stroke_segs[SVG_RENDER_MAX_SEGMENTS]` はすべて `svg_renderer_ctx_t` 内に配置し、描画関数のスタック使用量を 1KB 未満に保つ（FreeRTOS タスクスタック 8KB 上限を余裕で満たす）。
+2. **Q16.16 行列積・点変換の64bit中間演算:**
+   - `(int64_t)m->a * qx` のように必ず `int64_t` 経由で乗算してから `>> 16` シフトする（32bit 乗算オーバーフロー禁止）。
+3. **非再帰 De Casteljau 三次ベジェフラット化:**
+   - 固定長スタック（深さ上限 8、エントリ数 16）でスクリーン空間の平坦度 `d^2 <= 0.25 * len_sq`（約0.5px誤差）まで分割する。
+4. **半開区間スキャンライン交差 (`[y0, y1)`):**
+   - ピクセル中心 `sy = y + 0.5f` に対し、`sy >= e->y0 && sy < e->y1` の半開区間で交差判定することで、多角形頂点での二重カウント（水平スジ抜けバグ）を構造的に排除する。
+   - 水平エッジ (`|y1 - y0| < 1e-5f`) はエッジテーブルへ登録しない。
+5. **解像度非依存 `viewBox` フィット (公理5):**
+   - `scale = min(W / vw, H / vh)`、`off_x = (W - vw * scale) * 0.5 - vx * scale` を全頂点と `stroke_width` に適用する。
+6. **RGB565 アルファ合成の高速パス:**
+   - `alpha == 0` はスキップ、`alpha == 255` はブレンド演算をバイパスして直書き、`1..254` のみ RGB565↔RGB888 ブレンドを実行する。
+
+## 検証オラクル
+- `make test` が `-Wl,--wrap=malloc/calloc/realloc` 下でアボートせず、全5スイートおよび異常IR途中切断ファズテストを通過すること。

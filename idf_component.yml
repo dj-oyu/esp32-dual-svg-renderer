@@ -1,0 +1,22 @@
+version: "0.1.0"
+description: "Zero-heap dual-node SVG renderer for ESP32 (Interpreter: SVG -> binary IR, Renderer: IR -> RGB565 scanline)"
+url: "https://github.com/dj-oyu/esp32-dual-svg-renderer"
+repository: "https://github.com/dj-oyu/esp32-dual-svg-renderer.git"
+license: "MIT"
+tags:
+  - svg
+  - graphics
+  - renderer
+  - rgb565
+  - display
+dependencies:
+  idf: ">=5.5"
+files:
+  exclude:
+    - ".claude/**/*"
+    - ".github/**/*"
+    - "tests/**/*"
+    - "build/**/*"
+    - "AGENTS.md"
+    - "CLAUDE.md"
+    - "Makefile"

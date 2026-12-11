@@ -1,0 +1,638 @@
+#include "renderer.h"
+#include <string.h>
+#include <math.h>
+
+/* =========================================================================
+ * 色変換・RGB565 アルファブレンディング
+ * ========================================================================= */
+static uint16_t rgba8888_to_rgb565(uint32_t rgba) {
+    uint8_t r = (uint8_t)((rgba >> 24) & 0xFFu);
+    uint8_t g = (uint8_t)((rgba >> 16) & 0xFFu);
+    uint8_t b = (uint8_t)((rgba >> 8)  & 0xFFu);
+    return (uint16_t)(((uint16_t)(r & 0xF8u) << 8) |
+                      ((uint16_t)(g & 0xFCu) << 3) |
+                      ((uint16_t)(b >> 3)));
+}
+
+static uint16_t blend_rgb565(uint16_t dst, uint32_t src_rgba) {
+    uint32_t sa = src_rgba & 0xFFu;
+    if (sa == 0u) return dst;
+    if (sa == 255u) return rgba8888_to_rgb565(src_rgba);
+
+    uint32_t sr = (src_rgba >> 24) & 0xFFu;
+    uint32_t sg = (src_rgba >> 16) & 0xFFu;
+    uint32_t sb = (src_rgba >> 8)  & 0xFFu;
+
+    uint32_t dr = ((uint32_t)(dst >> 11) & 0x1Fu) * 255u / 31u;
+    uint32_t dg = ((uint32_t)(dst >> 5)  & 0x3Fu) * 255u / 63u;
+    uint32_t db = ((uint32_t)(dst)       & 0x1Fu) * 255u / 31u;
+
+    uint32_t inv_a = 255u - sa;
+    uint32_t or_ = (sr * sa + dr * inv_a + 127u) / 255u;
+    uint32_t og  = (sg * sa + dg * inv_a + 127u) / 255u;
+    uint32_t ob  = (sb * sa + db * inv_a + 127u) / 255u;
+
+    return (uint16_t)(((or_ & 0xF8u) << 8) | ((og & 0xFCu) << 3) | (ob >> 3));
+}
+
+/* =========================================================================
+ * 行列・座標変換 (Q16.16 -> スクリーン float 座標)
+ * ========================================================================= */
+static ir_matrix2d_t matrix_identity(void) {
+    ir_matrix2d_t m = { Q16_16_ONE, 0, 0, Q16_16_ONE, 0, 0 };
+    return m;
+}
+
+static ir_matrix2d_t matrix_mul_q16(const ir_matrix2d_t *m1, const ir_matrix2d_t *m2) {
+    ir_matrix2d_t r;
+    r.a  = (q16_16_t)(((int64_t)m1->a * m2->a  + (int64_t)m1->c * m2->b)  >> 16);
+    r.b  = (q16_16_t)(((int64_t)m1->b * m2->a  + (int64_t)m1->d * m2->b)  >> 16);
+    r.c  = (q16_16_t)(((int64_t)m1->a * m2->c  + (int64_t)m1->c * m2->d)  >> 16);
+    r.d  = (q16_16_t)(((int64_t)m1->b * m2->c  + (int64_t)m1->d * m2->d)  >> 16);
+    r.tx = (q16_16_t)((((int64_t)m1->a * m2->tx + (int64_t)m1->c * m2->ty) >> 16) + m1->tx);
+    r.ty = (q16_16_t)((((int64_t)m1->b * m2->tx + (int64_t)m1->d * m2->ty) >> 16) + m1->ty);
+    return r;
+}
+
+typedef struct {
+    float scale;
+    float off_x;
+    float off_y;
+} viewport_xform_t;
+
+static void transform_to_screen(
+    const ir_matrix2d_t *m,
+    const viewport_xform_t *vp,
+    q16_16_t qx,
+    q16_16_t qy,
+    float *out_x,
+    float *out_y
+) {
+    /* 64-bit 中間演算で Q16.16 オーバーフローを防止 */
+    int64_t nx = (((int64_t)m->a * (int64_t)qx + (int64_t)m->c * (int64_t)qy) >> 16) + (int64_t)m->tx;
+    int64_t ny = (((int64_t)m->b * (int64_t)qx + (int64_t)m->d * (int64_t)qy) >> 16) + (int64_t)m->ty;
+    float sx = (float)nx * (1.0f / 65536.0f);
+    float sy = (float)ny * (1.0f / 65536.0f);
+    *out_x = sx * vp->scale + vp->off_x;
+    *out_y = sy * vp->scale + vp->off_y;
+}
+
+/* =========================================================================
+ * パスエッジ収集 & 適応的 De Casteljau 三次ベジェフラット化 (ゼロヒープ)
+ * ========================================================================= */
+typedef struct {
+    svg_renderer_ctx_t *ctx;
+    size_t edge_count;
+    size_t seg_count;
+    float  min_y;
+    float  max_y;
+} path_builder_t;
+
+static void pb_reset(path_builder_t *pb, svg_renderer_ctx_t *ctx) {
+    pb->ctx = ctx;
+    pb->edge_count = 0;
+    pb->seg_count = 0;
+    pb->min_y = 1e9f;
+    pb->max_y = -1e9f;
+}
+
+static void pb_add_segment(path_builder_t *pb, float x0, float y0, float x1, float y1, bool for_stroke) {
+    if (for_stroke && pb->seg_count < SVG_RENDER_MAX_SEGMENTS) {
+        svg_render_seg_t *s = &pb->ctx->stroke_segs[pb->seg_count++];
+        s->x0 = x0; s->y0 = y0; s->x1 = x1; s->y1 = y1;
+    }
+
+    /* 水平エッジはスキャンライン交差に寄与しないためスキップ */
+    if (fabsf(y1 - y0) < 1e-5f) return;
+    if (pb->edge_count >= SVG_RENDER_MAX_EDGES) return;
+
+    svg_render_edge_t *e = &pb->ctx->edges[pb->edge_count++];
+    if (y0 < y1) {
+        e->x0 = x0; e->y0 = y0; e->x1 = x1; e->y1 = y1; e->dir = 1;
+    } else {
+        e->x0 = x1; e->y0 = y1; e->x1 = x0; e->y1 = y0; e->dir = -1;
+    }
+    if (e->y0 < pb->min_y) pb->min_y = e->y0;
+    if (e->y1 > pb->max_y) pb->max_y = e->y1;
+}
+
+typedef struct {
+    float x0, y0, x1, y1, x2, y2, x3, y3;
+    uint8_t depth;
+} cubic_stack_item_t;
+
+static void pb_flatten_cubic(
+    path_builder_t *pb,
+    float x0, float y0,
+    float x1, float y1,
+    float x2, float y2,
+    float x3, float y3,
+    bool for_stroke
+) {
+    /* 固定長スタックで再帰ゼロ・ヒープゼロの De Casteljau 分割 */
+    cubic_stack_item_t stk[16];
+    int sp = 0;
+    stk[0].x0 = x0; stk[0].y0 = y0;
+    stk[0].x1 = x1; stk[0].y1 = y1;
+    stk[0].x2 = x2; stk[0].y2 = y2;
+    stk[0].x3 = x3; stk[0].y3 = y3;
+    stk[0].depth = 0;
+    sp = 1;
+
+    const float tol_sq = 0.25f; /* 0.5px 平坦許容誤差の二乗 */
+
+    while (sp > 0) {
+        cubic_stack_item_t c = stk[--sp];
+        float dx = c.x3 - c.x0;
+        float dy = c.y3 - c.y0;
+        float d2 = fabsf((c.x1 - c.x3) * dy - (c.y1 - c.y3) * dx);
+        float d3 = fabsf((c.x2 - c.x3) * dy - (c.y2 - c.y3) * dx);
+        float len_sq = dx * dx + dy * dy;
+
+        bool flat = false;
+        if (len_sq < 1e-6f) {
+            float m1 = (c.x1 - c.x0) * (c.x1 - c.x0) + (c.y1 - c.y0) * (c.y1 - c.y0);
+            float m2 = (c.x2 - c.x0) * (c.x2 - c.x0) + (c.y2 - c.y0) * (c.y2 - c.y0);
+            flat = (m1 <= tol_sq && m2 <= tol_sq);
+        } else {
+            float d = d2 + d3;
+            flat = (d * d <= tol_sq * len_sq);
+        }
+
+        if (flat || c.depth >= 8 || sp + 2 > 16) {
+            pb_add_segment(pb, c.x0, c.y0, c.x3, c.y3, for_stroke);
+        } else {
+            float x01 = 0.5f * (c.x0 + c.x1), y01 = 0.5f * (c.y0 + c.y1);
+            float x12 = 0.5f * (c.x1 + c.x2), y12 = 0.5f * (c.y1 + c.y2);
+            float x23 = 0.5f * (c.x2 + c.x3), y23 = 0.5f * (c.y2 + c.y3);
+            float x012 = 0.5f * (x01 + x12),  y012 = 0.5f * (y01 + y12);
+            float x123 = 0.5f * (x12 + x23),  y123 = 0.5f * (y12 + y23);
+            float x0123 = 0.5f * (x012 + x123), y0123 = 0.5f * (y012 + y123);
+
+            /* 右半分を先に積むと左半分から順に処理される */
+            stk[sp].x0 = x0123; stk[sp].y0 = y0123;
+            stk[sp].x1 = x123;  stk[sp].y1 = y123;
+            stk[sp].x2 = x23;   stk[sp].y2 = y23;
+            stk[sp].x3 = c.x3;  stk[sp].y3 = c.y3;
+            stk[sp].depth = (uint8_t)(c.depth + 1);
+            sp++;
+
+            stk[sp].x0 = c.x0;  stk[sp].y0 = c.y0;
+            stk[sp].x1 = x01;   stk[sp].y1 = y01;
+            stk[sp].x2 = x012;  stk[sp].y2 = y012;
+            stk[sp].x3 = x0123; stk[sp].y3 = y0123;
+            stk[sp].depth = (uint8_t)(c.depth + 1);
+            sp++;
+        }
+    }
+}
+
+/* =========================================================================
+ * スキャンラインポリゴン充填 (Non-Zero / Even-Odd + RGB565 アルファブレンド)
+ * ========================================================================= */
+static void rasterize_fill(
+    path_builder_t *pb,
+    uint32_t fill_rgba,
+    uint8_t fill_rule
+) {
+    svg_renderer_ctx_t *ctx = pb->ctx;
+    if ((fill_rgba & 0xFFu) == 0u || pb->edge_count < 2) return;
+
+    int32_t y_start = (int32_t)floorf(pb->min_y);
+    int32_t y_end   = (int32_t)ceilf(pb->max_y);
+    if (y_start < 0) y_start = 0;
+    if (y_end >= (int32_t)ctx->height) y_end = (int32_t)ctx->height - 1;
+    if (y_start > y_end) return;
+
+    bool opaque = ((fill_rgba & 0xFFu) == 255u);
+    uint16_t solid565 = rgba8888_to_rgb565(fill_rgba);
+
+    for (int32_t y = y_start; y <= y_end; ++y) {
+        float sy = (float)y + 0.5f;
+        size_t n_cross = 0;
+
+        for (size_t i = 0; i < pb->edge_count; ++i) {
+            const svg_render_edge_t *e = &ctx->edges[i];
+            /* 半開区間 [y0, y1) で頂点二重カウントを防止 */
+            if (sy >= e->y0 && sy < e->y1) {
+                if (n_cross < SVG_RENDER_MAX_CROSSINGS) {
+                    float t = (sy - e->y0) / (e->y1 - e->y0);
+                    ctx->crossings[n_cross].x = e->x0 + t * (e->x1 - e->x0);
+                    ctx->crossings[n_cross].dir = e->dir;
+                    n_cross++;
+                }
+            }
+        }
+        if (n_cross < 2) continue;
+
+        /* 挿入ソート (ゼロヒープ、少数交点で高速) */
+        for (size_t i = 1; i < n_cross; ++i) {
+            svg_render_crossing_t key = ctx->crossings[i];
+            size_t j = i;
+            while (j > 0 && ctx->crossings[j - 1].x > key.x) {
+                ctx->crossings[j] = ctx->crossings[j - 1];
+                j--;
+            }
+            ctx->crossings[j] = key;
+        }
+
+        uint16_t *row = ctx->framebuffer + (size_t)y * (size_t)ctx->width;
+        int32_t winding = 0;
+        for (size_t i = 0; i + 1 < n_cross; ++i) {
+            winding += (int32_t)ctx->crossings[i].dir;
+            bool inside = (fill_rule == IR_FILL_EVENODD) ? (((i + 1) & 1u) != 0u) : (winding != 0);
+            if (!inside) continue;
+
+            int32_t x0 = (int32_t)ceilf(ctx->crossings[i].x - 0.5f);
+            int32_t x1 = (int32_t)floorf(ctx->crossings[i + 1].x - 0.5f);
+            if (x0 < 0) x0 = 0;
+            if (x1 >= (int32_t)ctx->width) x1 = (int32_t)ctx->width - 1;
+            if (x0 > x1) continue;
+
+            if (opaque) {
+                for (int32_t x = x0; x <= x1; ++x) {
+                    row[x] = solid565;
+                }
+            } else {
+                for (int32_t x = x0; x <= x1; ++x) {
+                    row[x] = blend_rgb565(row[x], fill_rgba);
+                }
+            }
+        }
+    }
+}
+
+/* =========================================================================
+ * ストロークラスタライザ (カプセル距離判定による滑らかな線幅描画)
+ * ========================================================================= */
+static void rasterize_stroke(
+    path_builder_t *pb,
+    uint32_t stroke_rgba,
+    float stroke_width_px
+) {
+    svg_renderer_ctx_t *ctx = pb->ctx;
+    if ((stroke_rgba & 0xFFu) == 0u || stroke_width_px <= 0.0f || pb->seg_count == 0) return;
+
+    float half_w = stroke_width_px * 0.5f;
+    if (half_w < 0.5f) half_w = 0.5f;
+    float half_w_sq = half_w * half_w;
+
+    bool opaque = ((stroke_rgba & 0xFFu) == 255u);
+    uint16_t solid565 = rgba8888_to_rgb565(stroke_rgba);
+
+    for (size_t i = 0; i < pb->seg_count; ++i) {
+        const svg_render_seg_t *s = &ctx->stroke_segs[i];
+        float min_x_f = (s->x0 < s->x1 ? s->x0 : s->x1) - half_w;
+        float max_x_f = (s->x0 > s->x1 ? s->x0 : s->x1) + half_w;
+        float min_y_f = (s->y0 < s->y1 ? s->y0 : s->y1) - half_w;
+        float max_y_f = (s->y0 > s->y1 ? s->y0 : s->y1) + half_w;
+
+        int32_t x0 = (int32_t)floorf(min_x_f);
+        int32_t x1 = (int32_t)ceilf(max_x_f);
+        int32_t y0 = (int32_t)floorf(min_y_f);
+        int32_t y1 = (int32_t)ceilf(max_y_f);
+
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 >= (int32_t)ctx->width)  x1 = (int32_t)ctx->width - 1;
+        if (y1 >= (int32_t)ctx->height) y1 = (int32_t)ctx->height - 1;
+        if (x0 > x1 || y0 > y1) continue;
+
+        float dx = s->x1 - s->x0;
+        float dy = s->y1 - s->y0;
+        float len_sq = dx * dx + dy * dy;
+
+        for (int32_t y = y0; y <= y1; ++y) {
+            float py = (float)y + 0.5f;
+            uint16_t *row = ctx->framebuffer + (size_t)y * (size_t)ctx->width;
+            for (int32_t x = x0; x <= x1; ++x) {
+                float px = (float)x + 0.5f;
+                float vx = px - s->x0;
+                float vy = py - s->y0;
+                float t = 0.0f;
+                if (len_sq > 1e-6f) {
+                    t = (vx * dx + vy * dy) / len_sq;
+                    if (t < 0.0f) t = 0.0f;
+                    else if (t > 1.0f) t = 1.0f;
+                }
+                float cx = s->x0 + t * dx - px;
+                float cy = s->y0 + t * dy - py;
+                if (cx * cx + cy * cy <= half_w_sq) {
+                    row[x] = opaque ? solid565 : blend_rgb565(row[x], stroke_rgba);
+                }
+            }
+        }
+    }
+}
+
+/* =========================================================================
+ * 公開 API 実装
+ * ========================================================================= */
+void svg_renderer_init(svg_renderer_ctx_t *ctx, uint16_t *fb, uint16_t width, uint16_t height) {
+    if (!ctx) return;
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->framebuffer = fb;
+    ctx->width = width;
+    ctx->height = height;
+    for (size_t i = 0; i < IR_MAX_NODES; ++i) {
+        ctx->node_xforms[i] = matrix_identity();
+        ctx->node_xform_override[i] = false;
+        ctx->node_style_override[i] = false;
+    }
+}
+
+void svg_renderer_attach_ir_buffers(
+    svg_renderer_ctx_t *ctx,
+    uint8_t *buf_a,
+    uint8_t *buf_b,
+    size_t buf_cap
+) {
+    if (!ctx) return;
+    ctx->ir_slots[0] = buf_a;
+    ctx->ir_slots[1] = buf_b;
+    ctx->ir_slot_cap = buf_cap;
+    ctx->ir_slot_len[0] = 0;
+    ctx->ir_slot_len[1] = 0;
+    ctx->active_slot = 0;
+    ctx->pending_swap = false;
+}
+
+bool svg_renderer_apply_packet(svg_renderer_ctx_t *ctx, const uint8_t *pkt_buf, size_t pkt_len) {
+    if (!ctx) return false;
+
+    ir_packet_header_t hdr;
+    const uint8_t *payload = NULL;
+    if (!ir_packet_validate(pkt_buf, pkt_len, &hdr, &payload)) {
+        return false;
+    }
+
+    switch (hdr.pkt_type) {
+        case IR_PKT_SCENE_FULL: {
+            uint8_t back = (uint8_t)(1u - ctx->active_slot);
+            if (!ctx->ir_slots[back] || hdr.payload_len > ctx->ir_slot_cap) {
+                return false;
+            }
+            if (hdr.payload_len > 0) {
+                memcpy(ctx->ir_slots[back], payload, hdr.payload_len);
+            }
+            ctx->ir_slot_len[back] = hdr.payload_len;
+            ctx->pending_swap = true;
+            return true;
+        }
+        case IR_PKT_NODE_XFORM: {
+            if (hdr.payload_len != sizeof(ir_node_xform_payload_t)) return false;
+            ir_node_xform_payload_t p;
+            memcpy(&p, payload, sizeof(p));
+            if (p.node_id >= IR_MAX_NODES) return false;
+            ctx->node_xforms[p.node_id] = p.transform;
+            ctx->node_xform_override[p.node_id] = true;
+            return true;
+        }
+        case IR_PKT_NODE_STYLE: {
+            if (hdr.payload_len != sizeof(ir_node_style_payload_t)) return false;
+            ir_node_style_payload_t p;
+            memcpy(&p, payload, sizeof(p));
+            if (p.node_id >= IR_MAX_NODES) return false;
+            ctx->node_styles[p.node_id] = p;
+            ctx->node_style_override[p.node_id] = true;
+            return true;
+        }
+        case IR_PKT_FRAME_COMMIT: {
+            if (hdr.payload_len != 0) return false;
+            if (ctx->pending_swap) {
+                ctx->active_slot = (uint8_t)(1u - ctx->active_slot);
+                ctx->pending_swap = false;
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+bool svg_renderer_apply_cobs_frame(
+    svg_renderer_ctx_t *ctx,
+    const uint8_t *cobs_buf,
+    size_t cobs_len,
+    uint8_t *scratch_pkt_buf,
+    size_t scratch_cap
+) {
+    if (!ctx || !cobs_buf || !scratch_pkt_buf) return false;
+    size_t dec_len = ir_cobs_decode(cobs_buf, cobs_len, scratch_pkt_buf, scratch_cap);
+    if (dec_len == 0) return false;
+    return svg_renderer_apply_packet(ctx, scratch_pkt_buf, dec_len);
+}
+
+typedef struct {
+    uint16_t      node_id;
+    ir_matrix2d_t xform;
+} node_stack_entry_t;
+
+bool svg_renderer_render_ir(svg_renderer_ctx_t *ctx, const uint8_t *ir_buf, size_t ir_len, uint16_t clear_color) {
+    if (!ctx || !ctx->framebuffer || !ir_buf || ctx->width == 0 || ctx->height == 0) {
+        return false;
+    }
+    if (ir_len > IR_MAX_BUFFER_BYTES) {
+        return false;
+    }
+
+    /* フレームバッファクリア */
+    size_t total_pixels = (size_t)ctx->width * (size_t)ctx->height;
+    for (size_t i = 0; i < total_pixels; ++i) {
+        ctx->framebuffer[i] = clear_color;
+    }
+
+    viewport_xform_t vp = { 1.0f, 0.0f, 0.0f };
+
+    node_stack_entry_t node_stack[IR_MAX_PATH_DEPTH];
+    size_t nsp = 0;
+    node_stack[0].node_id = 0;
+    node_stack[0].xform = matrix_identity();
+
+    uint32_t fill_rgba = 0xFFFFFFFFu;
+    uint8_t  fill_rule = IR_FILL_NONZERO;
+    uint32_t stroke_rgba = 0u;
+    float    stroke_width = 0.0f;
+
+    path_builder_t pb;
+    pb_reset(&pb, ctx);
+
+    float cur_x = 0.0f, cur_y = 0.0f;
+    float start_x = 0.0f, start_y = 0.0f;
+    bool  has_subpath = false;
+    bool  subpath_closed = false;
+
+    size_t pos = 0;
+    while (pos < ir_len) {
+        uint8_t op = ir_buf[pos++];
+        const ir_matrix2d_t *active_xform = &node_stack[nsp].xform;
+        uint16_t active_node = node_stack[nsp].node_id;
+
+        switch (op) {
+            case IR_OP_SET_VIEWBOX: {
+                if (pos + sizeof(q16_16_t) * 4 > ir_len) return false;
+                q16_16_t qvx, qvy, qvw, qvh;
+                memcpy(&qvx, ir_buf + pos, 4); pos += 4;
+                memcpy(&qvy, ir_buf + pos, 4); pos += 4;
+                memcpy(&qvw, ir_buf + pos, 4); pos += 4;
+                memcpy(&qvh, ir_buf + pos, 4); pos += 4;
+                float vx = Q16_16_TO_FLOAT(qvx);
+                float vy = Q16_16_TO_FLOAT(qvy);
+                float vw = Q16_16_TO_FLOAT(qvw);
+                float vh = Q16_16_TO_FLOAT(qvh);
+                if (vw > 1e-4f && vh > 1e-4f) {
+                    float sx = (float)ctx->width / vw;
+                    float sy = (float)ctx->height / vh;
+                    float s = (sx < sy) ? sx : sy;
+                    vp.scale = s;
+                    vp.off_x = ((float)ctx->width  - vw * s) * 0.5f - vx * s;
+                    vp.off_y = ((float)ctx->height - vh * s) * 0.5f - vy * s;
+                }
+                break;
+            }
+            case IR_OP_BEGIN_NODE: {
+                if (pos + sizeof(uint16_t) + sizeof(ir_matrix2d_t) > ir_len) return false;
+                uint16_t node_id;
+                ir_matrix2d_t base_xform;
+                memcpy(&node_id, ir_buf + pos, sizeof(uint16_t));
+                pos += sizeof(uint16_t);
+                memcpy(&base_xform, ir_buf + pos, sizeof(ir_matrix2d_t));
+                pos += sizeof(ir_matrix2d_t);
+
+                if (nsp + 1 >= IR_MAX_PATH_DEPTH) return false;
+                ir_matrix2d_t local_m = (node_id < IR_MAX_NODES && ctx->node_xform_override[node_id])
+                                        ? ctx->node_xforms[node_id]
+                                        : base_xform;
+                node_stack[nsp + 1].node_id = node_id;
+                node_stack[nsp + 1].xform = matrix_mul_q16(&node_stack[nsp].xform, &local_m);
+                nsp++;
+                break;
+            }
+            case IR_OP_END_NODE: {
+                if (nsp > 0) nsp--;
+                break;
+            }
+            case IR_OP_SET_FILL: {
+                if (pos + sizeof(uint32_t) + sizeof(uint8_t) > ir_len) return false;
+                memcpy(&fill_rgba, ir_buf + pos, sizeof(uint32_t));
+                pos += sizeof(uint32_t);
+                fill_rule = ir_buf[pos++];
+                break;
+            }
+            case IR_OP_SET_STROKE: {
+                if (pos + sizeof(uint32_t) + sizeof(q16_16_t) > ir_len) return false;
+                q16_16_t qw;
+                memcpy(&stroke_rgba, ir_buf + pos, sizeof(uint32_t));
+                pos += sizeof(uint32_t);
+                memcpy(&qw, ir_buf + pos, sizeof(q16_16_t));
+                pos += sizeof(q16_16_t);
+                stroke_width = Q16_16_TO_FLOAT(qw);
+                break;
+            }
+            case IR_OP_MOVE_TO: {
+                if (pos + sizeof(q16_16_t) * 2 > ir_len) return false;
+                q16_16_t qx, qy;
+                memcpy(&qx, ir_buf + pos, 4); pos += 4;
+                memcpy(&qy, ir_buf + pos, 4); pos += 4;
+                /* 前の開いたサブパスがあれば充填用に暗黙クローズ */
+                if (has_subpath && !subpath_closed) {
+                    pb_add_segment(&pb, cur_x, cur_y, start_x, start_y, false);
+                }
+                transform_to_screen(active_xform, &vp, qx, qy, &cur_x, &cur_y);
+                start_x = cur_x;
+                start_y = cur_y;
+                has_subpath = true;
+                subpath_closed = false;
+                break;
+            }
+            case IR_OP_LINE_TO: {
+                if (pos + sizeof(q16_16_t) * 2 > ir_len) return false;
+                q16_16_t qx, qy;
+                memcpy(&qx, ir_buf + pos, 4); pos += 4;
+                memcpy(&qy, ir_buf + pos, 4); pos += 4;
+                float nx, ny;
+                transform_to_screen(active_xform, &vp, qx, qy, &nx, &ny);
+                if (!has_subpath) {
+                    start_x = cur_x = nx;
+                    start_y = cur_y = ny;
+                    has_subpath = true;
+                } else {
+                    pb_add_segment(&pb, cur_x, cur_y, nx, ny, true);
+                    cur_x = nx;
+                    cur_y = ny;
+                }
+                break;
+            }
+            case IR_OP_CUBIC_TO: {
+                if (pos + sizeof(q16_16_t) * 6 > ir_len) return false;
+                q16_16_t qx1, qy1, qx2, qy2, qx3, qy3;
+                memcpy(&qx1, ir_buf + pos, 4); pos += 4;
+                memcpy(&qy1, ir_buf + pos, 4); pos += 4;
+                memcpy(&qx2, ir_buf + pos, 4); pos += 4;
+                memcpy(&qy2, ir_buf + pos, 4); pos += 4;
+                memcpy(&qx3, ir_buf + pos, 4); pos += 4;
+                memcpy(&qy3, ir_buf + pos, 4); pos += 4;
+                float x1, y1, x2, y2, x3, y3;
+                transform_to_screen(active_xform, &vp, qx1, qy1, &x1, &y1);
+                transform_to_screen(active_xform, &vp, qx2, qy2, &x2, &y2);
+                transform_to_screen(active_xform, &vp, qx3, qy3, &x3, &y3);
+                if (!has_subpath) {
+                    start_x = cur_x = x3;
+                    start_y = cur_y = y3;
+                    has_subpath = true;
+                } else {
+                    pb_flatten_cubic(&pb, cur_x, cur_y, x1, y1, x2, y2, x3, y3, true);
+                    cur_x = x3;
+                    cur_y = y3;
+                }
+                break;
+            }
+            case IR_OP_CLOSE_PATH: {
+                if (has_subpath && !subpath_closed) {
+                    pb_add_segment(&pb, cur_x, cur_y, start_x, start_y, true);
+                    cur_x = start_x;
+                    cur_y = start_y;
+                    subpath_closed = true;
+                }
+                break;
+            }
+            case IR_OP_DRAW_PATH: {
+                if (has_subpath && !subpath_closed) {
+                    pb_add_segment(&pb, cur_x, cur_y, start_x, start_y, false);
+                }
+
+                uint32_t eff_fill = fill_rgba;
+                uint32_t eff_stroke = stroke_rgba;
+                float    eff_sw = stroke_width;
+
+                if (active_node > 0 && active_node < IR_MAX_NODES && ctx->node_style_override[active_node]) {
+                    const ir_node_style_payload_t *ov = &ctx->node_styles[active_node];
+                    if (ov->mask & IR_STYLE_MASK_FILL)         eff_fill = ov->fill_rgba;
+                    if (ov->mask & IR_STYLE_MASK_STROKE)       eff_stroke = ov->stroke_rgba;
+                    if (ov->mask & IR_STYLE_MASK_STROKE_WIDTH) eff_sw = Q16_16_TO_FLOAT(ov->stroke_width);
+                }
+
+                rasterize_fill(&pb, eff_fill, fill_rule);
+                if ((eff_stroke & 0xFFu) != 0u && eff_sw > 0.0f) {
+                    rasterize_stroke(&pb, eff_stroke, eff_sw * vp.scale);
+                }
+
+                pb_reset(&pb, ctx);
+                has_subpath = false;
+                subpath_closed = false;
+                break;
+            }
+            default:
+                return false;
+        }
+    }
+
+    return true;
+}
+
+bool svg_renderer_render_active(svg_renderer_ctx_t *ctx, uint16_t clear_color) {
+    if (!ctx) return false;
+    uint8_t slot = ctx->active_slot;
+    if (!ctx->ir_slots[slot] || ctx->ir_slot_len[slot] == 0) return false;
+    return svg_renderer_render_ir(ctx, ctx->ir_slots[slot], ctx->ir_slot_len[slot], clear_color);
+}

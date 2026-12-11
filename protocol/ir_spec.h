@@ -1,0 +1,114 @@
+#ifndef ESP32_SVG_IR_SPEC_H
+#define ESP32_SVG_IR_SPEC_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/**
+ * Single Source of Truth: Interpreter <-> Renderer バイナリ中間表現 (IR) 仕様
+ * エンディアン: Little Endian 固定
+ * 座標表現: Q16.16 固定小数点 (1.0 = 65536)
+ */
+
+#define IR_MAGIC            0x53564732u /* "SVG2" */
+#define IR_PROTOCOL_VERSION 2u
+
+/* ハードウェアメモリ予算の境界定数 */
+#define IR_MAX_BUFFER_BYTES (64u * 1024u)
+#define IR_MAX_NODES        256u
+#define IR_MAX_PATH_DEPTH   16u
+
+/* C99 互換のコンパイル時不変条件チェック */
+#define IR_STATIC_ASSERT(cond, name) typedef char ir_static_assert_##name[(cond) ? 1 : -1]
+
+typedef int32_t q16_16_t;
+
+#define Q16_16_ONE          ((q16_16_t)65536)
+#define FLOAT_TO_Q16_16(f)  ((q16_16_t)((f) * 65536.0f))
+#define Q16_16_TO_FLOAT(q)  ((float)(q) / 65536.0f)
+
+/* Fill rule */
+typedef enum {
+    IR_FILL_NONZERO = 0u,
+    IR_FILL_EVENODD = 1u
+} ir_fill_rule_t;
+
+/* 2D アフィン変換行列 [a c tx; b d ty; 0 0 1] */
+typedef struct __attribute__((packed)) {
+    q16_16_t a;
+    q16_16_t b;
+    q16_16_t c;
+    q16_16_t d;
+    q16_16_t tx;
+    q16_16_t ty;
+} ir_matrix2d_t;
+
+/* パケット種別 */
+typedef enum {
+    IR_PKT_SCENE_FULL   = 0x01, /* シーン全体のバイナリIR転送 (A/Bバッファ切替) */
+    IR_PKT_NODE_XFORM   = 0x02, /* 特定ノードの動的アフィン変換行列のみ更新 */
+    IR_PKT_NODE_STYLE   = 0x03, /* 特定ノードの色・線幅のみ更新 */
+    IR_PKT_FRAME_COMMIT = 0x04  /* 描画トリガー / バッファフリップ指示 */
+} ir_packet_type_t;
+
+/* 描画オペコード (Interpreterによりすべて直線と三次ベジェへ正規化済み) */
+typedef enum {
+    IR_OP_SET_VIEWBOX   = 0x01, /* min_x, min_y, width, height (q16_16_t x 4) */
+    IR_OP_BEGIN_NODE    = 0x10, /* node_id (uint16_t) + 初期行列 (ir_matrix2d_t) */
+    IR_OP_END_NODE      = 0x11,
+    IR_OP_SET_FILL      = 0x20, /* RGBA8888 (uint32_t) + fill_rule (uint8_t) */
+    IR_OP_SET_STROKE    = 0x21, /* RGBA8888 (uint32_t) + width (q16_16_t) */
+    IR_OP_MOVE_TO       = 0x30, /* x, y (q16_16_t x 2) */
+    IR_OP_LINE_TO       = 0x31, /* x, y (q16_16_t x 2) */
+    IR_OP_CUBIC_TO      = 0x32, /* x1, y1, x2, y2, x, y (q16_16_t x 6) */
+    IR_OP_CLOSE_PATH    = 0x33,
+    IR_OP_DRAW_PATH     = 0x40  /* 現在のパスをFill/Strokeで確定描画 */
+} ir_opcode_t;
+
+/* パケット共通ヘッダ (16 bytes) */
+typedef struct __attribute__((packed)) {
+    uint32_t magic;
+    uint8_t  version;
+    uint8_t  pkt_type;
+    uint16_t flags;
+    uint32_t payload_len;
+    uint32_t crc32;
+} ir_packet_header_t;
+
+/* 動的ノード変形パケットペイロード (28 bytes) */
+typedef struct __attribute__((packed)) {
+    uint16_t      node_id;
+    uint16_t      reserved;
+    ir_matrix2d_t transform;
+} ir_node_xform_payload_t;
+
+/* 動的ノードスタイル変更マスク */
+#define IR_STYLE_MASK_FILL         (1u << 0)
+#define IR_STYLE_MASK_STROKE       (1u << 1)
+#define IR_STYLE_MASK_STROKE_WIDTH (1u << 2)
+
+/* 動的ノードスタイルパケットペイロード (16 bytes) */
+typedef struct __attribute__((packed)) {
+    uint16_t node_id;
+    uint16_t mask;
+    uint32_t fill_rgba;
+    uint32_t stroke_rgba;
+    q16_16_t stroke_width;
+} ir_node_style_payload_t;
+
+/* バイナリレイアウト不変条件 (コンパイル時強制) */
+IR_STATIC_ASSERT(sizeof(ir_matrix2d_t) == 24, matrix2d_size_24);
+IR_STATIC_ASSERT(sizeof(ir_packet_header_t) == 16, packet_header_size_16);
+IR_STATIC_ASSERT(sizeof(ir_node_xform_payload_t) == 28, node_xform_payload_size_28);
+IR_STATIC_ASSERT(sizeof(ir_node_style_payload_t) == 16, node_style_payload_size_16);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* ESP32_SVG_IR_SPEC_H */

@@ -1,0 +1,21 @@
+name: host-tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build & run host harness (zero-heap / CRC32 / COBS / multi-resolution / fuzz)
+        run: make test
+      - name: Upload preview images
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: previews
+          path: build/*.ppm
+          if-no-files-found: ignore
