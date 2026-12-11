@@ -16,8 +16,8 @@ extern "C" {
  */
 
 #define IR_MAGIC            0x53564732u /* "SVG2" */
-/* v3: crc32 はヘッダ（crc32 欄を 0 とみなす）＋ペイロード全体を保護する */
-#define IR_PROTOCOL_VERSION 3u
+/* v4: IR_PKT_NODE_STYLE に opacity_u8 / visible / 継承マスクを追加 (20B) */
+#define IR_PROTOCOL_VERSION 4u
 
 /* ハードウェアメモリ予算の境界定数 */
 #define IR_MAX_BUFFER_BYTES (64u * 1024u)
@@ -115,29 +115,40 @@ typedef struct __attribute__((packed)) {
 } ir_node_xform_payload_t;
 
 /* 動的ノードスタイル変更マスク */
-#define IR_STYLE_MASK_FILL         (1u << 0)
-#define IR_STYLE_MASK_STROKE       (1u << 1)
-#define IR_STYLE_MASK_STROKE_WIDTH (1u << 2)
+#define IR_STYLE_MASK_FILL           (1u << 0)
+#define IR_STYLE_MASK_STROKE         (1u << 1)
+#define IR_STYLE_MASK_STROKE_WIDTH   (1u << 2)
+#define IR_STYLE_MASK_OPACITY        (1u << 3) /* 乗算透明度 (opacity_u8: 0..255) */
+#define IR_STYLE_MASK_VISIBILITY     (1u << 4) /* 表示フラグ (visible: 0/1) */
+#define IR_STYLE_MASK_FILL_INHERIT   (1u << 5) /* <g> 継承塗り (自前 fill を持つ子には当てない) */
+#define IR_STYLE_MASK_STROKE_INHERIT (1u << 6) /* <g> 継承線 (自前 stroke を持つ子には当てない) */
+
+/* IR_OP_SET_FILL の fill_rule バイト上位ビット (bit 0 = nonzero/evenodd) */
+#define IR_FILL_FLAG_EXPLICIT        0x80u /* 子が自前の fill を明示指定した */
+#define IR_FILL_FLAG_STROKE_EXPLICIT 0x40u /* 子が自前の stroke を明示指定した */
 
 #define IR_MAX_GRAD_STOPS      8u
 #define IR_GRAD_SPREAD_PAD     0u
 #define IR_GRAD_SPREAD_REFLECT 1u
 #define IR_GRAD_SPREAD_REPEAT  2u
 
-/* 動的ノードスタイルパケットペイロード (16 bytes) */
+/* 動的ノードスタイルパケットペイロード (20 bytes) */
 typedef struct __attribute__((packed)) {
     uint16_t node_id;
     uint16_t mask;
     uint32_t fill_rgba;
     uint32_t stroke_rgba;
     q16_16_t stroke_width;
+    uint8_t  opacity_u8; /* 0..255 (255 = 1.0) */
+    uint8_t  visible;    /* 0 = hidden, 1 = visible */
+    uint16_t reserved;
 } ir_node_style_payload_t;
 
 /* バイナリレイアウト不変条件 (コンパイル時強制) */
 IR_STATIC_ASSERT(sizeof(ir_matrix2d_t) == 24, matrix2d_size_24);
 IR_STATIC_ASSERT(sizeof(ir_packet_header_t) == 16, packet_header_size_16);
 IR_STATIC_ASSERT(sizeof(ir_node_xform_payload_t) == 28, node_xform_payload_size_28);
-IR_STATIC_ASSERT(sizeof(ir_node_style_payload_t) == 16, node_style_payload_size_16);
+IR_STATIC_ASSERT(sizeof(ir_node_style_payload_t) == 20, node_style_payload_size_20);
 
 #ifdef __cplusplus
 }

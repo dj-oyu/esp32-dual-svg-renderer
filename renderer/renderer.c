@@ -375,6 +375,7 @@ static void build_screen_grad(
     const fill_grad_t *fg,
     const ir_matrix2d_t *m,
     const viewport_xform_t *vp,
+    uint8_t opacity_u8,
     screen_grad_t *out
 ) {
     memset(out, 0, sizeof(*out));
@@ -456,6 +457,10 @@ static void build_screen_grad(
             uint32_t b = (uint32_t)((float)((c0 >> 8)  & 0xFFu) + ((float)((c1 >> 8)  & 0xFFu) - (float)((c0 >> 8)  & 0xFFu)) * u + 0.5f);
             uint32_t a = (uint32_t)((float)( c0        & 0xFFu) + ((float)( c1        & 0xFFu) - (float)( c0        & 0xFFu)) * u + 0.5f);
             rgba = ((r & 0xFFu) << 24) | ((g & 0xFFu) << 16) | ((b & 0xFFu) << 8) | (a & 0xFFu);
+        }
+        if (opacity_u8 < 255u) {
+            uint32_t ga = div255_exact((rgba & 0xFFu) * (uint32_t)opacity_u8 + 127u);
+            rgba = (rgba & 0xFFFFFF00u) | ga;
         }
         ctx->grad_lut[i] = rgba;
     }
@@ -1552,7 +1557,7 @@ static bool detect_fullscreen_opaque_bg(
             case IR_OP_SET_FILL: {
                 if (pos + 5u > ir_len) return false;
                 memcpy(&fill_rgba, ir_buf + pos, 4); pos += 4;
-                fill_rule = ir_buf[pos++];
+                fill_rule = ir_buf[pos++] & 1u;
                 break;
             }
             case IR_OP_SET_STROKE: {
@@ -1976,6 +1981,8 @@ static bool render_ir_rect_core(
     fill_grad_t fill_grad;
     memset(&fill_grad, 0, sizeof(fill_grad));
     uint8_t  fill_rule = IR_FILL_NONZERO;
+    bool     fill_explicit = false;
+    bool     stroke_explicit = false;
     uint32_t stroke_rgba = 0u;
     float    stroke_width = 0.0f;
     uint8_t  stroke_cap = IR_LINECAP_BUTT;
@@ -2279,7 +2286,10 @@ static bool render_ir_rect_core(
                 if (pos + sizeof(uint32_t) + sizeof(uint8_t) > ir_len) return false;
                 memcpy(&fill_rgba, ir_buf + pos, sizeof(uint32_t));
                 pos += sizeof(uint32_t);
-                fill_rule = ir_buf[pos++];
+                uint8_t raw_rule = ir_buf[pos++];
+                fill_rule = raw_rule & 1u;
+                fill_explicit = (raw_rule & IR_FILL_FLAG_EXPLICIT) != 0u;
+                stroke_explicit = (raw_rule & IR_FILL_FLAG_STROKE_EXPLICIT) != 0u;
                 fill_grad.active = false;
                 break;
             }
@@ -2419,19 +2429,49 @@ static bool render_ir_rect_core(
                 float    eff_sw = stroke_width;
                 bool     use_grad = fill_grad.active;
 
-                if (active_node > 0 && active_node < IR_MAX_NODES && nt->style_override[active_node]) {
-                    const ir_node_style_payload_t *ov = &nt->styles[active_node];
-                    if (ov->mask & IR_STYLE_MASK_FILL) {
-                        eff_fill = ov->fill_rgba;
-                        use_grad = false;
+                uint32_t eff_op = 255u;
+                bool     eff_vis = true;
+                for (size_t sk = 1u; sk <= nsp; ++sk) {
+                    uint16_t snid = node_stack[sk].node_id;
+                    if (snid == 0u || snid >= IR_MAX_NODES || !nt->style_override[snid]) continue;
+                    const ir_node_style_payload_t *ov = &nt->styles[snid];
+                    if (ov->mask & IR_STYLE_MASK_VISIBILITY) {
+                        if (!ov->visible) eff_vis = false;
                     }
-                    if (ov->mask & IR_STYLE_MASK_STROKE)       eff_stroke = ov->stroke_rgba;
-                    if (ov->mask & IR_STYLE_MASK_STROKE_WIDTH) eff_sw = Q16_16_TO_FLOAT(ov->stroke_width);
+                    if (ov->mask & IR_STYLE_MASK_OPACITY) {
+                        eff_op = div255_exact(eff_op * (uint32_t)ov->opacity_u8 + 127u);
+                    }
+                    if (ov->mask & IR_STYLE_MASK_FILL) {
+                        if (!(ov->mask & IR_STYLE_MASK_FILL_INHERIT) || (!fill_explicit && !use_grad)) {
+                            eff_fill = ov->fill_rgba;
+                            use_grad = false;
+                        }
+                    }
+                    if (ov->mask & IR_STYLE_MASK_STROKE) {
+                        if (!(ov->mask & IR_STYLE_MASK_STROKE_INHERIT) || !stroke_explicit) {
+                            eff_stroke = ov->stroke_rgba;
+                        }
+                    }
+                    if (ov->mask & IR_STYLE_MASK_STROKE_WIDTH) {
+                        if (!(ov->mask & IR_STYLE_MASK_STROKE_INHERIT) || !stroke_explicit) {
+                            eff_sw = Q16_16_TO_FLOAT(ov->stroke_width);
+                        }
+                    }
+                }
+                if (!eff_vis || eff_op == 0u) {
+                    eff_fill = 0u;
+                    eff_stroke = 0u;
+                    use_grad = false;
+                } else if (eff_op < 255u) {
+                    uint32_t fa = div255_exact((eff_fill & 0xFFu) * eff_op + 127u);
+                    uint32_t sa = div255_exact((eff_stroke & 0xFFu) * eff_op + 127u);
+                    eff_fill   = (eff_fill   & 0xFFFFFF00u) | fa;
+                    eff_stroke = (eff_stroke & 0xFFFFFF00u) | sa;
                 }
 
                 if (use_grad) {
                     screen_grad_t sg;
-                    build_screen_grad(ctx, &fill_grad, active_xform, &vp, &sg);
+                    build_screen_grad(ctx, &fill_grad, active_xform, &vp, (uint8_t)eff_op, &sg);
                     rasterize_fill(&pb, &rt, eff_fill, fill_rule, &sg);
                 } else {
                     rasterize_fill(&pb, &rt, eff_fill, fill_rule, NULL);
@@ -2719,6 +2759,8 @@ static bool compute_node_bboxes(
 
     uint32_t fill_rgba = 0xFFFFFFFFu;
     uint32_t stroke_rgba = 0u;
+    bool     bb_fill_explicit = false;
+    bool     bb_stroke_explicit = false;
     float    stroke_width = 0.0f;
     uint8_t  stroke_join = IR_LINEJOIN_MITER;
     float    stroke_miter_limit = 4.0f;
@@ -2732,7 +2774,6 @@ static bool compute_node_bboxes(
         size_t op_off = pos;
         uint8_t op = ir_buf[pos++];
         const ir_matrix2d_t *active_xform = &node_stack[nsp].xform;
-        uint16_t active_node = node_stack[nsp].node_id;
 
         switch (op) {
             case IR_OP_SET_VIEWBOX: {
@@ -2796,7 +2837,10 @@ static bool compute_node_bboxes(
                 break;
             case IR_OP_SET_FILL: {
                 if (pos + 5u > ir_len) return false;
-                memcpy(&fill_rgba, ir_buf + pos, 4); pos += 5u;
+                memcpy(&fill_rgba, ir_buf + pos, 4); pos += 4u;
+                uint8_t rr = ir_buf[pos++];
+                bb_fill_explicit = (rr & IR_FILL_FLAG_EXPLICIT) != 0u;
+                bb_stroke_explicit = (rr & IR_FILL_FLAG_STROKE_EXPLICIT) != 0u;
                 break;
             }
             case IR_OP_SET_FILL_GRAD:
@@ -2863,12 +2907,25 @@ static bool compute_node_bboxes(
                     uint32_t eff_fill = fill_rgba;
                     uint32_t eff_stroke = stroke_rgba;
                     float    eff_sw = stroke_width;
-                    if (active_node > 0 && active_node < IR_MAX_NODES && nt->style_override[active_node]) {
-                        const ir_node_style_payload_t *ov = &nt->styles[active_node];
-                        if (ov->mask & IR_STYLE_MASK_FILL)         eff_fill = ov->fill_rgba;
-                        if (ov->mask & IR_STYLE_MASK_STROKE)       eff_stroke = ov->stroke_rgba;
-                        if (ov->mask & IR_STYLE_MASK_STROKE_WIDTH) eff_sw = Q16_16_TO_FLOAT(ov->stroke_width);
+                    uint32_t eff_op = 255u;
+                    bool     eff_vis = true;
+                    for (size_t sk = 1u; sk <= nsp; ++sk) {
+                        uint16_t snid = node_stack[sk].node_id;
+                        if (snid == 0u || snid >= IR_MAX_NODES || !nt->style_override[snid]) continue;
+                        const ir_node_style_payload_t *ov = &nt->styles[snid];
+                        if (ov->mask & IR_STYLE_MASK_VISIBILITY) { if (!ov->visible) eff_vis = false; }
+                        if (ov->mask & IR_STYLE_MASK_OPACITY)    { eff_op = div255_exact(eff_op * (uint32_t)ov->opacity_u8 + 127u); }
+                        if ((ov->mask & IR_STYLE_MASK_FILL) && (!(ov->mask & IR_STYLE_MASK_FILL_INHERIT) || !bb_fill_explicit)) {
+                            eff_fill = ov->fill_rgba;
+                        }
+                        if ((ov->mask & IR_STYLE_MASK_STROKE) && (!(ov->mask & IR_STYLE_MASK_STROKE_INHERIT) || !bb_stroke_explicit)) {
+                            eff_stroke = ov->stroke_rgba;
+                        }
+                        if ((ov->mask & IR_STYLE_MASK_STROKE_WIDTH) && (!(ov->mask & IR_STYLE_MASK_STROKE_INHERIT) || !bb_stroke_explicit)) {
+                            eff_sw = Q16_16_TO_FLOAT(ov->stroke_width);
+                        }
                     }
+                    if (!eff_vis || eff_op == 0u) { eff_fill = 0u; eff_stroke = 0u; }
                     bool has_fill = ((eff_fill & 0xFFu) != 0u);
                     bool has_stroke = ((eff_stroke & 0xFFu) != 0u && eff_sw > 0.0f);
                     if (has_fill || has_stroke) {

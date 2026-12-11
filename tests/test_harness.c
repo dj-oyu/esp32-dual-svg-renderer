@@ -90,7 +90,7 @@ static void rgb565_to_rgb888(uint16_t p, uint8_t *r, uint8_t *g, uint8_t *b) {
 static void test_protocol_and_framing(void) {
     assert(sizeof(ir_packet_header_t) == 16);
     assert(sizeof(ir_node_xform_payload_t) == 28);
-    assert(sizeof(ir_node_style_payload_t) == 16);
+    assert(sizeof(ir_node_style_payload_t) == 20);
 
     /* CRC32 既知テストベクタ ("123456789" -> 0xCBF43926) */
     const uint8_t tv[] = "123456789";
@@ -1126,6 +1126,7 @@ static void test_issue_10_dirty_rect_changes(void) {
                 uint16_t nid = (cur_scene == 0) ? dot_id : box_id;
                 rng = rng * 1664525u + 1013904223u;
                 ir_node_style_payload_t st;
+                memset(&st, 0, sizeof(st));
                 st.node_id = nid;
                 st.mask = IR_STYLE_MASK_FILL | IR_STYLE_MASK_STROKE | IR_STYLE_MASK_STROKE_WIDTH;
                 st.fill_rgba = (rng & 0xFFFFFF00u) | 0xC0u;
@@ -2280,6 +2281,137 @@ static void test_issues_39_43_stroke_scale_and_anim_limits(void) {
     printf("[PASS] 22. Issues #39/#43 (id stroke-width scale, anim dropped counters, values>12 discard, 40 static ids & <use> animate) verified.\n");
 }
 
+/* =========================================================================
+ * Test 23: Issue #40 (<g> の opacity/visibility/fill アニメ、親 opacity 継承、入れ子 <g> 乗算)
+ * ========================================================================= */
+static void test_issue_40_group_style_animation(void) {
+    static uint8_t ir[16384], slot_a[16384], slot_b[16384];
+    static uint16_t fb[200 * 120];
+    static svg_anim_timeline_t tl;
+    uint8_t pkt_scratch[128];
+    uint8_t r, g, b;
+
+    /* 1. <g> の opacity アニメで子の赤・緑が黒にならず、色相を保ったまま薄くなる */
+    {
+        const char *svg =
+            "<svg viewBox='0 0 200 120'>"
+            "<g>"
+            "  <circle cx='60' cy='60' r='30' fill='#FF0000'/>"
+            "  <circle cx='140' cy='60' r='30' fill='#00FF00'/>"
+            "  <animate attributeName='opacity' values='1;0.5' dur='1s' fill='freeze'/>"
+            "</g></svg>";
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir, sizeof(ir));
+        svg_anim_timeline_reset(&tl);
+        svg_interpreter_set_anim_timeline(&ic, &tl);
+        g_forbid_heap = true;
+        assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+        svg_renderer_init(&g_rend, fb, 200, 120);
+        load_scene_into_renderer(&g_rend, slot_a, slot_b, sizeof(slot_a), ir, ic.out_len);
+        assert(svg_anim_step(&tl, 1000.0f, true, true, pkt_scratch, sizeof(pkt_scratch), single_anim_sink, &g_rend) > 0);
+        assert(svg_renderer_render_active(&g_rend, 0x0000u));
+        g_forbid_heap = false;
+        rgb565_to_rgb888(fb[60u * 200u + 60u], &r, &g, &b);
+        assert(r >= 115 && r <= 140 && g < 10 && b < 10);
+        rgb565_to_rgb888(fb[60u * 200u + 140u], &r, &g, &b);
+        assert(g >= 115 && g <= 140 && r < 10 && b < 10);
+    }
+
+    /* 2. <g> の visibility アニメで子の赤・緑が黒にならず点滅する */
+    {
+        const char *svg =
+            "<svg viewBox='0 0 200 120'>"
+            "<g>"
+            "  <circle cx='60' cy='60' r='30' fill='#FF0000'/>"
+            "  <circle cx='140' cy='60' r='30' fill='#00FF00'/>"
+            "  <animate attributeName='visibility' values='hidden;visible' dur='1s' fill='freeze'/>"
+            "</g></svg>";
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir, sizeof(ir));
+        svg_anim_timeline_reset(&tl);
+        svg_interpreter_set_anim_timeline(&ic, &tl);
+        assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+        svg_renderer_init(&g_rend, fb, 200, 120);
+        load_scene_into_renderer(&g_rend, slot_a, slot_b, sizeof(slot_a), ir, ic.out_len);
+        assert(svg_anim_step(&tl, 0.0f, true, true, pkt_scratch, sizeof(pkt_scratch), single_anim_sink, &g_rend) > 0);
+        assert(svg_renderer_render_active(&g_rend, 0x0000u));
+        assert(fb[60u * 200u + 60u] == 0x0000u && fb[60u * 200u + 140u] == 0x0000u);
+        assert(svg_anim_step(&tl, 800.0f, false, true, pkt_scratch, sizeof(pkt_scratch), single_anim_sink, &g_rend) > 0);
+        assert(svg_renderer_render_active(&g_rend, 0x0000u));
+        assert(fb[60u * 200u + 60u] == 0xF800u && fb[60u * 200u + 140u] == 0x07E0u);
+    }
+
+    /* 3. <g> の fill アニメ: 自分の fill を持つ子は変わらず、継承する子だけ変わる */
+    {
+        const char *svg =
+            "<svg viewBox='0 0 200 120'>"
+            "<g fill='#FF0000'>"
+            "  <circle cx='60' cy='60' r='30' fill='#00FF00'/>"
+            "  <circle cx='140' cy='60' r='30'/>"
+            "  <animate attributeName='fill' from='#FF0000' to='#0000FF' dur='1s' fill='freeze'/>"
+            "</g></svg>";
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir, sizeof(ir));
+        svg_anim_timeline_reset(&tl);
+        svg_interpreter_set_anim_timeline(&ic, &tl);
+        assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+        svg_renderer_init(&g_rend, fb, 200, 120);
+        load_scene_into_renderer(&g_rend, slot_a, slot_b, sizeof(slot_a), ir, ic.out_len);
+        assert(svg_anim_step(&tl, 1000.0f, true, true, pkt_scratch, sizeof(pkt_scratch), single_anim_sink, &g_rend) > 0);
+        assert(svg_renderer_render_active(&g_rend, 0x0000u));
+        assert(fb[60u * 200u + 60u] == 0x07E0u);
+        assert(fb[60u * 200u + 140u] == 0x001Fu);
+    }
+
+    /* 4. 静的 <g opacity='0.5'> の中の円が opacity アニメしても親の 0.5 が掛かる */
+    {
+        const char *svg =
+            "<svg viewBox='0 0 200 120'>"
+            "<g opacity='0.5'>"
+            "  <circle cx='100' cy='60' r='30' fill='#FF0000'>"
+            "    <animate attributeName='opacity' from='1' to='0.5' dur='1s' fill='freeze'/>"
+            "  </circle>"
+            "</g></svg>";
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir, sizeof(ir));
+        svg_anim_timeline_reset(&tl);
+        svg_interpreter_set_anim_timeline(&ic, &tl);
+        assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+        svg_renderer_init(&g_rend, fb, 200, 120);
+        load_scene_into_renderer(&g_rend, slot_a, slot_b, sizeof(slot_a), ir, ic.out_len);
+        assert(svg_anim_step(&tl, 1000.0f, true, true, pkt_scratch, sizeof(pkt_scratch), single_anim_sink, &g_rend) > 0);
+        assert(svg_renderer_render_active(&g_rend, 0x0000u));
+        rgb565_to_rgb888(fb[60u * 200u + 100u], &r, &g, &b);
+        assert(r >= 52 && r <= 76 && g < 10 && b < 10);
+    }
+
+    /* 5. 入れ子 <g> で親子の両方が opacity を動かすと乗算になる (0.5 * 0.5 = 0.25) */
+    {
+        const char *svg =
+            "<svg viewBox='0 0 200 120'>"
+            "<g>"
+            "  <animate attributeName='opacity' from='1' to='0.5' dur='1s' fill='freeze'/>"
+            "  <g>"
+            "    <animate attributeName='opacity' from='1' to='0.5' dur='1s' fill='freeze'/>"
+            "    <circle cx='100' cy='60' r='30' fill='#00FF00'/>"
+            "  </g>"
+            "</g></svg>";
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir, sizeof(ir));
+        svg_anim_timeline_reset(&tl);
+        svg_interpreter_set_anim_timeline(&ic, &tl);
+        assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+        svg_renderer_init(&g_rend, fb, 200, 120);
+        load_scene_into_renderer(&g_rend, slot_a, slot_b, sizeof(slot_a), ir, ic.out_len);
+        assert(svg_anim_step(&tl, 1000.0f, true, true, pkt_scratch, sizeof(pkt_scratch), single_anim_sink, &g_rend) > 0);
+        assert(svg_renderer_render_active(&g_rend, 0x0000u));
+        rgb565_to_rgb888(fb[60u * 200u + 100u], &r, &g, &b);
+        assert(g >= 52 && g <= 76 && r < 10 && b < 10);
+    }
+
+    printf("[PASS] 23. Issue #40 (<g> opacity/visibility/fill anim, parent opacity inheritance & nested <g> multiply) verified.\n");
+}
+
 int main(void) {
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
@@ -2304,6 +2436,7 @@ int main(void) {
     test_radial_gradient_and_color_features();
     test_svg_mask_arbitrary_shapes();
     test_issues_39_43_stroke_scale_and_anim_limits();
+    test_issue_40_group_style_animation();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }
