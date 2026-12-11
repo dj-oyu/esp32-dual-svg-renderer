@@ -2,6 +2,12 @@
 #include <string.h>
 #include <math.h>
 #include <ctype.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#define SVG_NOINLINE __attribute__((noinline))
+#else
+#define SVG_NOINLINE
+#endif
 #include <stdlib.h>
 
 #ifndef M_PI
@@ -378,37 +384,44 @@ static const named_color_t k_named_colors[] = {
     { "indigo",        0x4B0082FFu }
 };
 
-/* Issue #3: グラデーション定義テーブル (事前走査で収集し url(#id) を代表色へ解決) */
-#define SVG_MAX_GRADIENTS 32u
+/* Issue #3: グラデーション定義テーブル (事前走査で収集し url(#id) を代表色へ解決)
+ * CoreS3 等のスタック制約対応: id / href / gradientTransform は入力 XML へのゼロコピー参照とし、
+ * フラグをビットマスクへ圧縮、線形/放射パラメータを共用配列化してフレーム消費を最小化する。 */
+#define SVG_MAX_GRADIENTS 24u
+
+enum {
+    GRAD_F_HAS_COLOR  = (1u << 0),
+    GRAD_F_IS_LINEAR  = (1u << 1),
+    GRAD_F_USER_SPACE = (1u << 2),
+    GRAD_F_HAS_UNITS  = (1u << 3),
+    GRAD_F_HAS_SPREAD = (1u << 4),
+    GRAD_F_HAS_XFORM  = (1u << 5),
+    GRAD_F_HAS_C0     = (1u << 6),  /* x1 / cx */
+    GRAD_F_HAS_C1     = (1u << 7),  /* y1 / cy */
+    GRAD_F_HAS_C2     = (1u << 8),  /* x2 / r  */
+    GRAD_F_HAS_C3     = (1u << 9),  /* y2 / fx */
+    GRAD_F_HAS_C4     = (1u << 10)  /* -- / fy */
+};
 
 typedef struct {
-    float    offset;
-    uint32_t rgba;
-} svg_grad_stop_t;
-
-typedef struct {
-    char            id[SVG_MAX_ID_NAME_LEN];
-    char            href[SVG_MAX_ID_NAME_LEN];
-    uint32_t        rgba;
-    bool            has_color;
-    bool            is_linear;
-    bool            user_space;
-    bool            has_units;
-    bool            has_spread;
-    bool            has_grad_xform;
-    bool            has_x1, has_y1, has_x2, has_y2;
-    bool            has_cx, has_cy, has_r, has_fx, has_fy;
-    uint8_t         spread_method;
-    float           x1, y1, x2, y2;
-    float           cx, cy, r, fx, fy;
-    fmat2d_t        grad_xform;
-    svg_grad_stop_t stops[IR_MAX_GRAD_STOPS];
-    uint8_t         stop_count;
+    const char *id;
+    const char *href;
+    const char *xform_str;
+    uint32_t    rgba;
+    float       c[5]; /* linear: [x1, y1, x2, y2], radial: [cx, cy, r, fx, fy] */
+    uint32_t    stop_rgba[IR_MAX_GRAD_STOPS];
+    uint16_t    stop_off[IR_MAX_GRAD_STOPS]; /* 0..65535 -> Q0.16 (65535 == 1.0) */
+    uint16_t    id_len;
+    uint16_t    href_len;
+    uint16_t    xform_len;
+    uint16_t    flags;
+    uint8_t     spread_method;
+    uint8_t     stop_count;
 } svg_grad_entry_t;
 
 typedef struct {
     svg_grad_entry_t entries[SVG_MAX_GRADIENTS];
-    size_t           count;
+    uint16_t         count;
 } svg_grad_table_t;
 
 static bool parse_solid_color(const char *s, size_t len, uint32_t *out_rgba, bool *out_is_none) {
@@ -575,9 +588,9 @@ static bool parse_paint_ex(
 
             if (grads && id_len > 0) {
                 for (size_t i = 0; i < grads->count; ++i) {
-                    if (grads->entries[i].has_color &&
-                        strlen(grads->entries[i].id) == id_len &&
-                        strncmp(grads->entries[i].id, id_s, id_len) == 0) {
+                    if ((grads->entries[i].flags & GRAD_F_HAS_COLOR) != 0u &&
+                        grads->entries[i].id_len == id_len &&
+                        memcmp(grads->entries[i].id, id_s, id_len) == 0) {
                         *out_rgba = grads->entries[i].rgba;
                         *out_is_none = false;
                         if (out_grad_idx && grads->entries[i].stop_count >= 2u) {
@@ -740,7 +753,7 @@ static uint32_t apply_alpha_scale(uint32_t rgba, float scale) {
 
 /* Issue #3: SVG 全体を軽く事前走査し、<linearGradient>/<radialGradient> の代表色を集める
  * (<defs> が図形より後ろに書かれていても解決できる) */
-static void prescan_gradients(const char *svg_xml, size_t svg_len, svg_grad_table_t *gt) {
+static SVG_NOINLINE void prescan_gradients(const char *svg_xml, size_t svg_len, svg_grad_table_t *gt) {
     gt->count = 0;
     if (!has_gradient_keyword(svg_xml, svg_len)) {
         return;
@@ -780,7 +793,7 @@ static void prescan_gradients(const char *svg_xml, size_t svg_len, svg_grad_tabl
                         (((sum_g / stop_cnt) & 0xFFu) << 16) |
                         (((sum_b / stop_cnt) & 0xFFu) << 8)  |
                         ((sum_a / stop_cnt) & 0xFFu);
-                    gt->entries[cur_grad].has_color = true;
+                    gt->entries[cur_grad].flags |= GRAD_F_HAS_COLOR;
                 }
                 cur_grad = -1;
             }
@@ -808,31 +821,34 @@ static void prescan_gradients(const char *svg_xml, size_t svg_len, svg_grad_tabl
                 int gidx = (int)gt->count++;
                 svg_grad_entry_t *ge = &gt->entries[gidx];
                 memset(ge, 0, sizeof(*ge));
-                size_t cl = (id_a->val_len < SVG_MAX_ID_NAME_LEN - 1) ? id_a->val_len : (SVG_MAX_ID_NAME_LEN - 1);
-                memcpy(ge->id, id_a->val, cl);
-                ge->id[cl] = '\0';
-                ge->is_linear = STREQ_CI_LIT(ts, tlen, "linearGradient");
-                ge->x1 = 0.0f; ge->y1 = 0.0f; ge->x2 = 1.0f; ge->y2 = 0.0f;
-                ge->cx = 0.5f; ge->cy = 0.5f; ge->r  = 0.5f; ge->fx = 0.5f; ge->fy = 0.5f;
-                ge->grad_xform = fmat_identity();
+                ge->id = id_a->val;
+                ge->id_len = (uint16_t)((id_a->val_len > 0xFFFFu) ? 0xFFFFu : id_a->val_len);
+                bool is_lin = STREQ_CI_LIT(ts, tlen, "linearGradient");
+                if (is_lin) {
+                    ge->flags |= GRAD_F_IS_LINEAR;
+                    ge->c[0] = 0.0f; ge->c[1] = 0.0f; ge->c[2] = 1.0f; ge->c[3] = 0.0f;
+                } else {
+                    ge->c[0] = 0.5f; ge->c[1] = 0.5f; ge->c[2] = 0.5f; ge->c[3] = 0.5f; ge->c[4] = 0.5f;
+                }
                 ge->spread_method = IR_GRAD_SPREAD_PAD;
 
                 const xml_attr_t *gu = find_attr(attrs, n_attr, "gradientUnits");
                 if (gu) {
-                    ge->has_units = true;
-                    ge->user_space = STREQ_CI_LIT(gu->val, gu->val_len, "userSpaceOnUse");
+                    ge->flags |= GRAD_F_HAS_UNITS;
+                    if (STREQ_CI_LIT(gu->val, gu->val_len, "userSpaceOnUse")) ge->flags |= GRAD_F_USER_SPACE;
                 }
                 const xml_attr_t *sm = find_attr(attrs, n_attr, "spreadMethod");
                 if (sm) {
-                    ge->has_spread = true;
+                    ge->flags |= GRAD_F_HAS_SPREAD;
                     if (STREQ_CI_LIT(sm->val, sm->val_len, "reflect"))     ge->spread_method = IR_GRAD_SPREAD_REFLECT;
                     else if (STREQ_CI_LIT(sm->val, sm->val_len, "repeat")) ge->spread_method = IR_GRAD_SPREAD_REPEAT;
                     else                                                   ge->spread_method = IR_GRAD_SPREAD_PAD;
                 }
                 const xml_attr_t *gtf = find_attr(attrs, n_attr, "gradientTransform");
                 if (gtf && gtf->val_len > 0) {
-                    ge->has_grad_xform = true;
-                    ge->grad_xform = parse_transform(gtf->val, gtf->val_len);
+                    ge->flags |= GRAD_F_HAS_XFORM;
+                    ge->xform_str = gtf->val;
+                    ge->xform_len = (uint16_t)((gtf->val_len > 0xFFFFu) ? 0xFFFFu : gtf->val_len);
                 }
                 const xml_attr_t *hr = find_attr(attrs, n_attr, "href");
                 if (!hr) hr = find_attr(attrs, n_attr, "xlink:href");
@@ -842,16 +858,15 @@ static void prescan_gradients(const char *svg_xml, size_t svg_len, svg_grad_tabl
                     while (hl > 0 && isspace((unsigned char)*hs)) { hs++; hl--; }
                     if (hl > 0 && *hs == '#') { hs++; hl--; }
                     while (hl > 0 && isspace((unsigned char)hs[hl - 1])) hl--;
-                    if (hl >= SVG_MAX_ID_NAME_LEN) hl = SVG_MAX_ID_NAME_LEN - 1;
-                    memcpy(ge->href, hs, hl);
-                    ge->href[hl] = '\0';
+                    ge->href = hs;
+                    ge->href_len = (uint16_t)((hl > 0xFFFFu) ? 0xFFFFu : hl);
                 }
 
-                const char *cnames[9] = { "x1", "y1", "x2", "y2", "cx", "cy", "r", "fx", "fy" };
-                float *cvals[9] = { &ge->x1, &ge->y1, &ge->x2, &ge->y2, &ge->cx, &ge->cy, &ge->r, &ge->fx, &ge->fy };
-                bool  *chas[9]  = { &ge->has_x1, &ge->has_y1, &ge->has_x2, &ge->has_y2,
-                                    &ge->has_cx, &ge->has_cy, &ge->has_r, &ge->has_fx, &ge->has_fy };
-                for (int ci = 0; ci < 9; ++ci) {
+                static const char *const lin_names[4] = { "x1", "y1", "x2", "y2" };
+                static const char *const rad_names[5] = { "cx", "cy", "r", "fx", "fy" };
+                const char *const *cnames = is_lin ? lin_names : rad_names;
+                int ncoords = is_lin ? 4 : 5;
+                for (int ci = 0; ci < ncoords; ++ci) {
                     const xml_attr_t *ca = find_attr(attrs, n_attr, cnames[ci]);
                     if (ca) {
                         const char *cp = ca->val;
@@ -860,8 +875,8 @@ static void prescan_gradients(const char *svg_xml, size_t svg_len, svg_grad_tabl
                         if (parse_float_token(&cp, ce, &fv)) {
                             while (cp < ce && isspace((unsigned char)*cp)) cp++;
                             if (cp < ce && *cp == '%') fv *= 0.01f;
-                            *cvals[ci] = fv;
-                            *chas[ci] = true;
+                            ge->c[ci] = fv;
+                            ge->flags |= (uint16_t)(GRAD_F_HAS_C0 << ci);
                         }
                     }
                 }
@@ -933,11 +948,15 @@ static void prescan_gradients(const char *svg_xml, size_t svg_len, svg_grad_tabl
                 stop_cnt++;
                 svg_grad_entry_t *ge = &gt->entries[cur_grad];
                 if (ge->stop_count < IR_MAX_GRAD_STOPS) {
-                    if (ge->stop_count > 0u && stop_off < ge->stops[ge->stop_count - 1u].offset) {
-                        stop_off = ge->stops[ge->stop_count - 1u].offset;
+                    int32_t off_i = (int32_t)(stop_off * 65535.0f + 0.5f);
+                    if (off_i < 0) off_i = 0;
+                    if (off_i > 65535) off_i = 65535;
+                    uint16_t off_u = (uint16_t)off_i;
+                    if (ge->stop_count > 0u && off_u < ge->stop_off[ge->stop_count - 1u]) {
+                        off_u = ge->stop_off[ge->stop_count - 1u];
                     }
-                    ge->stops[ge->stop_count].offset = stop_off;
-                    ge->stops[ge->stop_count].rgba = rgba;
+                    ge->stop_off[ge->stop_count] = off_u;
+                    ge->stop_rgba[ge->stop_count] = rgba;
                     ge->stop_count++;
                 }
             }
@@ -949,29 +968,45 @@ static void prescan_gradients(const char *svg_xml, size_t svg_len, svg_grad_tabl
         bool changed = false;
         for (size_t i = 0; i < gt->count; ++i) {
             svg_grad_entry_t *dst = &gt->entries[i];
-            if (dst->href[0] == '\0') continue;
+            if (dst->href_len == 0u) continue;
             for (size_t j = 0; j < gt->count; ++j) {
-                if (i == j || strcmp(gt->entries[j].id, dst->href) != 0) continue;
+                if (i == j || gt->entries[j].id_len != dst->href_len ||
+                    memcmp(gt->entries[j].id, dst->href, dst->href_len) != 0) continue;
                 const svg_grad_entry_t *src_g = &gt->entries[j];
                 if (dst->stop_count == 0u && src_g->stop_count > 0u) {
-                    memcpy(dst->stops, src_g->stops, sizeof(dst->stops));
+                    memcpy(dst->stop_off, src_g->stop_off, sizeof(dst->stop_off));
+                    memcpy(dst->stop_rgba, src_g->stop_rgba, sizeof(dst->stop_rgba));
                     dst->stop_count = src_g->stop_count;
                     dst->rgba = src_g->rgba;
-                    dst->has_color = src_g->has_color;
+                    if (src_g->flags & GRAD_F_HAS_COLOR) dst->flags |= GRAD_F_HAS_COLOR;
                     changed = true;
                 }
-                if (!dst->has_units && src_g->has_units) { dst->user_space = src_g->user_space; dst->has_units = true; changed = true; }
-                if (!dst->has_spread && src_g->has_spread) { dst->spread_method = src_g->spread_method; dst->has_spread = true; changed = true; }
-                if (!dst->has_grad_xform && src_g->has_grad_xform) { dst->grad_xform = src_g->grad_xform; dst->has_grad_xform = true; changed = true; }
-                if (!dst->has_x1 && src_g->has_x1) { dst->x1 = src_g->x1; dst->has_x1 = true; changed = true; }
-                if (!dst->has_y1 && src_g->has_y1) { dst->y1 = src_g->y1; dst->has_y1 = true; changed = true; }
-                if (!dst->has_x2 && src_g->has_x2) { dst->x2 = src_g->x2; dst->has_x2 = true; changed = true; }
-                if (!dst->has_y2 && src_g->has_y2) { dst->y2 = src_g->y2; dst->has_y2 = true; changed = true; }
-                if (!dst->has_cx && src_g->has_cx) { dst->cx = src_g->cx; dst->has_cx = true; changed = true; }
-                if (!dst->has_cy && src_g->has_cy) { dst->cy = src_g->cy; dst->has_cy = true; changed = true; }
-                if (!dst->has_r  && src_g->has_r)  { dst->r  = src_g->r;  dst->has_r  = true; changed = true; }
-                if (!dst->has_fx && src_g->has_fx) { dst->fx = src_g->fx; dst->has_fx = true; changed = true; }
-                if (!dst->has_fy && src_g->has_fy) { dst->fy = src_g->fy; dst->has_fy = true; changed = true; }
+                if (!(dst->flags & GRAD_F_HAS_UNITS) && (src_g->flags & GRAD_F_HAS_UNITS)) {
+                    dst->flags |= GRAD_F_HAS_UNITS | (src_g->flags & GRAD_F_USER_SPACE);
+                    changed = true;
+                }
+                if (!(dst->flags & GRAD_F_HAS_SPREAD) && (src_g->flags & GRAD_F_HAS_SPREAD)) {
+                    dst->spread_method = src_g->spread_method;
+                    dst->flags |= GRAD_F_HAS_SPREAD;
+                    changed = true;
+                }
+                if (!(dst->flags & GRAD_F_HAS_XFORM) && (src_g->flags & GRAD_F_HAS_XFORM)) {
+                    dst->xform_str = src_g->xform_str;
+                    dst->xform_len = src_g->xform_len;
+                    dst->flags |= GRAD_F_HAS_XFORM;
+                    changed = true;
+                }
+                if (((dst->flags ^ src_g->flags) & GRAD_F_IS_LINEAR) == 0u) {
+                    int ncoords = (dst->flags & GRAD_F_IS_LINEAR) ? 4 : 5;
+                    for (int ci = 0; ci < ncoords; ++ci) {
+                        uint16_t bit = (uint16_t)(GRAD_F_HAS_C0 << ci);
+                        if (!(dst->flags & bit) && (src_g->flags & bit)) {
+                            dst->c[ci] = src_g->c[ci];
+                            dst->flags |= bit;
+                            changed = true;
+                        }
+                    }
+                }
                 break;
             }
         }
@@ -979,8 +1014,10 @@ static void prescan_gradients(const char *svg_xml, size_t svg_len, svg_grad_tabl
     }
     for (size_t i = 0; i < gt->count; ++i) {
         svg_grad_entry_t *ge = &gt->entries[i];
-        if (!ge->has_fx) ge->fx = ge->cx;
-        if (!ge->has_fy) ge->fy = ge->cy;
+        if (!(ge->flags & GRAD_F_IS_LINEAR)) {
+            if (!(ge->flags & GRAD_F_HAS_C3)) ge->c[3] = ge->c[0]; /* fx = cx */
+            if (!(ge->flags & GRAD_F_HAS_C4)) ge->c[4] = ge->c[1]; /* fy = cy */
+        }
     }
 }
 
@@ -991,27 +1028,28 @@ static void prescan_gradients(const char *svg_xml, size_t svg_len, svg_grad_tabl
 #define SVG_MAX_USE_DEPTH    8u
 
 typedef struct {
-    char        id[SVG_MAX_ID_NAME_LEN];
+    const char *id;
     const char *elem_start;
-    size_t      elem_len;
+    uint32_t    elem_len;
+    uint16_t    id_len;
 } svg_def_elem_t;
 
 typedef struct {
     svg_def_elem_t items[SVG_MAX_DEF_ELEMENTS];
-    size_t         count;
+    uint16_t       count;
 } svg_def_table_t;
 
 static const svg_def_elem_t *find_def_elem(const svg_def_table_t *defs, const char *id, size_t len) {
     if (!defs || !id || len == 0) return NULL;
     for (size_t i = 0; i < defs->count; ++i) {
-        if (strlen(defs->items[i].id) == len && memcmp(defs->items[i].id, id, len) == 0) {
+        if (defs->items[i].id_len == len && memcmp(defs->items[i].id, id, len) == 0) {
             return &defs->items[i];
         }
     }
     return NULL;
 }
 
-static void prescan_def_elements(const char *svg_xml, size_t svg_len, svg_def_table_t *out) {
+static SVG_NOINLINE void prescan_def_elements(const char *svg_xml, size_t svg_len, svg_def_table_t *out) {
     out->count = 0;
     const char *p = svg_xml;
     const char *end = svg_xml + svg_len;
@@ -1052,7 +1090,7 @@ static void prescan_def_elements(const char *svg_xml, size_t svg_len, svg_def_ta
                 sp--;
                 if (stk[sp].def_idx >= 0) {
                     svg_def_elem_t *de = &out->items[stk[sp].def_idx];
-                    de->elem_len = (size_t)(p - de->elem_start);
+                    de->elem_len = (uint32_t)(p - de->elem_start);
                 }
                 if (stk[sp].tag_len == ct_len && memcmp(stk[sp].tag, ct, ct_len) == 0) {
                     break;
@@ -1077,12 +1115,10 @@ static void prescan_def_elements(const char *svg_xml, size_t svg_len, svg_def_ta
             !STREQ_CI_LIT(tag_start, tag_len, "radialGradient")) {
             def_idx = (int)out->count++;
             svg_def_elem_t *de = &out->items[def_idx];
-            size_t clen = (id_attr->val_len < SVG_MAX_ID_NAME_LEN - 1)
-                          ? id_attr->val_len : (SVG_MAX_ID_NAME_LEN - 1);
-            memcpy(de->id, id_attr->val, clen);
-            de->id[clen] = '\0';
+            de->id = id_attr->val;
+            de->id_len = (uint16_t)((id_attr->val_len > 0xFFFFu) ? 0xFFFFu : id_attr->val_len);
             de->elem_start = lt;
-            de->elem_len = (size_t)(p - lt);
+            de->elem_len = (uint32_t)(p - lt);
         }
 
         if (!self_closing && sp < (IR_MAX_PATH_DEPTH * 2)) {
@@ -1643,40 +1679,42 @@ typedef enum {
 /* =========================================================================
  * スタイル状態スタック
  * ========================================================================= */
+#define SVG_MAX_DASH_SEGMENTS 8u
+
 typedef struct {
     fmat2d_t xform;
     uint32_t color_rgba;
     uint32_t fill_rgba;
-    bool     has_fill;
-    uint8_t  fill_rule;
-    int8_t   fill_grad_idx;
     uint32_t stroke_rgba;
-    bool     has_stroke;
     float    stroke_width;
-    uint8_t  stroke_linecap;
-    uint8_t  stroke_linejoin;
     float    stroke_miterlimit;
-    float    dash_array[16];
-    uint8_t  dash_count;
+    float    dash_array[SVG_MAX_DASH_SEGMENTS];
     float    dash_offset;
     float    opacity;
     float    fill_opacity;
     float    stroke_opacity;
     float    font_size;
-    uint8_t  text_anchor;
-    bool     in_text;
     float    text_x;
     float    text_y;
     uint16_t node_id;
+    int16_t  anim_node_idx;
+    uint8_t  fill_rule;
+    int8_t   fill_grad_idx;
+    uint8_t  stroke_linecap;
+    uint8_t  stroke_linejoin;
+    uint8_t  dash_count;
+    uint8_t  text_anchor;
+    uint8_t  clip_rule;
+    bool     has_fill;
+    bool     has_stroke;
+    bool     in_text;
     bool     emitted_begin_node;
     bool     emitted_push_clip;
     bool     emitted_push_mask;
     bool     clip_geom_only;
     bool     in_mask_def;
-    uint8_t  clip_rule;
     bool     skip_render;
     bool     hidden;
-    int16_t  anim_node_idx;
 } svg_state_t;
 
 static bool is_non_rendering_container(const char *tag, size_t len) {
@@ -1758,11 +1796,11 @@ static void apply_style_kv(
         } else {
             const char *p = v;
             const char *e = v + v_len;
-            float tmp[16];
+            float tmp[SVG_MAX_DASH_SEGMENTS];
             uint8_t cnt = 0;
             bool valid = true;
             float sum = 0.0f;
-            while (cnt < 16u) {
+            while (cnt < SVG_MAX_DASH_SEGMENTS) {
                 float val = 0.0f;
                 if (!parse_float_token(&p, e, &val)) break;
                 if (val < 0.0f) { valid = false; break; }
@@ -1881,7 +1919,7 @@ static bool emit_paint_state(
         const svg_grad_entry_t *ge = &grads->entries[st->fill_grad_idx];
         float fa = st->opacity * st->fill_opacity;
         uint8_t flags = (uint8_t)((st->fill_rule & 1u) | ((ge->spread_method & 3u) << 1));
-        if (ge->is_linear) {
+        if ((ge->flags & GRAD_F_IS_LINEAR) != 0u) {
             if (!emit_u8(ctx, IR_OP_SET_FILL_GRAD)) return false;
             if (!emit_u8(ctx, flags)) return false;
             if (!emit_q16(ctx, 0) || !emit_q16(ctx, 0) || !emit_q16(ctx, 0) || !emit_q16(ctx, 0)) return false;
@@ -1894,8 +1932,9 @@ static bool emit_paint_state(
         }
         if (!emit_u8(ctx, ge->stop_count)) return false;
         for (uint8_t si = 0; si < ge->stop_count; ++si) {
-            if (!emit_q16(ctx, clamp_f_to_q16(ge->stops[si].offset))) return false;
-            if (!emit_u32(ctx, apply_alpha_scale(ge->stops[si].rgba, fa))) return false;
+            q16_16_t off_q = (ge->stop_off[si] == 65535u) ? Q16_16_ONE : (q16_16_t)ge->stop_off[si];
+            if (!emit_q16(ctx, off_q)) return false;
+            if (!emit_u32(ctx, apply_alpha_scale(ge->stop_rgba[si], fa))) return false;
         }
     } else {
         if (!emit_u8(ctx, IR_OP_SET_FILL)) return false;
@@ -1930,7 +1969,7 @@ static bool emit_paint_state(
  * ========================================================================= */
 typedef struct {
     svg_interpreter_ctx_t *ctx;
-    float   pat[32];
+    float   pat[SVG_MAX_DASH_SEGMENTS * 2u];
     uint8_t pat_len_n;
     float   pat_total;
     float   dash_offset;
@@ -1944,7 +1983,7 @@ static void dash_walker_init(dash_walker_t *dw, svg_interpreter_ctx_t *ctx, cons
     dw->ctx = ctx;
     uint8_t n = st->dash_count;
     uint8_t eff = (n & 1u) ? (uint8_t)(n * 2u) : n;
-    if (eff > 32u) eff = 32u;
+    if (eff > SVG_MAX_DASH_SEGMENTS * 2u) eff = SVG_MAX_DASH_SEGMENTS * 2u;
     dw->pat_len_n = eff;
     dw->pat_total = 0.0f;
     for (uint8_t i = 0; i < eff; ++i) {
@@ -2114,10 +2153,11 @@ static void patch_grad_endpoints_from_geom(
     if (pop != IR_OP_SET_FILL_GRAD && pop != IR_OP_SET_FILL_RADIAL_GRAD) return;
     const svg_grad_entry_t *ge = &grads->entries[st->fill_grad_idx];
 
-    /* grad 座標系 -> IR ユーザー空間の変換行列 gm = st->xform * bbox_xform * ge->grad_xform */
+    /* grad 座標系 -> IR ユーザー空間の変換行列 gm = st->xform * bbox_xform * grad_xform */
+    fmat2d_t grad_xform = (ge->xform_len > 0u) ? parse_transform(ge->xform_str, ge->xform_len) : fmat_identity();
     fmat2d_t gm;
-    if (ge->user_space) {
-        gm = fmat_mul(st->xform, ge->grad_xform);
+    if ((ge->flags & GRAD_F_USER_SPACE) != 0u) {
+        gm = fmat_mul(st->xform, grad_xform);
     } else {
         float det = st->xform.a * st->xform.d - st->xform.b * st->xform.c;
         bool has_inv = (fabsf(det) > 1e-8f);
@@ -2159,13 +2199,13 @@ static void patch_grad_endpoints_from_geom(
             bb.tx = lx0;
             bb.ty = ly0;
         }
-        gm = has_inv ? fmat_mul(st->xform, fmat_mul(bb, ge->grad_xform)) : fmat_mul(bb, ge->grad_xform);
+        gm = has_inv ? fmat_mul(st->xform, fmat_mul(bb, grad_xform)) : fmat_mul(bb, grad_xform);
     }
 
     if (pop == IR_OP_SET_FILL_GRAD && paint_start + 18u <= geom_start) {
         float gx0, gy0, gx1, gy1;
-        fmat_apply(&gm, ge->x1, ge->y1, &gx0, &gy0);
-        fmat_apply(&gm, ge->x2, ge->y2, &gx1, &gy1);
+        fmat_apply(&gm, ge->c[0], ge->c[1], &gx0, &gy0);
+        fmat_apply(&gm, ge->c[2], ge->c[3], &gx1, &gy1);
         q16_16_t q[4] = {
             clamp_f_to_q16(gx0), clamp_f_to_q16(gy0),
             clamp_f_to_q16(gx1), clamp_f_to_q16(gy1)
@@ -2173,10 +2213,10 @@ static void patch_grad_endpoints_from_geom(
         memcpy(ctx->out_buf + paint_start + 2u, q, sizeof(q));
     } else if (pop == IR_OP_SET_FILL_RADIAL_GRAD && paint_start + 34u <= geom_start) {
         float cx, cy, fx, fy, px, py, qx, qy;
-        fmat_apply(&gm, ge->cx, ge->cy, &cx, &cy);
-        fmat_apply(&gm, ge->fx, ge->fy, &fx, &fy);
-        fmat_apply(&gm, ge->cx + ge->r, ge->cy, &px, &py);
-        fmat_apply(&gm, ge->cx, ge->cy + ge->r, &qx, &qy);
+        fmat_apply(&gm, ge->c[0], ge->c[1], &cx, &cy);
+        fmat_apply(&gm, ge->c[3], ge->c[4], &fx, &fy);
+        fmat_apply(&gm, ge->c[0] + ge->c[2], ge->c[1], &px, &py);
+        fmat_apply(&gm, ge->c[0], ge->c[1] + ge->c[2], &qx, &qy);
         q16_16_t q[8] = {
             clamp_f_to_q16(cx), clamp_f_to_q16(cy),
             clamp_f_to_q16(fx), clamp_f_to_q16(fy),

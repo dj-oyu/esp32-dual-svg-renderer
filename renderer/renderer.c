@@ -283,7 +283,7 @@ static const uint8_t *ensure_clip_row(svg_renderer_ctx_t *ctx, int32_t y, const 
         uint16_t ecount = ctx->clip_stack[lvl].edge_count;
         uint8_t  rule   = ctx->clip_stack[lvl].fill_rule;
 
-        svg_render_crossing_t cr[SVG_RENDER_MAX_CROSSINGS];
+        svg_render_crossing_t *cr = ctx->crossings;
         size_t nc = 0u;
         for (uint16_t k = 0; k < ecount; ++k) {
             const svg_render_edge_t *e = &ctx->clip_edges[estart + k];
@@ -776,6 +776,8 @@ static void rasterize_fill(
     size_t next_edge = 0u;
 
     for (int32_t y = y_start; y <= y_end; ++y) {
+        /* ensure_clip_row は ctx->crossings を再利用するため、交点収集前にクリップ行を確定する */
+        const uint8_t *cm = rt->has_path_clip ? ensure_clip_row(ctx, y, rt) : NULL;
         float sy = (float)y + 0.5f;
 
         /* 半開区間 [y0, y1) に該当する新規エッジを AET へ追加 */
@@ -827,11 +829,9 @@ static void rasterize_fill(
             if (x0 > x1) continue;
 
             if (sg) {
-                const uint8_t *cm = rt->has_path_clip ? ensure_clip_row(ctx, y, rt) : NULL;
                 const uint8_t *mm = rt->mask_buf ? (rt->mask_buf + (size_t)(y - (int32_t)rt->band_y) * (size_t)rt->mask_stride) : NULL;
                 fill_grad_span(row, x0, x1, y, 255u, sg, rt->swap, cm, mm);
             } else if (rt->mask_buf) {
-                const uint8_t *cm = rt->has_path_clip ? ensure_clip_row(ctx, y, rt) : NULL;
                 const uint8_t *mm = rt->mask_buf + (size_t)(y - (int32_t)rt->band_y) * (size_t)rt->mask_stride;
                 uint32_t base_a = fill_rgba & 0xFFu;
                 uint32_t rgb_only = fill_rgba & 0xFFFFFF00u;
@@ -841,7 +841,7 @@ static void rasterize_fill(
                     if (ma == 255u) row[mx] = solid565;
                     else if (ma > 0u) row[mx] = blend_pixel(row[mx], rgb_only | (uint32_t)ma, rt->swap);
                 }
-            } else if (!rt->has_path_clip) {
+            } else if (!cm) {
                 size_t span_len = (size_t)(x1 - x0 + 1);
                 if (opaque) {
                     svg_pie_fill_u16(row + x0, span_len, solid565);
@@ -849,7 +849,6 @@ static void rasterize_fill(
                     svg_pie_blend_const_rgb565(row + x0, span_len, fill_rgba, rt->swap);
                 }
             } else {
-                const uint8_t *cm = ensure_clip_row(ctx, y, rt);
                 int32_t cx = x0;
                 while (cx <= x1) {
                     while (cx <= x1 && !cm[cx]) cx++;
