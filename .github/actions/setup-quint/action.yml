@@ -3,14 +3,14 @@ description: Install Quint (pinned) and Java for Apalache, with the Apalache dow
 runs:
   using: composite
   steps:
-    - uses: actions/setup-node@v4
+    - uses: actions/setup-node@v7
       with:
         node-version: '22'
-    - uses: actions/setup-java@v4
+    - uses: actions/setup-java@v6
       with:
         distribution: temurin
         java-version: '21'
-    - uses: actions/cache@v4
+    - uses: actions/cache@v6
       with:
         path: ~/.quint
         key: quint-apalache-0.34.0-${{ runner.os }}

@@ -23,7 +23,7 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Random-seed run (seed is printed for reproduction)
         run: make test SEED=$(od -An -N4 -tu4 /dev/urandom | tr -d ' ') SCALE=${{ inputs.scale || '50' }}
 
@@ -32,6 +32,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-quint
       - run: make spec QUINT_SAMPLES=1000000 QUINT_STEPS=40 APALACHE_STEPS=${{ inputs.apalache_steps || '16' }}
