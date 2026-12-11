@@ -9,14 +9,27 @@ static const uint32_t k_crc32_nibble[16] = {
     0x9B64C2B0u, 0x86D3D2D4u, 0xA00AE278u, 0xBDBDF21Cu
 };
 
-uint32_t ir_crc32(const uint8_t *data, size_t len) {
-    uint32_t crc = 0xFFFFFFFFu;
-    if (!data && len > 0) return 0u;
+static uint32_t crc32_update(uint32_t crc, const uint8_t *data, size_t len) {
     for (size_t i = 0; i < len; ++i) {
         crc ^= (uint32_t)data[i];
         crc = (crc >> 4) ^ k_crc32_nibble[crc & 0x0Fu];
         crc = (crc >> 4) ^ k_crc32_nibble[crc & 0x0Fu];
     }
+    return crc;
+}
+
+uint32_t ir_crc32(const uint8_t *data, size_t len) {
+    if (!data && len > 0) return 0u;
+    return ~crc32_update(0xFFFFFFFFu, data, len);
+}
+
+/* 公理6: ヘッダ（crc32 欄 = 0）とペイロードを一括保護。pkt_type/flags/payload_len の
+ * 1ビット破損で別種パケットとして受理される事故を防ぐ（tests/test_properties.c P3）。 */
+static uint32_t packet_crc32(const ir_packet_header_t *hdr, const uint8_t *payload, size_t payload_len) {
+    ir_packet_header_t h = *hdr;
+    h.crc32 = 0u;
+    uint32_t crc = crc32_update(0xFFFFFFFFu, (const uint8_t *)&h, sizeof(h));
+    if (payload_len > 0) crc = crc32_update(crc, payload, payload_len);
     return ~crc;
 }
 
@@ -40,7 +53,7 @@ size_t ir_packet_pack(
     hdr.pkt_type    = (uint8_t)pkt_type;
     hdr.flags       = flags;
     hdr.payload_len = (uint32_t)payload_len;
-    hdr.crc32       = ir_crc32(payload, payload_len);
+    hdr.crc32       = packet_crc32(&hdr, payload, payload_len);
 
     memcpy(out_buf, &hdr, sizeof(hdr));
     if (payload_len > 0) {
@@ -70,7 +83,7 @@ bool ir_packet_validate(
         return false;
     }
     const uint8_t *payload = pkt_buf + sizeof(hdr);
-    uint32_t computed = ir_crc32(payload, hdr.payload_len);
+    uint32_t computed = packet_crc32(&hdr, payload, hdr.payload_len);
     if (computed != hdr.crc32) {
         return false;
     }

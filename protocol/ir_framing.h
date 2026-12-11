@@ -13,7 +13,7 @@ extern "C" {
 uint32_t ir_crc32(const uint8_t *data, size_t len);
 
 /**
- * パケット（ヘッダ + ペイロード）を組み立て、CRC32 を付与する。
+ * パケット（ヘッダ + ペイロード）を組み立て、ヘッダ＋ペイロード全体の CRC32 を付与する。
  * 成功時は総バイト数、バッファ不足時は 0 を返す。
  */
 size_t ir_packet_pack(

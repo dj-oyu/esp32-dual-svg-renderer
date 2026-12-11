@@ -25,7 +25,8 @@
 ## クイックスタート（ホスト実験室）
 
 ```bash
-make test
+make test   # オラクルハーネス + プロパティ/ファズテスト（数秒）
+make spec   # Quint 形式仕様: シミュレーション + Apalache 有界モデル検査（要 quint / Java）
 ```
 
 `-Wl,--wrap=malloc/calloc/realloc` により、Renderer 描画フェーズ中のヒープ確保が物理的に0回であることを自動検証し、`build/preview_800x480.ppm` と `build/preview_320x240.ppm` を出力します。
@@ -65,6 +66,34 @@ git submodule add https://github.com/dj-oyu/esp32-dual-svg-renderer.git componen
 1. `svg-path-canonicalizer` : SVG XML・楕円弧(Arc)・ベジェ正規化・`id→node_id` 設計の専門知識
 2. `zero-heap-scanline-rasterizer` : ゼロヒープ＆省スタック描画・De Casteljau分割・Non-Zero/Even-Odd・RGB565アルファ合成
 3. `dual-node-transport` : COBS＋CRC32フレーミング・A/Bダブルバッファ・StackChan↔Guition 結線とESP-IDF統合
+
+## 検証の3層構成
+
+| 層 | 内容 | 実行タイミング | 時間 |
+|---|---|---|---|
+| 1 | `make test`: ゼロヒープ監視付きオラクル、COBS往復・全ビット反転拒否・Quint不変条件のC再生・反例回帰（固定シード） | 毎push/PR | 数秒 |
+| 1 | `make spec-sim`: Quint 型検査 + ランダムシミュレーション 1万トレース + witness 到達確認 | 毎push/PR（関連パス変更時） | 1秒未満 |
+| 2 | `make spec-verify`: Apalache による深さ6までの全インターリーブ網羅検査 | 毎push/PR（関連パス変更時） | 約10秒 |
+| 3 | 乱数シード×4シャード×50倍のファズ、Apalache 深さ16、シミュレーション100万トレース | nightly / 手動 | 数分〜 |
+
+Apalache の所要時間は深さに対して指数的に伸びる（手元で深さ6が7秒、10が23秒、12が56秒）。そのためPRでは浅く、深い検査はnightlyに回す。
+
+`spec/renderer_protocol.qnt` は Renderer のプロトコル状態機械（A/B切替、COMMIT予約、スロット別ノード上書き、受信と描画の並行実行）の正本。
+
+## スレッド安全性
+
+`svg_renderer_apply_packet()`（UART受信タスク等）と `svg_renderer_render_active()`（パネル描画タスク）を別タスクから呼ぶ場合は、ロックを登録する:
+
+```c
+static SemaphoreHandle_t s_mtx;
+static void lk(void *a)  { xSemaphoreTake((SemaphoreHandle_t)a, portMAX_DELAY); }
+static void ulk(void *a) { xSemaphoreGive((SemaphoreHandle_t)a); }
+s_mtx = xSemaphoreCreateMutex();
+svg_renderer_set_lock(&g_rend, lk, ulk, s_mtx);
+```
+
+ロックを保持するのはパケット適用中と、描画冒頭のスワップの間だけ。描画本体はロックなしで表スロットを読む（書き込みは裏スロットにしか来ないことを Quint で検証済み）。
+制限: 表示中シーンへの XFORM/STYLE が描画と同時に届くと、その1フレームだけ上書き値が混在しうる（メモリ安全性には影響しない）。
 
 ## ライセンス
 

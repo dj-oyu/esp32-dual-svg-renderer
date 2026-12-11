@@ -1,0 +1,37 @@
+# Tier 3: deep verification. Too slow for every PR, so it runs nightly and on demand.
+name: nightly-deep-verification
+
+on:
+  schedule:
+    - cron: '0 18 * * *'   # 03:00 JST
+  workflow_dispatch:
+    inputs:
+      apalache_steps:
+        description: 'Apalache bounded depth'
+        default: '16'
+      scale:
+        description: 'Property test iteration multiplier'
+        default: '50'
+
+jobs:
+  fuzz:
+    name: Property tests (random seeds, large scale)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Random-seed run (seed is printed for reproduction)
+        run: make test SEED=$(od -An -N4 -tu4 /dev/urandom | tr -d ' ') SCALE=${{ inputs.scale || '50' }}
+
+  spec-deep:
+    name: Quint deep simulation + Apalache
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-quint
+      - run: make spec QUINT_SAMPLES=1000000 QUINT_STEPS=40 APALACHE_STEPS=${{ inputs.apalache_steps || '16' }}

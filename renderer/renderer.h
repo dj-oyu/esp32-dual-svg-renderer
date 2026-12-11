@@ -28,6 +28,18 @@ typedef struct {
     float x1, y1;
 } svg_render_seg_t;
 
+/* 動的アニメーション用ノード変換・スタイル上書き表（A/B スロットごとに1枚）。
+ * node_id はコンパイルごとに 1 から振り直されるため、シーンをまたいで共有しない。 */
+typedef struct {
+    ir_matrix2d_t           xforms[IR_MAX_NODES];
+    bool                    xform_override[IR_MAX_NODES];
+    ir_node_style_payload_t styles[IR_MAX_NODES];
+    bool                    style_override[IR_MAX_NODES];
+} svg_render_node_table_t;
+
+/* 任意のロックフック（FreeRTOS mutex 等）。NULL なら単一タスク前提でロックしない。 */
+typedef void (*svg_renderer_lock_fn)(void *arg);
+
 /**
  * 公理4: 描画ループ中に動的メモリ確保 (malloc/free) を一切行わない。
  * すべての作業領域・フレームバッファ・A/Bダブルバッファは呼び出し側が静的/PSRAM事前確保して渡す。
@@ -42,13 +54,16 @@ typedef struct {
     size_t    ir_slot_cap;
     size_t    ir_slot_len[2];
     uint8_t   active_slot;
-    bool      pending_swap;
+    bool      pending_swap;      /* 裏スロットに未表示の新シーンがある */
+    bool      commit_requested;  /* FRAME_COMMIT 受信済み。次の render_active 冒頭で切替 */
 
-    /* 動的アニメーション用ノード変換・スタイルテーブル (静的確保) */
-    ir_matrix2d_t           node_xforms[IR_MAX_NODES];
-    bool                    node_xform_override[IR_MAX_NODES];
-    ir_node_style_payload_t node_styles[IR_MAX_NODES];
-    bool                    node_style_override[IR_MAX_NODES];
+    /* スロットごとのノード上書き表 (静的確保) */
+    svg_render_node_table_t node_tables[2];
+
+    /* 受信タスクと描画タスクを分ける場合のロック (spec/renderer_protocol.qnt で検証) */
+    svg_renderer_lock_fn lock;
+    svg_renderer_lock_fn unlock;
+    void                *lock_arg;
 
     /* ゼロヒープ・省スタック用スクラッチ領域 (スタック消費 < 1KB を保証) */
     svg_render_edge_t     edges[SVG_RENDER_MAX_EDGES];
@@ -69,8 +84,19 @@ void svg_renderer_attach_ir_buffers(
 );
 
 /**
+ * 受信 (apply_packet) と描画 (render_active) を別タスクで呼ぶ場合に、ロック関数を登録する。
+ * apply_packet はパケット適用全体を、render_active はフレーム境界のスワップとスロット確定だけを
+ * ロック下で行い、描画本体はロックなしで表スロットを読む（裏スロットにしか書き込みは来ない）。
+ * 同一タスクから呼ぶだけなら登録不要。
+ */
+void svg_renderer_set_lock(svg_renderer_ctx_t *ctx, svg_renderer_lock_fn lock, svg_renderer_lock_fn unlock, void *arg);
+
+/**
  * 動的パラメータ更新パケット (IR_PKT_SCENE_FULL, NODE_XFORM, NODE_STYLE, FRAME_COMMIT) を
  * CRC32検証のうえ適用する。
+ *  - SCENE_FULL : 裏スロットへ書き込み、そのスロットの上書き表を初期化。未適用の COMMIT は取り消す（最新優先）。
+ *  - NODE_XFORM / NODE_STYLE : 最新シーン（未表示の新シーンがあれば裏、なければ表）の上書き表へ反映。
+ *  - FRAME_COMMIT : 切替を予約するだけ。実際の A/B 切替は次の svg_renderer_render_active() 冒頭。
  */
 bool svg_renderer_apply_packet(svg_renderer_ctx_t *ctx, const uint8_t *pkt_buf, size_t pkt_len);
 
@@ -87,11 +113,12 @@ bool svg_renderer_apply_cobs_frame(
 
 /**
  * バイナリIRストリームを解釈し、RGB565フレームバッファへゼロヒープで描画する。
+ * ノード上書きは表スロットの上書き表を用いる。
  */
 bool svg_renderer_render_ir(svg_renderer_ctx_t *ctx, const uint8_t *ir_buf, size_t ir_len, uint16_t clear_color);
 
 /**
- * A/B ダブルバッファの現在アクティブなスロットを描画する。
+ * 予約済みの FRAME_COMMIT があれば表裏を切り替えてから、表スロットを描画する。
  */
 bool svg_renderer_render_active(svg_renderer_ctx_t *ctx, uint16_t clear_color);
 
