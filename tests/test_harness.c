@@ -2524,6 +2524,159 @@ static void test_issue_41_anim_timing(void) {
     printf("[PASS] 24. Issue #41 (begin chains/forward-ref/cycles/lists, repeatDur, accumulate=sum & unparseable begin) verified.\n");
 }
 
+
+/* =========================================================================
+ * Test 25: Issue #42 (<animateMotion path/mpath/rotate=auto>, SVG 1.1 合成順,
+ *                     <circle r>, <rect width/height>)
+ * ========================================================================= */
+static void test_issue_42_motion_and_geom_animation(void) {
+    static uint8_t ir[16384], slot_a[16384], slot_b[16384];
+    static uint16_t fb[100 * 100];
+    static svg_anim_timeline_t tl;
+    uint8_t pkt_scratch[128];
+
+    /* 1. <animateMotion path="M10,10 L90,50"> 斜め配線に沿う電子移動 */
+    {
+        const char *svg =
+            "<svg viewBox='0 0 100 100'>"
+            "<circle cx='0' cy='0' r='5' fill='#00FF00'>"
+            "  <animateMotion path='M10,10 L90,50' dur='1s' fill='freeze'/>"
+            "</circle></svg>";
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir, sizeof(ir));
+        svg_anim_timeline_reset(&tl);
+        svg_interpreter_set_anim_timeline(&ic, &tl);
+        g_forbid_heap = true;
+        assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+        assert(tl.node_count == 1u && tl.track_count == 1u && tl.motion_path_count == 1u);
+        svg_renderer_init(&g_rend, fb, 100, 100);
+        load_scene_into_renderer(&g_rend, slot_a, slot_b, sizeof(slot_a), ir, ic.out_len);
+
+        assert(svg_anim_step(&tl, 0.0f, true, true, pkt_scratch, sizeof(pkt_scratch), single_anim_sink, &g_rend) > 0);
+        assert(svg_renderer_render_active(&g_rend, 0x0000u));
+        assert(fb[10u * 100u + 10u] == 0x07E0u);
+        assert(fb[30u * 100u + 50u] == 0x0000u);
+
+        assert(svg_anim_step(&tl, 500.0f, true, true, pkt_scratch, sizeof(pkt_scratch), single_anim_sink, &g_rend) > 0);
+        assert(svg_renderer_render_active(&g_rend, 0x0000u));
+        assert(fb[30u * 100u + 50u] == 0x07E0u);
+        assert(fb[10u * 100u + 10u] == 0x0000u);
+
+        assert(svg_anim_step(&tl, 1000.0f, true, true, pkt_scratch, sizeof(pkt_scratch), single_anim_sink, &g_rend) > 0);
+        assert(svg_renderer_render_active(&g_rend, 0x0000u));
+        assert(fb[50u * 100u + 90u] == 0x07E0u);
+        g_forbid_heap = false;
+    }
+
+    /* 2. <mpath href="#curve"/> + rotate="auto" (曲線上の位置と接線回転) */
+    {
+        const char *svg =
+            "<svg viewBox='0 0 100 100'>"
+            "<defs><path id='curve' d='M20,80 Q50,20 80,80'/></defs>"
+            "<rect x='-6' y='-2' width='12' height='4' fill='#FF0000'>"
+            "  <animateMotion dur='1s' rotate='auto' fill='freeze'>"
+            "    <mpath href='#curve'/>"
+            "  </animateMotion>"
+            "</rect></svg>";
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir, sizeof(ir));
+        svg_anim_timeline_reset(&tl);
+        svg_interpreter_set_anim_timeline(&ic, &tl);
+        assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+        assert(tl.node_count == 1u && tl.track_count == 1u && tl.motion_path_count == 1u);
+
+        ir_matrix2d_t xf0, xf5, xf10;
+        assert(svg_anim_eval_node(&tl, 0, 0.0f, &xf0, NULL));
+        assert(svg_anim_eval_node(&tl, 0, 500.0f, &xf5, NULL));
+        assert(svg_anim_eval_node(&tl, 0, 1000.0f, &xf10, NULL));
+        /* t=0: (20, 80) で右上向き (b = sin < -0.5) */
+        assert(fabsf(Q16_16_TO_FLOAT(xf0.tx) - 20.0f) < 1.0f);
+        assert(fabsf(Q16_16_TO_FLOAT(xf0.ty) - 80.0f) < 1.0f);
+        assert(Q16_16_TO_FLOAT(xf0.b) < -0.5f);
+        /* t=500ms: 頂点 (50, 50) 付近で水平 (a = cos > 0.9, |b| < 0.3) */
+        assert(fabsf(Q16_16_TO_FLOAT(xf5.tx) - 50.0f) < 2.0f);
+        assert(fabsf(Q16_16_TO_FLOAT(xf5.ty) - 50.0f) < 2.0f);
+        assert(Q16_16_TO_FLOAT(xf5.a) > 0.9f && fabsf(Q16_16_TO_FLOAT(xf5.b)) < 0.3f);
+        /* t=1000ms: (80, 80) で右下向き (b = sin > 0.5) */
+        assert(fabsf(Q16_16_TO_FLOAT(xf10.tx) - 80.0f) < 1.0f);
+        assert(fabsf(Q16_16_TO_FLOAT(xf10.ty) - 80.0f) < 1.0f);
+        assert(Q16_16_TO_FLOAT(xf10.b) > 0.5f);
+    }
+
+    /* 3. SVG 1.1 §19.2.12 合成順: animateMotion が先に出ても animateTransform に右乗算される */
+    {
+        const char *svg =
+            "<svg viewBox='0 0 100 100'>"
+            "<rect x='-2' y='-2' width='4' height='4' fill='#0000FF'>"
+            "  <animateMotion path='M0,0 L40,0' dur='1s' fill='freeze'/>"
+            "  <animateTransform attributeName='transform' type='rotate' from='90' to='90' dur='1s' fill='freeze'/>"
+            "</rect></svg>";
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir, sizeof(ir));
+        svg_anim_timeline_reset(&tl);
+        svg_interpreter_set_anim_timeline(&ic, &tl);
+        assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+        ir_matrix2d_t xf;
+        assert(svg_anim_eval_node(&tl, 0, 1000.0f, &xf, NULL));
+        /* Rotate(90) * Translate(40, 0) => tx = 0, ty = 40 */
+        assert(fabsf(Q16_16_TO_FLOAT(xf.tx) - 0.0f) < 0.5f);
+        assert(fabsf(Q16_16_TO_FLOAT(xf.ty) - 40.0f) < 0.5f);
+    }
+
+    /* 4. <circle r> 拡大波 & <rect width/height> 電圧・電池バー (width=0 起点含む) */
+    {
+        const char *svg =
+            "<svg viewBox='0 0 100 100'>"
+            "<circle cx='40' cy='40' r='5' fill='#FF0000'>"
+            "  <animate attributeName='r' from='5' to='20' dur='1s' fill='freeze'/>"
+            "</circle>"
+            "<rect x='10' y='70' width='0' height='12' fill='#00FF00'>"
+            "  <animate attributeName='width' from='0' to='60' dur='1s' fill='freeze'/>"
+            "</rect>"
+            "<rect x='85' y='20' width='10' height='10' fill='#0000FF'>"
+            "  <animate attributeName='height' from='10' to='40' dur='1s' fill='freeze'/>"
+            "</rect></svg>";
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir, sizeof(ir));
+        svg_anim_timeline_reset(&tl);
+        svg_interpreter_set_anim_timeline(&ic, &tl);
+        g_forbid_heap = true;
+        assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+        assert(tl.node_count == 3u && tl.track_count == 3u);
+        svg_renderer_init(&g_rend, fb, 100, 100);
+        load_scene_into_renderer(&g_rend, slot_a, slot_b, sizeof(slot_a), ir, ic.out_len);
+
+        /* t=0: circle r=5, rect width=0, rect height=10 */
+        assert(svg_anim_step(&tl, 0.0f, true, true, pkt_scratch, sizeof(pkt_scratch), single_anim_sink, &g_rend) > 0);
+        assert(svg_renderer_render_active(&g_rend, 0x0000u));
+        assert(fb[40u * 100u + 40u] == 0xF800u);
+        assert(fb[40u * 100u + 55u] == 0x0000u);
+        assert(fb[76u * 100u + 15u] == 0x0000u);
+        assert(fb[25u * 100u + 90u] == 0x001Fu);
+        assert(fb[50u * 100u + 90u] == 0x0000u);
+
+        /* t=500ms: rect width=30 (x=10..40) */
+        assert(svg_anim_step(&tl, 500.0f, true, true, pkt_scratch, sizeof(pkt_scratch), single_anim_sink, &g_rend) > 0);
+        assert(svg_renderer_render_active(&g_rend, 0x0000u));
+        assert(fb[76u * 100u + 35u] == 0x07E0u);
+        assert(fb[76u * 100u + 45u] == 0x0000u);
+
+        /* t=1000ms: circle r=20 (center 40,40 -> x=20..60), rect width=60 (x=10..70), rect height=40 (y=20..60) */
+        assert(svg_anim_step(&tl, 1000.0f, true, true, pkt_scratch, sizeof(pkt_scratch), single_anim_sink, &g_rend) > 0);
+        assert(svg_renderer_render_active(&g_rend, 0x0000u));
+        assert(fb[40u * 100u + 55u] == 0xF800u);
+        assert(fb[40u * 100u + 62u] == 0x0000u);
+        assert(fb[76u * 100u + 65u] == 0x07E0u);
+        assert(fb[76u * 100u + 75u] == 0x0000u);
+        assert(fb[76u * 100u + 8u]  == 0x0000u);
+        assert(fb[55u * 100u + 90u] == 0x001Fu);
+        assert(fb[18u * 100u + 90u] == 0x0000u);
+        g_forbid_heap = false;
+    }
+
+    printf("[PASS] 25. Issue #42 (<animateMotion path/mpath/rotate=auto>, SVG 1.1 order, <circle r> & <rect width/height>) verified.\n");
+}
+
 int main(void) {
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
@@ -2550,6 +2703,7 @@ int main(void) {
     test_issues_39_43_stroke_scale_and_anim_limits();
     test_issue_40_group_style_animation();
     test_issue_41_anim_timing();
+    test_issue_42_motion_and_geom_animation();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }
