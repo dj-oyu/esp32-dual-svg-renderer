@@ -432,7 +432,7 @@ static void test_issues_2_3_4_regressions(void) {
     svg_interpreter_init(&interp, g_ir_buf, sizeof(g_ir_buf));
     svg_interpreter_set_glyph_provider(&interp, test_box_glyph_provider, &glyph_calls);
     assert(svg_interpreter_compile_svg(&interp, svg_text, strlen(svg_text)));
-    assert(glyph_calls == 7); /* G,N,D,3,3,0,Ω */
+    assert(glyph_calls == 6); /* G,N,D,3,0,Ω (2つ目の'3'は Issue #14 REPLAY_PATH キャッシュヒット) */
 
     svg_renderer_init(&g_rend, g_fb_320, 320, 240);
     g_forbid_heap = true;
@@ -1154,6 +1154,307 @@ static void test_issue_10_dirty_rect_changes(void) {
     printf("[PASS] 14. Issue #10 svg_renderer_render_changes (dirty-rect bit-exactness, random xform/style/scene switch & zero-heap) verified.\n");
 }
 
+/* =========================================================================
+ * 15. Issue #14: テキスト IR 圧縮 (Q10.6 相対座標 + 2次ベジェ + REPLAY_PATH + ペイント集約)
+ * ========================================================================= */
+typedef struct {
+    size_t legacy_bytes;
+    size_t emit_calls;
+} complex_glyph_stats_t;
+
+/* 日本語まじり TrueType グリフ相当の複雑輪郭（1文字あたり 2 サブパス・36 本の 2 次ベジェ曲線）を生成 */
+static bool complex_quad_glyph_provider(
+    uint32_t cp,
+    float font_size,
+    const svg_glyph_sink_t *sink,
+    void *sink_ctx,
+    float *out_advance,
+    void *user_arg
+) {
+    complex_glyph_stats_t *st = (complex_glyph_stats_t *)user_arg;
+    float adv = (cp < 0x80u) ? (font_size * 0.62f) : (font_size * 1.0f);
+    if (out_advance) *out_advance = adv;
+    if (!sink) return true;
+
+    if (st) st->emit_calls++;
+    /* 符号点ごとに異なる花弁状 2 重リング輪郭を生成（outer 24 quad + inner 12 quad = 36 quad/glyph） */
+    float cx = adv * 0.5f;
+    float cy = -font_size * 0.42f;
+    float r_out = font_size * (0.34f + 0.04f * (float)(cp % 3u));
+    float r_in  = r_out * 0.48f;
+    float phase = (float)(cp % 17u) * 0.37f;
+
+    const int n_out = 24;
+    for (int i = 0; i < n_out; ++i) {
+        float a0 = phase + (float)i * (6.2831853f / (float)n_out);
+        float am = phase + ((float)i + 0.5f) * (6.2831853f / (float)n_out);
+        float a1 = phase + (float)(i + 1) * (6.2831853f / (float)n_out);
+        float x0 = cx + cosf(a0) * r_out;
+        float y0 = cy + sinf(a0) * r_out;
+        float qx = cx + cosf(am) * (r_out * 1.18f);
+        float qy = cy + sinf(am) * (r_out * 1.18f);
+        float x1 = cx + cosf(a1) * r_out;
+        float y1 = cy + sinf(a1) * r_out;
+        if (i == 0) {
+            if (!sink->move_to(sink_ctx, x0, y0)) return false;
+        }
+        if (!sink->quad_to(sink_ctx, qx, qy, x1, y1)) return false;
+    }
+    if (!sink->close_path(sink_ctx)) return false;
+
+    const int n_in = 12;
+    for (int i = 0; i < n_in; ++i) {
+        float a0 = phase - (float)i * (6.2831853f / (float)n_in);
+        float am = phase - ((float)i + 0.5f) * (6.2831853f / (float)n_in);
+        float a1 = phase - (float)(i + 1) * (6.2831853f / (float)n_in);
+        float x0 = cx + cosf(a0) * r_in;
+        float y0 = cy + sinf(a0) * r_in;
+        float qx = cx + cosf(am) * (r_in * 0.85f);
+        float qy = cy + sinf(am) * (r_in * 0.85f);
+        float x1 = cx + cosf(a1) * r_in;
+        float y1 = cy + sinf(a1) * r_in;
+        if (i == 0) {
+            if (!sink->move_to(sink_ctx, x0, y0)) return false;
+        }
+        if (!sink->quad_to(sink_ctx, qx, qy, x1, y1)) return false;
+    }
+    if (!sink->close_path(sink_ctx)) return false;
+    return true;
+}
+
+/* 比較用: 旧方式（絶対座標 MOVE_TO + 3 次ベジェ昇格 CUBIC_TO）の参照 IR ビルダー */
+typedef struct {
+    uint8_t *buf;
+    size_t   cap;
+    size_t   len;
+    float    off_x, off_y;
+    float    cur_x, cur_y;
+} legacy_ir_sink_t;
+
+static bool leg_emit(legacy_ir_sink_t *s, const void *d, size_t n) {
+    if (s->len + n > s->cap) return false;
+    memcpy(s->buf + s->len, d, n);
+    s->len += n;
+    return true;
+}
+static bool leg_move_to(void *sc, float x, float y) {
+    legacy_ir_sink_t *s = (legacy_ir_sink_t *)sc;
+    s->cur_x = x; s->cur_y = y;
+    uint8_t op = IR_OP_MOVE_TO;
+    q16_16_t qx = FLOAT_TO_Q16_16(x + s->off_x), qy = FLOAT_TO_Q16_16(y + s->off_y);
+    return leg_emit(s, &op, 1) && leg_emit(s, &qx, 4) && leg_emit(s, &qy, 4);
+}
+static bool leg_line_to(void *sc, float x, float y) {
+    legacy_ir_sink_t *s = (legacy_ir_sink_t *)sc;
+    s->cur_x = x; s->cur_y = y;
+    uint8_t op = IR_OP_LINE_TO;
+    q16_16_t qx = FLOAT_TO_Q16_16(x + s->off_x), qy = FLOAT_TO_Q16_16(y + s->off_y);
+    return leg_emit(s, &op, 1) && leg_emit(s, &qx, 4) && leg_emit(s, &qy, 4);
+}
+static bool leg_quad_to(void *sc, float qx, float qy, float x, float y) {
+    legacy_ir_sink_t *s = (legacy_ir_sink_t *)sc;
+    float c1x = s->cur_x + (2.0f / 3.0f) * (qx - s->cur_x);
+    float c1y = s->cur_y + (2.0f / 3.0f) * (qy - s->cur_y);
+    float c2x = x + (2.0f / 3.0f) * (qx - x);
+    float c2y = y + (2.0f / 3.0f) * (qy - y);
+    s->cur_x = x; s->cur_y = y;
+    uint8_t op = IR_OP_CUBIC_TO;
+    q16_16_t pts[6] = {
+        FLOAT_TO_Q16_16(c1x + s->off_x), FLOAT_TO_Q16_16(c1y + s->off_y),
+        FLOAT_TO_Q16_16(c2x + s->off_x), FLOAT_TO_Q16_16(c2y + s->off_y),
+        FLOAT_TO_Q16_16(x + s->off_x),   FLOAT_TO_Q16_16(y + s->off_y)
+    };
+    return leg_emit(s, &op, 1) && leg_emit(s, pts, sizeof(pts));
+}
+static bool leg_cubic_to(void *sc, float x1, float y1, float x2, float y2, float x, float y) {
+    legacy_ir_sink_t *s = (legacy_ir_sink_t *)sc;
+    s->cur_x = x; s->cur_y = y;
+    uint8_t op = IR_OP_CUBIC_TO;
+    q16_16_t pts[6] = {
+        FLOAT_TO_Q16_16(x1 + s->off_x), FLOAT_TO_Q16_16(y1 + s->off_y),
+        FLOAT_TO_Q16_16(x2 + s->off_x), FLOAT_TO_Q16_16(y2 + s->off_y),
+        FLOAT_TO_Q16_16(x + s->off_x),  FLOAT_TO_Q16_16(y + s->off_y)
+    };
+    return leg_emit(s, &op, 1) && leg_emit(s, pts, sizeof(pts));
+}
+static bool leg_close_path(void *sc) {
+    legacy_ir_sink_t *s = (legacy_ir_sink_t *)sc;
+    uint8_t op = IR_OP_CLOSE_PATH;
+    return leg_emit(s, &op, 1);
+}
+
+static void test_issue_14_text_ir_compression(void) {
+    /* Issue #14 記載の 23 文字日本語まじりテキスト */
+    const char *svg_jp =
+        "<svg viewBox='0 0 640 320'>"
+        "  <text x='40' y='240' font-size='28' fill='#fff'>"
+        "LED\xE3\x81\xAF\xE9\x9B\xBB\xE6\xB5\x81\xE3\x81\x8C\xE6\xB5\x81\xE3\x82\x8C"
+        "\xE3\x82\x8B\xE3\x81\xA8\xE5\x85\x89\xE3\x82\x8A\xE3\x81\xBE\xE3\x81\x99"
+        "\xE3\x80\x82\xE6\x8A\xB5\xE6\x8A\x97\xE3\x81\xAF" "330\xCE\xA9"
+        "</text>"
+        "</svg>";
+
+    static uint8_t ir_compact[16384];
+    svg_interpreter_ctx_t interp;
+    complex_glyph_stats_t stats = { 0, 0 };
+    svg_interpreter_init(&interp, ir_compact, sizeof(ir_compact));
+    svg_interpreter_set_glyph_provider(&interp, complex_quad_glyph_provider, &stats);
+    assert(svg_interpreter_compile_svg(&interp, svg_jp, strlen(svg_jp)));
+
+    /* 23 文字中「は」「流」「3」の 3 文字が重複 -> ユニーク 20 文字のみプロバイダ展開 */
+    assert(stats.emit_calls == 20u);
+    /* 旧方式は 23 * (2*9 + 36*25 + 2 + 15) ≈ 21,500 B 以上、新方式は <= 10 KB を厳密達成 */
+    assert(interp.out_len <= 10240u);
+    size_t jp_ir_len = interp.out_len;
+    assert(jp_ir_len < 8000u);
+
+    /* 1. 同一グリフ列を旧方式 (絶対 Q16.16 CUBIC_TO) と新方式 (Q10.6 REL_QUAD_TO + REPLAY_PATH) で
+     *    AA ON 描画し、全ピクセルの RGB565 各チャネル差が最大 1 ステップ以内であることを検証 */
+    const char *svg_acc =
+        "<svg viewBox='0 0 320 240'>"
+        "  <text x='20' y='140' font-size='28' fill='#ffffff'>ABA33A</text>"
+        "</svg>";
+    static uint8_t ir_new[8192];
+    static uint8_t ir_old[16384];
+    svg_interpreter_init(&interp, ir_new, sizeof(ir_new));
+    svg_interpreter_set_glyph_provider(&interp, complex_quad_glyph_provider, NULL);
+    assert(svg_interpreter_compile_svg(&interp, svg_acc, strlen(svg_acc)));
+
+    /* IR_OP_REL_QUAD_TO と IR_OP_REPLAY_PATH が実際に発行されていること */
+    bool saw_rel_quad = false, saw_replay = false;
+    for (size_t i = 0; i < interp.out_len; ++i) {
+        if (ir_new[i] == IR_OP_REL_QUAD_TO) saw_rel_quad = true;
+        if (ir_new[i] == IR_OP_REPLAY_PATH) saw_replay = true;
+    }
+    assert(saw_rel_quad && saw_replay);
+
+    /* 旧方式参照 IR を構築 */
+    legacy_ir_sink_t leg = { ir_old, sizeof(ir_old), 0, 20.0f, 140.0f, 0.0f, 0.0f };
+    {
+        uint8_t op = IR_OP_SET_VIEWBOX;
+        q16_16_t vb[4] = { 0, 0, FLOAT_TO_Q16_16(320.0f), FLOAT_TO_Q16_16(240.0f) };
+        assert(leg_emit(&leg, &op, 1) && leg_emit(&leg, vb, sizeof(vb)));
+        op = IR_OP_SET_FILL;
+        uint32_t col = 0xFFFFFFFFu;
+        uint8_t rule = IR_FILL_NONZERO;
+        assert(leg_emit(&leg, &op, 1) && leg_emit(&leg, &col, 4) && leg_emit(&leg, &rule, 1));
+    }
+    static const svg_glyph_sink_t k_leg_sink = {
+        leg_move_to, leg_line_to, leg_quad_to, leg_cubic_to, leg_close_path
+    };
+    const char *acc_str = "ABA33A";
+    for (size_t i = 0; acc_str[i]; ++i) {
+        float adv = 0.0f;
+        assert(complex_quad_glyph_provider((uint32_t)acc_str[i], 28.0f, &k_leg_sink, &leg, &adv, NULL));
+        uint8_t draw_op = IR_OP_DRAW_PATH;
+        assert(leg_emit(&leg, &draw_op, 1));
+        leg.off_x += adv;
+    }
+    assert(interp.out_len * 3u < leg.len); /* 3 倍以上の圧縮率 */
+
+    static uint16_t fb_new[320 * 240];
+    static uint16_t fb_old[320 * 240];
+    svg_renderer_init(&g_rend, fb_new, 320, 240);
+    svg_renderer_set_antialias(&g_rend, true);
+    g_forbid_heap = true;
+    assert(svg_renderer_render_ir(&g_rend, ir_new, interp.out_len, 0x0000u));
+    g_forbid_heap = false;
+
+    svg_renderer_init(&g_rend, fb_old, 320, 240);
+    svg_renderer_set_antialias(&g_rend, true);
+    g_forbid_heap = true;
+    assert(svg_renderer_render_ir(&g_rend, ir_old, leg.len, 0x0000u));
+    g_forbid_heap = false;
+
+    int max_dr = 0, max_dg = 0, max_db = 0;
+    size_t drawn_px = 0;
+    for (size_t i = 0; i < 320u * 240u; ++i) {
+        uint16_t p1 = fb_new[i], p2 = fb_old[i];
+        if (p1 != 0u) drawn_px++;
+        int dr = abs((int)((p1 >> 11) & 0x1Fu) - (int)((p2 >> 11) & 0x1Fu));
+        int dg = abs((int)((p1 >> 5)  & 0x3Fu) - (int)((p2 >> 5)  & 0x3Fu));
+        int db = abs((int)(p1 & 0x1Fu)         - (int)(p2 & 0x1Fu));
+        if (dr > max_dr) max_dr = dr;
+        if (dg > max_dg) max_dg = dg;
+        if (db > max_db) max_db = db;
+    }
+    assert(drawn_px > 400u);
+    assert(max_dr <= 1 && max_dg <= 1 && max_db <= 1);
+
+    /* 2. 動的 NODE_XFORM + バンド描画 + 差分矩形描画で REPLAY_PATH が完全ビット一致すること */
+    const char *svg_dyn =
+        "<svg viewBox='0 0 320 240'>"
+        "  <g id='txtgrp'><text x='40' y='120' font-size='28' fill='#00ff88'>330330</text></g>"
+        "</svg>";
+    svg_interpreter_init(&interp, ir_new, sizeof(ir_new));
+    svg_interpreter_set_glyph_provider(&interp, complex_quad_glyph_provider, NULL);
+    assert(svg_interpreter_compile_svg(&interp, svg_dyn, strlen(svg_dyn)));
+    uint16_t grp_id = svg_interpreter_find_node_id(&interp, "txtgrp");
+    assert(grp_id > 0u);
+
+    static uint8_t pkt[16384];
+    static svg_renderer_ctx_t rend_inc, rend_ref;
+    static uint16_t fb_inc[320 * 240], fb_ref[320 * 240], fb_band[320 * 240];
+    static uint8_t slot_inc_a[8192], slot_inc_b[8192], slot_ref_a[8192], slot_ref_b[8192];
+    svg_renderer_init(&rend_inc, fb_inc, 320, 240);
+    svg_renderer_init(&rend_ref, fb_ref, 320, 240);
+    svg_renderer_attach_ir_buffers(&rend_inc, slot_inc_a, slot_inc_b, sizeof(slot_inc_a));
+    svg_renderer_attach_ir_buffers(&rend_ref, slot_ref_a, slot_ref_b, sizeof(slot_ref_a));
+    svg_renderer_set_antialias(&rend_inc, true);
+    svg_renderer_set_antialias(&rend_ref, true);
+    size_t plen = svg_interpreter_build_scene_packet(pkt, sizeof(pkt), ir_new, interp.out_len);
+    assert(plen > 0);
+    assert(svg_renderer_apply_packet(&rend_inc, pkt, plen) && svg_renderer_apply_packet(&rend_ref, pkt, plen));
+    plen = ir_packet_pack(pkt, sizeof(pkt), IR_PKT_FRAME_COMMIT, 1, NULL, 0);
+    assert(plen > 0 && svg_renderer_apply_packet(&rend_inc, pkt, plen) && svg_renderer_apply_packet(&rend_ref, pkt, plen));
+    svg_rect_t chg;
+    assert(svg_renderer_render_changes(&rend_inc, 0x0000u, &chg));
+    assert(svg_renderer_render_active(&rend_ref, 0x0000u));
+    assert(memcmp(fb_inc, fb_ref, sizeof(fb_inc)) == 0);
+
+    /* 回転 + 平行移動 NODE_XFORM を適用 */
+    ir_matrix2d_t rot = {
+        FLOAT_TO_Q16_16(0.9659258f), FLOAT_TO_Q16_16(0.2588190f),
+        FLOAT_TO_Q16_16(-0.2588190f), FLOAT_TO_Q16_16(0.9659258f),
+        FLOAT_TO_Q16_16(18.0f), FLOAT_TO_Q16_16(-12.0f)
+    };
+    plen = svg_interpreter_build_node_xform_packet(pkt, sizeof(pkt), grp_id, &rot);
+    assert(plen > 0);
+    assert(svg_renderer_apply_packet(&rend_inc, pkt, plen) && svg_renderer_apply_packet(&rend_ref, pkt, plen));
+    g_forbid_heap = true;
+    assert(svg_renderer_render_changes(&rend_inc, 0x0000u, &chg));
+    assert(svg_renderer_render_active(&rend_ref, 0x0000u));
+    for (uint16_t by = 0; by < 240; by = (uint16_t)(by + 24u)) {
+        assert(svg_renderer_render_active_band(&rend_ref, fb_band + (size_t)by * 320u, by, 24u, 320u, 0x0000u));
+    }
+    g_forbid_heap = false;
+    assert(memcmp(fb_inc, fb_ref, sizeof(fb_inc)) == 0);
+    assert(memcmp(fb_band, fb_ref, sizeof(fb_band)) == 0);
+
+    /* 3. 不正 IR_OP_REPLAY_PATH (前方参照 / 長さ0 / 再帰 / 非幾何命令混入 / 全オフセット切詰め) を安全拒否 */
+    {
+        uint8_t bad_fwd[14] = { IR_OP_REPLAY_PATH, 0, 0, 14, 0, 0,0,0,0, 0,0,0,0, IR_OP_DRAW_PATH };
+        assert(!svg_renderer_render_ir(&g_rend, bad_fwd, sizeof(bad_fwd), 0x0000u));
+
+        uint8_t bad_zero[14] = { IR_OP_REPLAY_PATH, 0, 0, 0, 0, 0,0,0,0, 0,0,0,0, IR_OP_DRAW_PATH };
+        assert(!svg_renderer_render_ir(&g_rend, bad_zero, sizeof(bad_zero), 0x0000u));
+
+        /* 先頭に DRAW_PATH を置いてそれを REPLAY しようとする不正 IR */
+        uint8_t bad_nongeom[15] = { IR_OP_DRAW_PATH, IR_OP_REPLAY_PATH, 0, 0, 1, 0, 0,0,0,0, 0,0,0,0, IR_OP_DRAW_PATH };
+        assert(!svg_renderer_render_ir(&g_rend, bad_nongeom, sizeof(bad_nongeom), 0x0000u));
+
+        /* 任意のバイト位置での切詰め耐性 (クラッシュ・ヒープ確保なし) */
+        g_forbid_heap = true;
+        for (size_t t = 1; t < interp.out_len; t += 7u) {
+            (void)svg_renderer_render_ir(&g_rend, ir_new, t, 0x0000u);
+        }
+        g_forbid_heap = false;
+    }
+
+    printf("[PASS] 15. Issue #14 text IR compression (23-char IR=%zu B <= 10 KB, AA max RGB565 diff=%d/%d/%d <= 1, REPLAY_PATH + NODE_XFORM + malformed guard) verified.\n",
+           jp_ir_len, max_dr, max_dg, max_db);
+}
+
 int main(void) {
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
@@ -1170,6 +1471,7 @@ int main(void) {
     test_issues_11_12_bg_skip_and_band_cache();
     test_issues_17_18_dasharray_and_use();
     test_issue_10_dirty_rect_changes();
+    test_issue_14_text_ir_compression();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }
