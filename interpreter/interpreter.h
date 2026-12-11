@@ -10,6 +10,7 @@ extern "C" {
 
 #define SVG_MAX_ID_ENTRIES  64u
 #define SVG_MAX_ID_NAME_LEN 32u
+#define SVG_MAX_GLYPH_CACHE 64u
 
 typedef enum {
     SVG_OK = 0,
@@ -66,6 +67,19 @@ typedef struct {
     /* SVG id="..." -> IR node_id バインディング表 (動的アニメーション用) */
     svg_id_binding_t id_table[SVG_MAX_ID_ENTRIES];
     size_t           id_count;
+
+    /* Issue #14: 既出グリフのバイナリ IR 位置キャッシュ (IR_OP_REPLAY_PATH 用) */
+    struct {
+        uint32_t codepoint;
+        q16_16_t font_size_q16;
+        q16_16_t a, b, c, d;
+        q16_16_t origin_x;
+        q16_16_t origin_y;
+        float    advance;
+        uint16_t start_off;
+        uint16_t byte_len;
+    } glyph_cache[SVG_MAX_GLYPH_CACHE];
+    size_t glyph_cache_count;
 } svg_interpreter_ctx_t;
 
 void svg_interpreter_init(svg_interpreter_ctx_t *ctx, uint8_t *out_buf, size_t out_cap);

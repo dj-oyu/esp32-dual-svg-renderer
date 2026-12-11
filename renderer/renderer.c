@@ -1041,6 +1041,271 @@ static bool detect_fullscreen_opaque_bg(
     return false;
 }
 
+/* Issue #14: Q16.16 飽和加算 & Q10.6 -> Q16.16 厳密変換 (C99 符号付きシフト UB 回避) */
+static inline q16_16_t q16_add_sat(q16_16_t a, q16_16_t b) {
+    int64_t s = (int64_t)a + (int64_t)b;
+    if (s > INT32_MAX) return INT32_MAX;
+    if (s < INT32_MIN) return INT32_MIN;
+    return (q16_16_t)s;
+}
+
+static inline q16_16_t q10_6_to_q16(int16_t v) {
+    return (q16_16_t)((int32_t)v * 1024);
+}
+
+typedef struct {
+    path_builder_t         *pb;
+    const ir_matrix2d_t    *active_xform;
+    const viewport_xform_t *vp;
+    q16_16_t ir_cur_x, ir_cur_y;
+    q16_16_t ir_start_x, ir_start_y;
+    float    cur_x, cur_y;
+    float    start_x, start_y;
+    float    path_y_min, path_y_max;
+    bool     has_subpath;
+    bool     subpath_closed;
+    bool     is_banded;
+    uint16_t band_y;
+    uint16_t band_end_y;
+    float    stroke_pad;
+} render_geom_state_t;
+
+static bool exec_render_geom_op(
+    uint8_t op,
+    const uint8_t *ir_buf,
+    size_t limit_len,
+    size_t *pos_io,
+    q16_16_t off_x,
+    q16_16_t off_y,
+    render_geom_state_t *gs
+) {
+    size_t pos = *pos_io;
+    switch (op) {
+        case IR_OP_MOVE_TO:
+        case IR_OP_REL_MOVE_TO: {
+            q16_16_t qx, qy;
+            if (op == IR_OP_MOVE_TO) {
+                if (pos + 8u > limit_len) return false;
+                memcpy(&qx, ir_buf + pos, 4); pos += 4;
+                memcpy(&qy, ir_buf + pos, 4); pos += 4;
+            } else {
+                if (pos + 4u > limit_len) return false;
+                int16_t dx, dy;
+                memcpy(&dx, ir_buf + pos, 2); pos += 2;
+                memcpy(&dy, ir_buf + pos, 2); pos += 2;
+                qx = q16_add_sat(gs->ir_cur_x, q10_6_to_q16(dx));
+                qy = q16_add_sat(gs->ir_cur_y, q10_6_to_q16(dy));
+            }
+            if (gs->has_subpath && !gs->subpath_closed) {
+                pb_add_segment(gs->pb, gs->cur_x, gs->cur_y, gs->start_x, gs->start_y, false);
+            }
+            gs->ir_cur_x = gs->ir_start_x = qx;
+            gs->ir_cur_y = gs->ir_start_y = qy;
+            transform_to_screen(gs->active_xform, gs->vp,
+                                q16_add_sat(qx, off_x), q16_add_sat(qy, off_y),
+                                &gs->cur_x, &gs->cur_y);
+            if (gs->cur_y < gs->path_y_min) gs->path_y_min = gs->cur_y;
+            if (gs->cur_y > gs->path_y_max) gs->path_y_max = gs->cur_y;
+            gs->start_x = gs->cur_x;
+            gs->start_y = gs->cur_y;
+            gs->has_subpath = true;
+            gs->subpath_closed = false;
+            *pos_io = pos;
+            return true;
+        }
+        case IR_OP_LINE_TO:
+        case IR_OP_REL_LINE_TO: {
+            q16_16_t qx, qy;
+            if (op == IR_OP_LINE_TO) {
+                if (pos + 8u > limit_len) return false;
+                memcpy(&qx, ir_buf + pos, 4); pos += 4;
+                memcpy(&qy, ir_buf + pos, 4); pos += 4;
+            } else {
+                if (pos + 4u > limit_len) return false;
+                int16_t dx, dy;
+                memcpy(&dx, ir_buf + pos, 2); pos += 2;
+                memcpy(&dy, ir_buf + pos, 2); pos += 2;
+                qx = q16_add_sat(gs->ir_cur_x, q10_6_to_q16(dx));
+                qy = q16_add_sat(gs->ir_cur_y, q10_6_to_q16(dy));
+            }
+            float nx, ny;
+            transform_to_screen(gs->active_xform, gs->vp,
+                                q16_add_sat(qx, off_x), q16_add_sat(qy, off_y),
+                                &nx, &ny);
+            if (ny < gs->path_y_min) gs->path_y_min = ny;
+            if (ny > gs->path_y_max) gs->path_y_max = ny;
+            if (!gs->has_subpath) {
+                gs->ir_start_x = gs->ir_cur_x = qx;
+                gs->ir_start_y = gs->ir_cur_y = qy;
+                gs->start_x = gs->cur_x = nx;
+                gs->start_y = gs->cur_y = ny;
+                gs->has_subpath = true;
+            } else {
+                pb_add_segment(gs->pb, gs->cur_x, gs->cur_y, nx, ny, true);
+                gs->ir_cur_x = qx;
+                gs->ir_cur_y = qy;
+                gs->cur_x = nx;
+                gs->cur_y = ny;
+            }
+            *pos_io = pos;
+            return true;
+        }
+        case IR_OP_QUAD_TO:
+        case IR_OP_REL_QUAD_TO: {
+            q16_16_t qx1, qy1, qx2, qy2;
+            if (op == IR_OP_QUAD_TO) {
+                if (pos + 16u > limit_len) return false;
+                memcpy(&qx1, ir_buf + pos, 4); pos += 4;
+                memcpy(&qy1, ir_buf + pos, 4); pos += 4;
+                memcpy(&qx2, ir_buf + pos, 4); pos += 4;
+                memcpy(&qy2, ir_buf + pos, 4); pos += 4;
+            } else {
+                if (pos + 8u > limit_len) return false;
+                int16_t d1x, d1y, d2x, d2y;
+                memcpy(&d1x, ir_buf + pos, 2); pos += 2;
+                memcpy(&d1y, ir_buf + pos, 2); pos += 2;
+                memcpy(&d2x, ir_buf + pos, 2); pos += 2;
+                memcpy(&d2y, ir_buf + pos, 2); pos += 2;
+                qx1 = q16_add_sat(gs->ir_cur_x, q10_6_to_q16(d1x));
+                qy1 = q16_add_sat(gs->ir_cur_y, q10_6_to_q16(d1y));
+                qx2 = q16_add_sat(gs->ir_cur_x, q10_6_to_q16(d2x));
+                qy2 = q16_add_sat(gs->ir_cur_y, q10_6_to_q16(d2y));
+            }
+            float x1, y1, x2, y2;
+            transform_to_screen(gs->active_xform, gs->vp,
+                                q16_add_sat(qx1, off_x), q16_add_sat(qy1, off_y),
+                                &x1, &y1);
+            transform_to_screen(gs->active_xform, gs->vp,
+                                q16_add_sat(qx2, off_x), q16_add_sat(qy2, off_y),
+                                &x2, &y2);
+            if (!gs->has_subpath) {
+                if (y2 < gs->path_y_min) gs->path_y_min = y2;
+                if (y2 > gs->path_y_max) gs->path_y_max = y2;
+                gs->ir_start_x = gs->ir_cur_x = qx2;
+                gs->ir_start_y = gs->ir_cur_y = qy2;
+                gs->start_x = gs->cur_x = x2;
+                gs->start_y = gs->cur_y = y2;
+                gs->has_subpath = true;
+            } else {
+                float cy_min = gs->cur_y, cy_max = gs->cur_y;
+                if (y1 < cy_min) cy_min = y1;
+                if (y1 > cy_max) cy_max = y1;
+                if (y2 < cy_min) cy_min = y2;
+                if (y2 > cy_max) cy_max = y2;
+                if (cy_min < gs->path_y_min) gs->path_y_min = cy_min;
+                if (cy_max > gs->path_y_max) gs->path_y_max = cy_max;
+
+                bool skip_flatten = false;
+                if (gs->is_banded &&
+                    (cy_max <= (float)gs->band_y - gs->stroke_pad ||
+                     cy_min >= (float)gs->band_end_y + gs->stroke_pad)) {
+                    skip_flatten = true;
+                }
+                if (!skip_flatten) {
+                    float c1x = gs->cur_x + (2.0f / 3.0f) * (x1 - gs->cur_x);
+                    float c1y = gs->cur_y + (2.0f / 3.0f) * (y1 - gs->cur_y);
+                    float c2x = x2 + (2.0f / 3.0f) * (x1 - x2);
+                    float c2y = y2 + (2.0f / 3.0f) * (y1 - y2);
+                    pb_flatten_cubic(gs->pb, gs->cur_x, gs->cur_y, c1x, c1y, c2x, c2y, x2, y2, true);
+                }
+                gs->ir_cur_x = qx2;
+                gs->ir_cur_y = qy2;
+                gs->cur_x = x2;
+                gs->cur_y = y2;
+            }
+            *pos_io = pos;
+            return true;
+        }
+        case IR_OP_CUBIC_TO:
+        case IR_OP_REL_CUBIC_TO: {
+            q16_16_t qx1, qy1, qx2, qy2, qx3, qy3;
+            if (op == IR_OP_CUBIC_TO) {
+                if (pos + 24u > limit_len) return false;
+                memcpy(&qx1, ir_buf + pos, 4); pos += 4;
+                memcpy(&qy1, ir_buf + pos, 4); pos += 4;
+                memcpy(&qx2, ir_buf + pos, 4); pos += 4;
+                memcpy(&qy2, ir_buf + pos, 4); pos += 4;
+                memcpy(&qx3, ir_buf + pos, 4); pos += 4;
+                memcpy(&qy3, ir_buf + pos, 4); pos += 4;
+            } else {
+                if (pos + 12u > limit_len) return false;
+                int16_t d1x, d1y, d2x, d2y, d3x, d3y;
+                memcpy(&d1x, ir_buf + pos, 2); pos += 2;
+                memcpy(&d1y, ir_buf + pos, 2); pos += 2;
+                memcpy(&d2x, ir_buf + pos, 2); pos += 2;
+                memcpy(&d2y, ir_buf + pos, 2); pos += 2;
+                memcpy(&d3x, ir_buf + pos, 2); pos += 2;
+                memcpy(&d3y, ir_buf + pos, 2); pos += 2;
+                qx1 = q16_add_sat(gs->ir_cur_x, q10_6_to_q16(d1x));
+                qy1 = q16_add_sat(gs->ir_cur_y, q10_6_to_q16(d1y));
+                qx2 = q16_add_sat(gs->ir_cur_x, q10_6_to_q16(d2x));
+                qy2 = q16_add_sat(gs->ir_cur_y, q10_6_to_q16(d2y));
+                qx3 = q16_add_sat(gs->ir_cur_x, q10_6_to_q16(d3x));
+                qy3 = q16_add_sat(gs->ir_cur_y, q10_6_to_q16(d3y));
+            }
+            float x1, y1, x2, y2, x3, y3;
+            transform_to_screen(gs->active_xform, gs->vp,
+                                q16_add_sat(qx1, off_x), q16_add_sat(qy1, off_y),
+                                &x1, &y1);
+            transform_to_screen(gs->active_xform, gs->vp,
+                                q16_add_sat(qx2, off_x), q16_add_sat(qy2, off_y),
+                                &x2, &y2);
+            transform_to_screen(gs->active_xform, gs->vp,
+                                q16_add_sat(qx3, off_x), q16_add_sat(qy3, off_y),
+                                &x3, &y3);
+            if (!gs->has_subpath) {
+                if (y3 < gs->path_y_min) gs->path_y_min = y3;
+                if (y3 > gs->path_y_max) gs->path_y_max = y3;
+                gs->ir_start_x = gs->ir_cur_x = qx3;
+                gs->ir_start_y = gs->ir_cur_y = qy3;
+                gs->start_x = gs->cur_x = x3;
+                gs->start_y = gs->cur_y = y3;
+                gs->has_subpath = true;
+            } else {
+                float cy_min = gs->cur_y, cy_max = gs->cur_y;
+                if (y1 < cy_min) cy_min = y1;
+                if (y1 > cy_max) cy_max = y1;
+                if (y2 < cy_min) cy_min = y2;
+                if (y2 > cy_max) cy_max = y2;
+                if (y3 < cy_min) cy_min = y3;
+                if (y3 > cy_max) cy_max = y3;
+                if (cy_min < gs->path_y_min) gs->path_y_min = cy_min;
+                if (cy_max > gs->path_y_max) gs->path_y_max = cy_max;
+
+                bool skip_flatten = false;
+                if (gs->is_banded &&
+                    (cy_max <= (float)gs->band_y - gs->stroke_pad ||
+                     cy_min >= (float)gs->band_end_y + gs->stroke_pad)) {
+                    skip_flatten = true;
+                }
+                if (!skip_flatten) {
+                    pb_flatten_cubic(gs->pb, gs->cur_x, gs->cur_y, x1, y1, x2, y2, x3, y3, true);
+                }
+                gs->ir_cur_x = qx3;
+                gs->ir_cur_y = qy3;
+                gs->cur_x = x3;
+                gs->cur_y = y3;
+            }
+            *pos_io = pos;
+            return true;
+        }
+        case IR_OP_CLOSE_PATH: {
+            if (gs->has_subpath && !gs->subpath_closed) {
+                pb_add_segment(gs->pb, gs->cur_x, gs->cur_y, gs->start_x, gs->start_y, true);
+                gs->ir_cur_x = gs->ir_start_x;
+                gs->ir_cur_y = gs->ir_start_y;
+                gs->cur_x = gs->start_x;
+                gs->cur_y = gs->start_y;
+                gs->subpath_closed = true;
+            }
+            *pos_io = pos;
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
 static bool render_ir_rect_with(
     svg_renderer_ctx_t *ctx,
     const svg_render_node_table_t *nt,
@@ -1123,13 +1388,16 @@ static bool render_ir_rect_with(
     size_t geom_start_off = 0u;
     bool   geom_active = false;
     bool   geom_clean = true;
-    float  path_y_min = 1e9f;
-    float  path_y_max = -1e9f;
 
-    float cur_x = 0.0f, cur_y = 0.0f;
-    float start_x = 0.0f, start_y = 0.0f;
-    bool  has_subpath = false;
-    bool  subpath_closed = false;
+    render_geom_state_t gs;
+    memset(&gs, 0, sizeof(gs));
+    gs.pb = &pb;
+    gs.vp = &vp;
+    gs.path_y_min = 1e9f;
+    gs.path_y_max = -1e9f;
+    gs.is_banded = is_banded;
+    gs.band_y = band_y;
+    gs.band_end_y = band_end_y;
 
     while (pos < ir_len) {
         if (use_cache) {
@@ -1221,130 +1489,79 @@ static bool render_ir_rect_with(
                 stroke_width = Q16_16_TO_FLOAT(qw);
                 break;
             }
-            case IR_OP_MOVE_TO: {
-                if (!geom_active) {
-                    geom_start_off = op_off;
-                    geom_active = true;
-                    geom_clean = true;
-                }
-                if (pos + sizeof(q16_16_t) * 2 > ir_len) return false;
-                q16_16_t qx, qy;
-                memcpy(&qx, ir_buf + pos, 4); pos += 4;
-                memcpy(&qy, ir_buf + pos, 4); pos += 4;
-                if (has_subpath && !subpath_closed) {
-                    pb_add_segment(&pb, cur_x, cur_y, start_x, start_y, false);
-                }
-                transform_to_screen(active_xform, &vp, qx, qy, &cur_x, &cur_y);
-                if (cur_y < path_y_min) path_y_min = cur_y;
-                if (cur_y > path_y_max) path_y_max = cur_y;
-                start_x = cur_x;
-                start_y = cur_y;
-                has_subpath = true;
-                subpath_closed = false;
-                break;
-            }
-            case IR_OP_LINE_TO: {
-                if (!geom_active) {
-                    geom_start_off = op_off;
-                    geom_active = true;
-                    geom_clean = true;
-                }
-                if (pos + sizeof(q16_16_t) * 2 > ir_len) return false;
-                q16_16_t qx, qy;
-                memcpy(&qx, ir_buf + pos, 4); pos += 4;
-                memcpy(&qy, ir_buf + pos, 4); pos += 4;
-                float nx, ny;
-                transform_to_screen(active_xform, &vp, qx, qy, &nx, &ny);
-                if (ny < path_y_min) path_y_min = ny;
-                if (ny > path_y_max) path_y_max = ny;
-                if (!has_subpath) {
-                    start_x = cur_x = nx;
-                    start_y = cur_y = ny;
-                    has_subpath = true;
-                } else {
-                    pb_add_segment(&pb, cur_x, cur_y, nx, ny, true);
-                    cur_x = nx;
-                    cur_y = ny;
-                }
-                break;
-            }
-            case IR_OP_CUBIC_TO: {
-                if (!geom_active) {
-                    geom_start_off = op_off;
-                    geom_active = true;
-                    geom_clean = true;
-                }
-                if (pos + sizeof(q16_16_t) * 6 > ir_len) return false;
-                q16_16_t qx1, qy1, qx2, qy2, qx3, qy3;
-                memcpy(&qx1, ir_buf + pos, 4); pos += 4;
-                memcpy(&qy1, ir_buf + pos, 4); pos += 4;
-                memcpy(&qx2, ir_buf + pos, 4); pos += 4;
-                memcpy(&qy2, ir_buf + pos, 4); pos += 4;
-                memcpy(&qx3, ir_buf + pos, 4); pos += 4;
-                memcpy(&qy3, ir_buf + pos, 4); pos += 4;
-                float x1, y1, x2, y2, x3, y3;
-                transform_to_screen(active_xform, &vp, qx1, qy1, &x1, &y1);
-                transform_to_screen(active_xform, &vp, qx2, qy2, &x2, &y2);
-                transform_to_screen(active_xform, &vp, qx3, qy3, &x3, &y3);
-                if (!has_subpath) {
-                    if (y3 < path_y_min) path_y_min = y3;
-                    if (y3 > path_y_max) path_y_max = y3;
-                    start_x = cur_x = x3;
-                    start_y = cur_y = y3;
-                    has_subpath = true;
-                } else {
-                    /* 凸包 Y 範囲によるバンド外 3 次ベジェ平坦化スキップ */
-                    float cy_min = cur_y;
-                    float cy_max = cur_y;
-                    if (y1 < cy_min) cy_min = y1;
-                    if (y1 > cy_max) cy_max = y1;
-                    if (y2 < cy_min) cy_min = y2;
-                    if (y2 > cy_max) cy_max = y2;
-                    if (y3 < cy_min) cy_min = y3;
-                    if (y3 > cy_max) cy_max = y3;
-                    if (cy_min < path_y_min) path_y_min = cy_min;
-                    if (cy_max > path_y_max) path_y_max = cy_max;
-
-                    bool skip_flatten = false;
-                    if (is_banded) {
-                        uint32_t eff_st = stroke_rgba;
-                        float    eff_sw_cur = stroke_width;
-                        if (active_node > 0 && active_node < IR_MAX_NODES && nt->style_override[active_node]) {
-                            const ir_node_style_payload_t *ov = &nt->styles[active_node];
-                            if (ov->mask & IR_STYLE_MASK_STROKE)       eff_st = ov->stroke_rgba;
-                            if (ov->mask & IR_STYLE_MASK_STROKE_WIDTH) eff_sw_cur = Q16_16_TO_FLOAT(ov->stroke_width);
-                        }
-                        float pad = ((eff_st & 0xFFu) != 0u && eff_sw_cur > 0.0f)
-                                    ? (eff_sw_cur * vp.scale * 0.5f + 1.5f) : 0.0f;
-                        if (cy_max <= (float)band_y - pad || cy_min >= (float)band_end_y + pad) {
-                            skip_flatten = true;
-                        }
-                    }
-                    if (!skip_flatten) {
-                        pb_flatten_cubic(&pb, cur_x, cur_y, x1, y1, x2, y2, x3, y3, true);
-                    }
-                    cur_x = x3;
-                    cur_y = y3;
-                }
-                break;
-            }
+            case IR_OP_MOVE_TO:
+            case IR_OP_LINE_TO:
+            case IR_OP_QUAD_TO:
+            case IR_OP_CUBIC_TO:
+            case IR_OP_REL_MOVE_TO:
+            case IR_OP_REL_LINE_TO:
+            case IR_OP_REL_QUAD_TO:
+            case IR_OP_REL_CUBIC_TO:
             case IR_OP_CLOSE_PATH: {
                 if (!geom_active) {
                     geom_start_off = op_off;
                     geom_active = true;
                     geom_clean = true;
                 }
-                if (has_subpath && !subpath_closed) {
-                    pb_add_segment(&pb, cur_x, cur_y, start_x, start_y, true);
-                    cur_x = start_x;
-                    cur_y = start_y;
-                    subpath_closed = true;
+                gs.active_xform = active_xform;
+                if (is_banded) {
+                    uint32_t eff_st = stroke_rgba;
+                    float    eff_sw_cur = stroke_width;
+                    if (active_node > 0 && active_node < IR_MAX_NODES && nt->style_override[active_node]) {
+                        const ir_node_style_payload_t *ov = &nt->styles[active_node];
+                        if (ov->mask & IR_STYLE_MASK_STROKE)       eff_st = ov->stroke_rgba;
+                        if (ov->mask & IR_STYLE_MASK_STROKE_WIDTH) eff_sw_cur = Q16_16_TO_FLOAT(ov->stroke_width);
+                    }
+                    gs.stroke_pad = ((eff_st & 0xFFu) != 0u && eff_sw_cur > 0.0f)
+                                    ? (eff_sw_cur * vp.scale * 0.5f + 1.5f) : 0.0f;
+                } else {
+                    gs.stroke_pad = 0.0f;
+                }
+                if (!exec_render_geom_op(op, ir_buf, ir_len, &pos, 0, 0, &gs)) return false;
+                break;
+            }
+            case IR_OP_REPLAY_PATH: {
+                if (!geom_active) {
+                    geom_start_off = op_off;
+                    geom_active = true;
+                    geom_clean = true;
+                }
+                if (pos + 12u > ir_len) return false;
+                uint16_t start_off, byte_len;
+                q16_16_t dx, dy;
+                memcpy(&start_off, ir_buf + pos, 2); pos += 2;
+                memcpy(&byte_len,  ir_buf + pos, 2); pos += 2;
+                memcpy(&dx,        ir_buf + pos, 4); pos += 4;
+                memcpy(&dy,        ir_buf + pos, 4); pos += 4;
+                /* 厳密な前方参照禁止 + 境界検査により非再帰・無限ループ不可能を保証 */
+                if (byte_len == 0u || (size_t)start_off + (size_t)byte_len > op_off) return false;
+
+                gs.active_xform = active_xform;
+                if (is_banded) {
+                    uint32_t eff_st = stroke_rgba;
+                    float    eff_sw_cur = stroke_width;
+                    if (active_node > 0 && active_node < IR_MAX_NODES && nt->style_override[active_node]) {
+                        const ir_node_style_payload_t *ov = &nt->styles[active_node];
+                        if (ov->mask & IR_STYLE_MASK_STROKE)       eff_st = ov->stroke_rgba;
+                        if (ov->mask & IR_STYLE_MASK_STROKE_WIDTH) eff_sw_cur = Q16_16_TO_FLOAT(ov->stroke_width);
+                    }
+                    gs.stroke_pad = ((eff_st & 0xFFu) != 0u && eff_sw_cur > 0.0f)
+                                    ? (eff_sw_cur * vp.scale * 0.5f + 1.5f) : 0.0f;
+                } else {
+                    gs.stroke_pad = 0.0f;
+                }
+
+                size_t rpos = (size_t)start_off;
+                size_t rend = (size_t)start_off + (size_t)byte_len;
+                while (rpos < rend) {
+                    uint8_t rop = ir_buf[rpos++];
+                    if (!exec_render_geom_op(rop, ir_buf, rend, &rpos, dx, dy, &gs)) return false;
                 }
                 break;
             }
             case IR_OP_DRAW_PATH: {
-                if (has_subpath && !subpath_closed) {
-                    pb_add_segment(&pb, cur_x, cur_y, start_x, start_y, false);
+                if (gs.has_subpath && !gs.subpath_closed) {
+                    pb_add_segment(&pb, gs.cur_x, gs.cur_y, gs.start_x, gs.start_y, false);
                 }
 
                 uint32_t eff_fill = fill_rgba;
@@ -1370,23 +1587,25 @@ static bool render_ir_rect_with(
                     svg_band_path_entry_t *ent = &ctx->band_paths[ctx->band_cache_count++];
                     ent->start_off = (uint32_t)geom_start_off;
                     ent->end_off   = (uint32_t)pos;
-                    if ((!has_fill && !has_stroke) || path_y_min > path_y_max) {
+                    if ((!has_fill && !has_stroke) || gs.path_y_min > gs.path_y_max) {
                         ent->y_min = 32767;
                         ent->y_max = -32768;
                     } else {
                         float pad = has_stroke ? (eff_sw * vp.scale * 0.5f + 1.5f) : 0.0f;
-                        ent->y_min = clamp_y_i16(floorf(path_y_min - pad));
-                        ent->y_max = clamp_y_i16(ceilf(path_y_max + pad));
+                        ent->y_min = clamp_y_i16(floorf(gs.path_y_min - pad));
+                        ent->y_max = clamp_y_i16(ceilf(gs.path_y_max + pad));
                     }
                 }
 
                 pb_reset(&pb, ctx);
-                has_subpath = false;
-                subpath_closed = false;
+                gs.ir_cur_x = gs.ir_cur_y = 0;
+                gs.ir_start_x = gs.ir_start_y = 0;
+                gs.has_subpath = false;
+                gs.subpath_closed = false;
                 geom_active = false;
                 geom_clean = true;
-                path_y_min = 1e9f;
-                path_y_max = -1e9f;
+                gs.path_y_min = 1e9f;
+                gs.path_y_max = -1e9f;
                 break;
             }
             default:
@@ -1439,6 +1658,165 @@ static void bbox_expand(svg_node_bbox_t *b, int32_t x0, int32_t y0, int32_t x1, 
 
 /* Issue #10: ノードごとのスクリーン空間バウンディングボックス（線幅・AA余白込み）を高速算出。
  * 3次ベジェは制御点凸包で安全側に包含するため平坦化ゼロ・ヒープゼロ。 */
+typedef struct {
+    const ir_matrix2d_t    *active_xform;
+    const viewport_xform_t *vp;
+    q16_16_t ir_cur_x, ir_cur_y;
+    q16_16_t ir_start_x, ir_start_y;
+    float    pmin_x, pmax_x, pmin_y, pmax_y;
+    bool     has_subpath;
+} bbox_geom_state_t;
+
+static inline void bbox_geom_expand_pt(bbox_geom_state_t *bs, q16_16_t qx, q16_16_t qy,
+                                       q16_16_t off_x, q16_16_t off_y) {
+    float x, y;
+    transform_to_screen(bs->active_xform, bs->vp,
+                        q16_add_sat(qx, off_x), q16_add_sat(qy, off_y), &x, &y);
+    if (x < bs->pmin_x) bs->pmin_x = x;
+    if (x > bs->pmax_x) bs->pmax_x = x;
+    if (y < bs->pmin_y) bs->pmin_y = y;
+    if (y > bs->pmax_y) bs->pmax_y = y;
+}
+
+static bool exec_bbox_geom_op(
+    uint8_t op,
+    const uint8_t *ir_buf,
+    size_t limit_len,
+    size_t *pos_io,
+    q16_16_t off_x,
+    q16_16_t off_y,
+    bbox_geom_state_t *bs
+) {
+    size_t pos = *pos_io;
+    switch (op) {
+        case IR_OP_MOVE_TO:
+        case IR_OP_REL_MOVE_TO: {
+            q16_16_t qx, qy;
+            if (op == IR_OP_MOVE_TO) {
+                if (pos + 8u > limit_len) return false;
+                memcpy(&qx, ir_buf + pos, 4); pos += 4;
+                memcpy(&qy, ir_buf + pos, 4); pos += 4;
+            } else {
+                if (pos + 4u > limit_len) return false;
+                int16_t dx, dy;
+                memcpy(&dx, ir_buf + pos, 2); pos += 2;
+                memcpy(&dy, ir_buf + pos, 2); pos += 2;
+                qx = q16_add_sat(bs->ir_cur_x, q10_6_to_q16(dx));
+                qy = q16_add_sat(bs->ir_cur_y, q10_6_to_q16(dy));
+            }
+            bs->ir_cur_x = bs->ir_start_x = qx;
+            bs->ir_cur_y = bs->ir_start_y = qy;
+            bs->has_subpath = true;
+            bbox_geom_expand_pt(bs, qx, qy, off_x, off_y);
+            *pos_io = pos;
+            return true;
+        }
+        case IR_OP_LINE_TO:
+        case IR_OP_REL_LINE_TO: {
+            q16_16_t qx, qy;
+            if (op == IR_OP_LINE_TO) {
+                if (pos + 8u > limit_len) return false;
+                memcpy(&qx, ir_buf + pos, 4); pos += 4;
+                memcpy(&qy, ir_buf + pos, 4); pos += 4;
+            } else {
+                if (pos + 4u > limit_len) return false;
+                int16_t dx, dy;
+                memcpy(&dx, ir_buf + pos, 2); pos += 2;
+                memcpy(&dy, ir_buf + pos, 2); pos += 2;
+                qx = q16_add_sat(bs->ir_cur_x, q10_6_to_q16(dx));
+                qy = q16_add_sat(bs->ir_cur_y, q10_6_to_q16(dy));
+            }
+            if (!bs->has_subpath) {
+                bs->ir_start_x = qx; bs->ir_start_y = qy;
+                bs->has_subpath = true;
+            }
+            bs->ir_cur_x = qx; bs->ir_cur_y = qy;
+            bbox_geom_expand_pt(bs, qx, qy, off_x, off_y);
+            *pos_io = pos;
+            return true;
+        }
+        case IR_OP_QUAD_TO:
+        case IR_OP_REL_QUAD_TO: {
+            q16_16_t qx1, qy1, qx2, qy2;
+            if (op == IR_OP_QUAD_TO) {
+                if (pos + 16u > limit_len) return false;
+                memcpy(&qx1, ir_buf + pos, 4); pos += 4;
+                memcpy(&qy1, ir_buf + pos, 4); pos += 4;
+                memcpy(&qx2, ir_buf + pos, 4); pos += 4;
+                memcpy(&qy2, ir_buf + pos, 4); pos += 4;
+            } else {
+                if (pos + 8u > limit_len) return false;
+                int16_t d1x, d1y, d2x, d2y;
+                memcpy(&d1x, ir_buf + pos, 2); pos += 2;
+                memcpy(&d1y, ir_buf + pos, 2); pos += 2;
+                memcpy(&d2x, ir_buf + pos, 2); pos += 2;
+                memcpy(&d2y, ir_buf + pos, 2); pos += 2;
+                qx1 = q16_add_sat(bs->ir_cur_x, q10_6_to_q16(d1x));
+                qy1 = q16_add_sat(bs->ir_cur_y, q10_6_to_q16(d1y));
+                qx2 = q16_add_sat(bs->ir_cur_x, q10_6_to_q16(d2x));
+                qy2 = q16_add_sat(bs->ir_cur_y, q10_6_to_q16(d2y));
+            }
+            if (!bs->has_subpath) {
+                bs->ir_start_x = qx2; bs->ir_start_y = qy2;
+                bs->has_subpath = true;
+            }
+            bs->ir_cur_x = qx2; bs->ir_cur_y = qy2;
+            bbox_geom_expand_pt(bs, qx1, qy1, off_x, off_y);
+            bbox_geom_expand_pt(bs, qx2, qy2, off_x, off_y);
+            *pos_io = pos;
+            return true;
+        }
+        case IR_OP_CUBIC_TO:
+        case IR_OP_REL_CUBIC_TO: {
+            q16_16_t qx1, qy1, qx2, qy2, qx3, qy3;
+            if (op == IR_OP_CUBIC_TO) {
+                if (pos + 24u > limit_len) return false;
+                memcpy(&qx1, ir_buf + pos, 4); pos += 4;
+                memcpy(&qy1, ir_buf + pos, 4); pos += 4;
+                memcpy(&qx2, ir_buf + pos, 4); pos += 4;
+                memcpy(&qy2, ir_buf + pos, 4); pos += 4;
+                memcpy(&qx3, ir_buf + pos, 4); pos += 4;
+                memcpy(&qy3, ir_buf + pos, 4); pos += 4;
+            } else {
+                if (pos + 12u > limit_len) return false;
+                int16_t d1x, d1y, d2x, d2y, d3x, d3y;
+                memcpy(&d1x, ir_buf + pos, 2); pos += 2;
+                memcpy(&d1y, ir_buf + pos, 2); pos += 2;
+                memcpy(&d2x, ir_buf + pos, 2); pos += 2;
+                memcpy(&d2y, ir_buf + pos, 2); pos += 2;
+                memcpy(&d3x, ir_buf + pos, 2); pos += 2;
+                memcpy(&d3y, ir_buf + pos, 2); pos += 2;
+                qx1 = q16_add_sat(bs->ir_cur_x, q10_6_to_q16(d1x));
+                qy1 = q16_add_sat(bs->ir_cur_y, q10_6_to_q16(d1y));
+                qx2 = q16_add_sat(bs->ir_cur_x, q10_6_to_q16(d2x));
+                qy2 = q16_add_sat(bs->ir_cur_y, q10_6_to_q16(d2y));
+                qx3 = q16_add_sat(bs->ir_cur_x, q10_6_to_q16(d3x));
+                qy3 = q16_add_sat(bs->ir_cur_y, q10_6_to_q16(d3y));
+            }
+            if (!bs->has_subpath) {
+                bs->ir_start_x = qx3; bs->ir_start_y = qy3;
+                bs->has_subpath = true;
+            }
+            bs->ir_cur_x = qx3; bs->ir_cur_y = qy3;
+            bbox_geom_expand_pt(bs, qx1, qy1, off_x, off_y);
+            bbox_geom_expand_pt(bs, qx2, qy2, off_x, off_y);
+            bbox_geom_expand_pt(bs, qx3, qy3, off_x, off_y);
+            *pos_io = pos;
+            return true;
+        }
+        case IR_OP_CLOSE_PATH: {
+            if (bs->has_subpath) {
+                bs->ir_cur_x = bs->ir_start_x;
+                bs->ir_cur_y = bs->ir_start_y;
+            }
+            *pos_io = pos;
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
 static bool compute_node_bboxes(
     const svg_renderer_ctx_t *ctx,
     const svg_render_node_table_t *nt,
@@ -1457,9 +1835,13 @@ static bool compute_node_bboxes(
     uint32_t stroke_rgba = 0u;
     float    stroke_width = 0.0f;
 
-    float pmin_x = 1e9f, pmax_x = -1e9f, pmin_y = 1e9f, pmax_y = -1e9f;
+    bbox_geom_state_t bs;
+    memset(&bs, 0, sizeof(bs));
+    bs.vp = &vp;
+    bs.pmin_x = 1e9f; bs.pmax_x = -1e9f; bs.pmin_y = 1e9f; bs.pmax_y = -1e9f;
     size_t pos = 0;
     while (pos < ir_len) {
+        size_t op_off = pos;
         uint8_t op = ir_buf[pos++];
         const ir_matrix2d_t *active_xform = &node_stack[nsp].xform;
         uint16_t active_node = node_stack[nsp].node_id;
@@ -1516,38 +1898,38 @@ static bool compute_node_bboxes(
                 break;
             }
             case IR_OP_MOVE_TO:
-            case IR_OP_LINE_TO: {
-                if (pos + 8u > ir_len) return false;
-                q16_16_t qx, qy;
-                memcpy(&qx, ir_buf + pos, 4); pos += 4;
-                memcpy(&qy, ir_buf + pos, 4); pos += 4;
-                float x, y;
-                transform_to_screen(active_xform, &vp, qx, qy, &x, &y);
-                if (x < pmin_x) pmin_x = x;
-                if (x > pmax_x) pmax_x = x;
-                if (y < pmin_y) pmin_y = y;
-                if (y > pmax_y) pmax_y = y;
+            case IR_OP_LINE_TO:
+            case IR_OP_QUAD_TO:
+            case IR_OP_CUBIC_TO:
+            case IR_OP_REL_MOVE_TO:
+            case IR_OP_REL_LINE_TO:
+            case IR_OP_REL_QUAD_TO:
+            case IR_OP_REL_CUBIC_TO:
+            case IR_OP_CLOSE_PATH: {
+                bs.active_xform = active_xform;
+                if (!exec_bbox_geom_op(op, ir_buf, ir_len, &pos, 0, 0, &bs)) return false;
                 break;
             }
-            case IR_OP_CUBIC_TO: {
-                if (pos + 24u > ir_len) return false;
-                for (int k = 0; k < 3; ++k) {
-                    q16_16_t qx, qy;
-                    memcpy(&qx, ir_buf + pos, 4); pos += 4;
-                    memcpy(&qy, ir_buf + pos, 4); pos += 4;
-                    float x, y;
-                    transform_to_screen(active_xform, &vp, qx, qy, &x, &y);
-                    if (x < pmin_x) pmin_x = x;
-                    if (x > pmax_x) pmax_x = x;
-                    if (y < pmin_y) pmin_y = y;
-                    if (y > pmax_y) pmax_y = y;
+            case IR_OP_REPLAY_PATH: {
+                if (pos + 12u > ir_len) return false;
+                uint16_t start_off, byte_len;
+                q16_16_t dx, dy;
+                memcpy(&start_off, ir_buf + pos, 2); pos += 2;
+                memcpy(&byte_len,  ir_buf + pos, 2); pos += 2;
+                memcpy(&dx,        ir_buf + pos, 4); pos += 4;
+                memcpy(&dy,        ir_buf + pos, 4); pos += 4;
+                if (byte_len == 0u || (size_t)start_off + (size_t)byte_len > op_off) return false;
+                bs.active_xform = active_xform;
+                size_t rpos = (size_t)start_off;
+                size_t rend = (size_t)start_off + (size_t)byte_len;
+                while (rpos < rend) {
+                    uint8_t rop = ir_buf[rpos++];
+                    if (!exec_bbox_geom_op(rop, ir_buf, rend, &rpos, dx, dy, &bs)) return false;
                 }
                 break;
             }
-            case IR_OP_CLOSE_PATH:
-                break;
             case IR_OP_DRAW_PATH: {
-                if (nsp > 0 && pmin_x <= pmax_x && pmin_y <= pmax_y) {
+                if (nsp > 0 && bs.pmin_x <= bs.pmax_x && bs.pmin_y <= bs.pmax_y) {
                     uint32_t eff_fill = fill_rgba;
                     uint32_t eff_stroke = stroke_rgba;
                     float    eff_sw = stroke_width;
@@ -1561,10 +1943,10 @@ static bool compute_node_bboxes(
                     bool has_stroke = ((eff_stroke & 0xFFu) != 0u && eff_sw > 0.0f);
                     if (has_fill || has_stroke) {
                         float pad = has_stroke ? (eff_sw * vp.scale * 0.5f + 2.0f) : 2.0f;
-                        int32_t bx0 = (int32_t)floorf(pmin_x - pad);
-                        int32_t by0 = (int32_t)floorf(pmin_y - pad);
-                        int32_t bx1 = (int32_t)ceilf(pmax_x + pad) + 1;
-                        int32_t by1 = (int32_t)ceilf(pmax_y + pad) + 1;
+                        int32_t bx0 = (int32_t)floorf(bs.pmin_x - pad);
+                        int32_t by0 = (int32_t)floorf(bs.pmin_y - pad);
+                        int32_t bx1 = (int32_t)ceilf(bs.pmax_x + pad) + 1;
+                        int32_t by1 = (int32_t)ceilf(bs.pmax_y + pad) + 1;
                         /* スタック上の全祖先ノードへ包含登録（親グループ移動時に子も確実に含む） */
                         for (size_t si = 1; si <= nsp; ++si) {
                             uint16_t nid = node_stack[si].node_id;
@@ -1574,7 +1956,10 @@ static bool compute_node_bboxes(
                         }
                     }
                 }
-                pmin_x = 1e9f; pmax_x = -1e9f; pmin_y = 1e9f; pmax_y = -1e9f;
+                bs.ir_cur_x = bs.ir_cur_y = 0;
+                bs.ir_start_x = bs.ir_start_y = 0;
+                bs.has_subpath = false;
+                bs.pmin_x = 1e9f; bs.pmax_x = -1e9f; bs.pmin_y = 1e9f; bs.pmax_y = -1e9f;
                 break;
             }
             default:

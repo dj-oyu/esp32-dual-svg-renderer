@@ -68,6 +68,12 @@ typedef enum {
     IR_OP_LINE_TO       = 0x31, /* x, y (q16_16_t x 2) */
     IR_OP_CUBIC_TO      = 0x32, /* x1, y1, x2, y2, x, y (q16_16_t x 6) */
     IR_OP_CLOSE_PATH    = 0x33,
+    IR_OP_QUAD_TO       = 0x34, /* x1, y1, x, y (q16_16_t x 4) */
+    IR_OP_REL_MOVE_TO   = 0x35, /* dx, dy (int16_t Q10.6 x 2) */
+    IR_OP_REL_LINE_TO   = 0x36, /* dx, dy (int16_t Q10.6 x 2) */
+    IR_OP_REL_QUAD_TO   = 0x37, /* dx1, dy1, dx, dy (int16_t Q10.6 x 4) */
+    IR_OP_REL_CUBIC_TO  = 0x38, /* dx1, dy1, dx2, dy2, dx, dy (int16_t Q10.6 x 6) */
+    IR_OP_REPLAY_PATH   = 0x39, /* start_off(u16), byte_len(u16), dx(q16), dy(q16) */
     IR_OP_DRAW_PATH     = 0x40  /* 現在のパスをFill/Strokeで確定描画 */
 } ir_opcode_t;
 

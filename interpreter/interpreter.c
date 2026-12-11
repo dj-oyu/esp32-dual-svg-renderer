@@ -24,6 +24,7 @@ static bool emit_bytes(svg_interpreter_ctx_t *ctx, const void *data, size_t len)
 
 static bool emit_u8(svg_interpreter_ctx_t *ctx, uint8_t v)  { return emit_bytes(ctx, &v, sizeof(v)); }
 static bool emit_u16(svg_interpreter_ctx_t *ctx, uint16_t v){ return emit_bytes(ctx, &v, sizeof(v)); }
+static bool emit_i16(svg_interpreter_ctx_t *ctx, int16_t v) { return emit_bytes(ctx, &v, sizeof(v)); }
 static bool emit_u32(svg_interpreter_ctx_t *ctx, uint32_t v){ return emit_bytes(ctx, &v, sizeof(v)); }
 static bool emit_q16(svg_interpreter_ctx_t *ctx, q16_16_t v){ return emit_bytes(ctx, &v, sizeof(v)); }
 
@@ -1284,44 +1285,190 @@ static bool decode_next_xml_codepoint(const char **p_io, const char *end, uint32
     return true;
 }
 
+/* Issue #14: グリフ輪郭のコンパクト符号化 (Q10.6 相対座標 + ネイティブ 2 次ベジェ)
+ * ir_cur_x/y はレンダラ側の量子化後 Q16.16 座標を厳密追跡し、累積誤差をゼロに抑える。 */
 typedef struct {
     svg_interpreter_ctx_t *ctx;
     fmat2d_t               m;
-    float                  cur_x;
-    float                  cur_y;
+    q16_16_t               ir_cur_x;
+    q16_16_t               ir_cur_y;
+    q16_16_t               ir_start_x;
+    q16_16_t               ir_start_y;
+    bool                   has_cur;
     bool                   emitted_any;
 } glyph_emit_ctx_t;
 
+static bool q16_delta_to_q10_6(int64_t dq, int16_t *out) {
+    int64_t rounded = (dq >= 0) ? ((dq + 512) >> 10) : -(((-dq) + 512) >> 10);
+    if (rounded < -32768 || rounded > 32767) return false;
+    *out = (int16_t)rounded;
+    return true;
+}
+
+static q16_16_t q16_add_q10_6(q16_16_t base, int16_t d) {
+    int64_t s = (int64_t)base + (int64_t)d * 1024;
+    if (s > INT32_MAX) return INT32_MAX;
+    if (s < INT32_MIN) return INT32_MIN;
+    return (q16_16_t)s;
+}
+
 static bool gs_move_to(void *sc, float x, float y) {
     glyph_emit_ctx_t *g = (glyph_emit_ctx_t *)sc;
-    g->cur_x = x; g->cur_y = y; g->emitted_any = true;
-    return emit_move_to(g->ctx, &g->m, x, y);
+    float ox, oy;
+    fmat_apply(&g->m, x, y, &ox, &oy);
+    q16_16_t qx = clamp_f_to_q16(ox);
+    q16_16_t qy = clamp_f_to_q16(oy);
+    g->emitted_any = true;
+    int16_t dx10, dy10;
+    if (g->has_cur &&
+        q16_delta_to_q10_6((int64_t)qx - (int64_t)g->ir_cur_x, &dx10) &&
+        q16_delta_to_q10_6((int64_t)qy - (int64_t)g->ir_cur_y, &dy10)) {
+        if (!emit_u8(g->ctx, IR_OP_REL_MOVE_TO) ||
+            !emit_i16(g->ctx, dx10) || !emit_i16(g->ctx, dy10)) {
+            return false;
+        }
+        g->ir_cur_x = q16_add_q10_6(g->ir_cur_x, dx10);
+        g->ir_cur_y = q16_add_q10_6(g->ir_cur_y, dy10);
+        g->ir_start_x = g->ir_cur_x;
+        g->ir_start_y = g->ir_cur_y;
+        return true;
+    }
+    if (!emit_u8(g->ctx, IR_OP_MOVE_TO) ||
+        !emit_q16(g->ctx, qx) || !emit_q16(g->ctx, qy)) {
+        return false;
+    }
+    g->ir_cur_x = g->ir_start_x = qx;
+    g->ir_cur_y = g->ir_start_y = qy;
+    g->has_cur = true;
+    return true;
 }
 
 static bool gs_line_to(void *sc, float x, float y) {
     glyph_emit_ctx_t *g = (glyph_emit_ctx_t *)sc;
-    g->cur_x = x; g->cur_y = y; g->emitted_any = true;
-    return emit_line_to(g->ctx, &g->m, x, y);
+    float ox, oy;
+    fmat_apply(&g->m, x, y, &ox, &oy);
+    q16_16_t qx = clamp_f_to_q16(ox);
+    q16_16_t qy = clamp_f_to_q16(oy);
+    g->emitted_any = true;
+    int16_t dx10, dy10;
+    if (g->has_cur &&
+        q16_delta_to_q10_6((int64_t)qx - (int64_t)g->ir_cur_x, &dx10) &&
+        q16_delta_to_q10_6((int64_t)qy - (int64_t)g->ir_cur_y, &dy10)) {
+        if (!emit_u8(g->ctx, IR_OP_REL_LINE_TO) ||
+            !emit_i16(g->ctx, dx10) || !emit_i16(g->ctx, dy10)) {
+            return false;
+        }
+        g->ir_cur_x = q16_add_q10_6(g->ir_cur_x, dx10);
+        g->ir_cur_y = q16_add_q10_6(g->ir_cur_y, dy10);
+        return true;
+    }
+    if (!emit_u8(g->ctx, IR_OP_LINE_TO) ||
+        !emit_q16(g->ctx, qx) || !emit_q16(g->ctx, qy)) {
+        return false;
+    }
+    if (!g->has_cur) {
+        g->ir_start_x = qx;
+        g->ir_start_y = qy;
+        g->has_cur = true;
+    }
+    g->ir_cur_x = qx;
+    g->ir_cur_y = qy;
+    return true;
 }
 
-static bool gs_quad_to(void *sc, float qx, float qy, float x, float y) {
+static bool gs_quad_to(void *sc, float qx_f, float qy_f, float x, float y) {
     glyph_emit_ctx_t *g = (glyph_emit_ctx_t *)sc;
-    float c1x = g->cur_x + (2.0f / 3.0f) * (qx - g->cur_x);
-    float c1y = g->cur_y + (2.0f / 3.0f) * (qy - g->cur_y);
-    float c2x = x + (2.0f / 3.0f) * (qx - x);
-    float c2y = y + (2.0f / 3.0f) * (qy - y);
-    g->cur_x = x; g->cur_y = y; g->emitted_any = true;
-    return emit_cubic_to(g->ctx, &g->m, c1x, c1y, c2x, c2y, x, y);
+    float ox1, oy1, ox2, oy2;
+    fmat_apply(&g->m, qx_f, qy_f, &ox1, &oy1);
+    fmat_apply(&g->m, x, y, &ox2, &oy2);
+    q16_16_t q1x = clamp_f_to_q16(ox1);
+    q16_16_t q1y = clamp_f_to_q16(oy1);
+    q16_16_t q2x = clamp_f_to_q16(ox2);
+    q16_16_t q2y = clamp_f_to_q16(oy2);
+    g->emitted_any = true;
+    int16_t d1x, d1y, d2x, d2y;
+    if (g->has_cur &&
+        q16_delta_to_q10_6((int64_t)q1x - (int64_t)g->ir_cur_x, &d1x) &&
+        q16_delta_to_q10_6((int64_t)q1y - (int64_t)g->ir_cur_y, &d1y) &&
+        q16_delta_to_q10_6((int64_t)q2x - (int64_t)g->ir_cur_x, &d2x) &&
+        q16_delta_to_q10_6((int64_t)q2y - (int64_t)g->ir_cur_y, &d2y)) {
+        if (!emit_u8(g->ctx, IR_OP_REL_QUAD_TO) ||
+            !emit_i16(g->ctx, d1x) || !emit_i16(g->ctx, d1y) ||
+            !emit_i16(g->ctx, d2x) || !emit_i16(g->ctx, d2y)) {
+            return false;
+        }
+        g->ir_cur_x = q16_add_q10_6(g->ir_cur_x, d2x);
+        g->ir_cur_y = q16_add_q10_6(g->ir_cur_y, d2y);
+        return true;
+    }
+    if (!emit_u8(g->ctx, IR_OP_QUAD_TO) ||
+        !emit_q16(g->ctx, q1x) || !emit_q16(g->ctx, q1y) ||
+        !emit_q16(g->ctx, q2x) || !emit_q16(g->ctx, q2y)) {
+        return false;
+    }
+    if (!g->has_cur) {
+        g->ir_start_x = q2x;
+        g->ir_start_y = q2y;
+        g->has_cur = true;
+    }
+    g->ir_cur_x = q2x;
+    g->ir_cur_y = q2y;
+    return true;
 }
 
 static bool gs_cubic_to(void *sc, float x1, float y1, float x2, float y2, float x, float y) {
     glyph_emit_ctx_t *g = (glyph_emit_ctx_t *)sc;
-    g->cur_x = x; g->cur_y = y; g->emitted_any = true;
-    return emit_cubic_to(g->ctx, &g->m, x1, y1, x2, y2, x, y);
+    float ox1, oy1, ox2, oy2, ox3, oy3;
+    fmat_apply(&g->m, x1, y1, &ox1, &oy1);
+    fmat_apply(&g->m, x2, y2, &ox2, &oy2);
+    fmat_apply(&g->m, x, y, &ox3, &oy3);
+    q16_16_t q1x = clamp_f_to_q16(ox1);
+    q16_16_t q1y = clamp_f_to_q16(oy1);
+    q16_16_t q2x = clamp_f_to_q16(ox2);
+    q16_16_t q2y = clamp_f_to_q16(oy2);
+    q16_16_t q3x = clamp_f_to_q16(ox3);
+    q16_16_t q3y = clamp_f_to_q16(oy3);
+    g->emitted_any = true;
+    int16_t d1x, d1y, d2x, d2y, d3x, d3y;
+    if (g->has_cur &&
+        q16_delta_to_q10_6((int64_t)q1x - (int64_t)g->ir_cur_x, &d1x) &&
+        q16_delta_to_q10_6((int64_t)q1y - (int64_t)g->ir_cur_y, &d1y) &&
+        q16_delta_to_q10_6((int64_t)q2x - (int64_t)g->ir_cur_x, &d2x) &&
+        q16_delta_to_q10_6((int64_t)q2y - (int64_t)g->ir_cur_y, &d2y) &&
+        q16_delta_to_q10_6((int64_t)q3x - (int64_t)g->ir_cur_x, &d3x) &&
+        q16_delta_to_q10_6((int64_t)q3y - (int64_t)g->ir_cur_y, &d3y)) {
+        if (!emit_u8(g->ctx, IR_OP_REL_CUBIC_TO) ||
+            !emit_i16(g->ctx, d1x) || !emit_i16(g->ctx, d1y) ||
+            !emit_i16(g->ctx, d2x) || !emit_i16(g->ctx, d2y) ||
+            !emit_i16(g->ctx, d3x) || !emit_i16(g->ctx, d3y)) {
+            return false;
+        }
+        g->ir_cur_x = q16_add_q10_6(g->ir_cur_x, d3x);
+        g->ir_cur_y = q16_add_q10_6(g->ir_cur_y, d3y);
+        return true;
+    }
+    if (!emit_u8(g->ctx, IR_OP_CUBIC_TO) ||
+        !emit_q16(g->ctx, q1x) || !emit_q16(g->ctx, q1y) ||
+        !emit_q16(g->ctx, q2x) || !emit_q16(g->ctx, q2y) ||
+        !emit_q16(g->ctx, q3x) || !emit_q16(g->ctx, q3y)) {
+        return false;
+    }
+    if (!g->has_cur) {
+        g->ir_start_x = q3x;
+        g->ir_start_y = q3y;
+        g->has_cur = true;
+    }
+    g->ir_cur_x = q3x;
+    g->ir_cur_y = q3y;
+    return true;
 }
 
 static bool gs_close_path(void *sc) {
     glyph_emit_ctx_t *g = (glyph_emit_ctx_t *)sc;
+    if (g->has_cur) {
+        g->ir_cur_x = g->ir_start_x;
+        g->ir_cur_y = g->ir_start_y;
+    }
     return emit_u8(g->ctx, IR_OP_CLOSE_PATH);
 }
 
@@ -1837,32 +1984,99 @@ static bool emit_text_run(
     float stroke_scale = fmat_avg_scale(&st->xform);
     if (stroke_scale < 1e-4f) stroke_scale = 1.0f;
 
+    /* Issue #14: テキストラン単位でペイント状態を 1 回だけ発行し、既出グリフは REPLAY_PATH で再利用 */
+    size_t run_save_len = ctx->out_len;
+    if (!emit_paint_state(ctx, st, stroke_scale)) return false;
+    bool run_emitted_any = false;
+
+    q16_16_t fs_q16 = clamp_f_to_q16(st->font_size);
+    q16_16_t ma_q16 = clamp_f_to_q16(st->xform.a);
+    q16_16_t mb_q16 = clamp_f_to_q16(st->xform.b);
+    q16_16_t mc_q16 = clamp_f_to_q16(st->xform.c);
+    q16_16_t md_q16 = clamp_f_to_q16(st->xform.d);
+
     const char *p = txt;
     uint32_t cp = 0;
     while (decode_next_xml_codepoint(&p, end, &cp)) {
+        float base_x = st->xform.a * pen_x + st->xform.c * pen_y + st->xform.tx;
+        float base_y = st->xform.b * pen_x + st->xform.d * pen_y + st->xform.ty;
+        q16_16_t qbase_x = clamp_f_to_q16(base_x);
+        q16_16_t qbase_y = clamp_f_to_q16(base_y);
+
+        /* 同一グリフ（符号点・サイズ・線形変換一致）がキャッシュにあれば 13B の REPLAY_PATH で再利用 */
+        int hit = -1;
+        for (size_t ci = 0; ci < ctx->glyph_cache_count; ++ci) {
+            if (ctx->glyph_cache[ci].codepoint == cp &&
+                ctx->glyph_cache[ci].font_size_q16 == fs_q16 &&
+                ctx->glyph_cache[ci].a == ma_q16 &&
+                ctx->glyph_cache[ci].b == mb_q16 &&
+                ctx->glyph_cache[ci].c == mc_q16 &&
+                ctx->glyph_cache[ci].d == md_q16) {
+                hit = (int)ci;
+                break;
+            }
+        }
+        if (hit >= 0) {
+            q16_16_t dx = (q16_16_t)((int64_t)qbase_x - (int64_t)ctx->glyph_cache[hit].origin_x);
+            q16_16_t dy = (q16_16_t)((int64_t)qbase_y - (int64_t)ctx->glyph_cache[hit].origin_y);
+            if (!emit_u8(ctx, IR_OP_REPLAY_PATH) ||
+                !emit_u16(ctx, ctx->glyph_cache[hit].start_off) ||
+                !emit_u16(ctx, ctx->glyph_cache[hit].byte_len) ||
+                !emit_q16(ctx, dx) ||
+                !emit_q16(ctx, dy) ||
+                !emit_u8(ctx, IR_OP_DRAW_PATH)) {
+                return false;
+            }
+            run_emitted_any = true;
+            pen_x += ctx->glyph_cache[hit].advance;
+            continue;
+        }
+
         fmat2d_t pen_t = { 1.0f, 0.0f, 0.0f, 1.0f, pen_x, pen_y };
         glyph_emit_ctx_t gctx;
         gctx.ctx = ctx;
         gctx.m = fmat_mul(st->xform, pen_t);
-        gctx.cur_x = 0.0f;
-        gctx.cur_y = 0.0f;
+        gctx.ir_cur_x = 0;
+        gctx.ir_cur_y = 0;
+        gctx.ir_start_x = 0;
+        gctx.ir_start_y = 0;
+        gctx.has_cur = false;
         gctx.emitted_any = false;
 
-        /* ペイント状態はグリフごとにパス確定で描画する */
-        size_t save_len = ctx->out_len;
-        if (!emit_paint_state(ctx, st, stroke_scale)) return false;
-
+        size_t glyph_start_off = ctx->out_len;
         float adv = 0.0f;
         bool ok = ctx->glyph_provider(cp, st->font_size, &k_glyph_sink, &gctx, &adv, ctx->glyph_user_arg);
         if (ctx->last_error == SVG_ERR_IR_OVERFLOW) return false;
 
         if (ok && gctx.emitted_any) {
+            size_t glyph_byte_len = ctx->out_len - glyph_start_off;
+            if (ctx->glyph_cache_count < SVG_MAX_GLYPH_CACHE &&
+                glyph_start_off <= 0xFFFFu &&
+                glyph_byte_len > 13u &&
+                glyph_byte_len <= 0xFFFFu) {
+                size_t ci = ctx->glyph_cache_count++;
+                ctx->glyph_cache[ci].codepoint = cp;
+                ctx->glyph_cache[ci].font_size_q16 = fs_q16;
+                ctx->glyph_cache[ci].a = ma_q16;
+                ctx->glyph_cache[ci].b = mb_q16;
+                ctx->glyph_cache[ci].c = mc_q16;
+                ctx->glyph_cache[ci].d = md_q16;
+                ctx->glyph_cache[ci].origin_x = qbase_x;
+                ctx->glyph_cache[ci].origin_y = qbase_y;
+                ctx->glyph_cache[ci].advance = adv;
+                ctx->glyph_cache[ci].start_off = (uint16_t)glyph_start_off;
+                ctx->glyph_cache[ci].byte_len = (uint16_t)glyph_byte_len;
+            }
             if (!emit_u8(ctx, IR_OP_DRAW_PATH)) return false;
+            run_emitted_any = true;
         } else {
-            /* 空白や未定義グリフは不要な SET_FILL/SET_STROKE を巻き戻す */
-            ctx->out_len = save_len;
+            ctx->out_len = glyph_start_off;
         }
         pen_x += adv;
+    }
+
+    if (!run_emitted_any) {
+        ctx->out_len = run_save_len;
     }
 
     st->text_x = pen_x;
@@ -1882,6 +2096,7 @@ void svg_interpreter_init(svg_interpreter_ctx_t *ctx, uint8_t *out_buf, size_t o
     ctx->glyph_provider = NULL;
     ctx->glyph_user_arg = NULL;
     ctx->id_count = 0;
+    ctx->glyph_cache_count = 0;
 }
 
 void svg_interpreter_set_glyph_provider(
@@ -2305,6 +2520,7 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
     ctx->out_len = 0;
     ctx->next_node_id = 1;
     ctx->id_count = 0;
+    ctx->glyph_cache_count = 0;
     ctx->last_error = SVG_OK;
 
     /* 1st pass: グラデーション定義 (#3) と <use> 参照先要素 (#18) を事前収集 */
