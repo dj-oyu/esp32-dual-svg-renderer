@@ -65,11 +65,38 @@ static float eval_cubic_spline(float t, float x1, float y1, float x2, float y2) 
     return 3.0f * inv * inv * s * y1 + 3.0f * inv * s * s * y2 + s * s * s;
 }
 
-static bool eval_track(const svg_anim_track_t *tr, float t_ms, float out_v[4]) {
-    if (!tr || tr->key_count == 0u) return false;
-    if (t_ms < tr->begin_ms) return false;
+/* Issue #41: トラックの有効継続時間 (ms)。無期限なら < 0.0f、無効なら 0.0f */
+static float compute_track_active_dur(const svg_anim_track_t *tr) {
+    if (tr->is_set) {
+        return (tr->dur_ms > 0.0f) ? tr->dur_ms : -1.0f;
+    }
+    if (tr->dur_ms <= 0.0f) return 0.0f;
+    float rc_dur = tr->repeat_indefinite ? -1.0f : (tr->dur_ms * tr->repeat_count);
+    float rd_dur = tr->repeat_dur_ms;
+    if (rd_dur == 0.0f) {
+        return rc_dur;
+    }
+    if (rd_dur < 0.0f) {
+        return (tr->has_repeat_count && !tr->repeat_indefinite) ? rc_dur : -1.0f;
+    }
+    if (tr->has_repeat_count && !tr->repeat_indefinite && rc_dur < rd_dur) {
+        return rc_dur;
+    }
+    return rd_dur;
+}
 
-    float elapsed = t_ms - tr->begin_ms;
+static bool eval_track(const svg_anim_track_t *tr, float t_ms, float out_v[4]) {
+    if (!tr || tr->key_count == 0u || tr->begin_count == 0u) return false;
+
+    /* Issue #41: 複数開始時刻 (0s;2s) — t_ms 以下の最も新しい開始時刻を採用 */
+    int bi = -1;
+    for (uint8_t i = 0u; i < tr->begin_count; ++i) {
+        if (tr->begin_times[i] <= t_ms) bi = (int)i;
+        else break;
+    }
+    if (bi < 0) return false;
+
+    float elapsed = t_ms - tr->begin_times[bi];
     if (tr->is_set) {
         if (tr->dur_ms <= 0.0f || elapsed < tr->dur_ms || tr->fill_freeze) {
             memcpy(out_v, tr->vals[0], sizeof(float) * 4u);
@@ -80,64 +107,71 @@ static bool eval_track(const svg_anim_track_t *tr, float t_ms, float out_v[4]) {
 
     if (tr->dur_ms <= 0.0f) return false;
 
+    float active_dur = compute_track_active_dur(tr);
+    if (active_dur == 0.0f) return false;
+
     float u = 0.0f;
-    if (!tr->repeat_indefinite) {
-        float active_dur = tr->dur_ms * tr->repeat_count;
-        if (active_dur <= 0.0f) return false;
-        if (elapsed >= active_dur) {
-            if (!tr->fill_freeze) return false;
-            float frac_rep = fmodf(tr->repeat_count, 1.0f);
-            u = (frac_rep < 1e-5f || frac_rep > 1.0f - 1e-5f) ? 1.0f : frac_rep;
+    int iter = 0;
+    if (active_dur > 0.0f && elapsed >= active_dur) {
+        if (!tr->fill_freeze) return false;
+        float reps = active_dur / tr->dur_ms;
+        float frac_rep = fmodf(reps, 1.0f);
+        if (frac_rep < 1e-5f || frac_rep > 1.0f - 1e-5f) {
+            u = 1.0f;
+            iter = (int)floorf(reps + 0.5f) - 1;
+            if (iter < 0) iter = 0;
         } else {
-            u = fmodf(elapsed, tr->dur_ms) / tr->dur_ms;
+            u = frac_rep;
+            iter = (int)floorf(reps);
         }
     } else {
+        float reps = elapsed / tr->dur_ms;
+        iter = (int)floorf(reps);
+        if (iter < 0) iter = 0;
         u = fmodf(elapsed, tr->dur_ms) / tr->dur_ms;
     }
 
+    uint8_t last = (uint8_t)(tr->key_count - 1u);
     if (tr->key_count == 1u) {
         memcpy(out_v, tr->vals[0], sizeof(float) * 4u);
-        return true;
-    }
-
-    if (u <= tr->key_times[0]) {
+    } else if (u <= tr->key_times[0]) {
         memcpy(out_v, tr->vals[0], sizeof(float) * 4u);
-        return true;
-    }
-    uint8_t last = (uint8_t)(tr->key_count - 1u);
-    if (u >= tr->key_times[last]) {
+    } else if (u >= tr->key_times[last]) {
         memcpy(out_v, tr->vals[last], sizeof(float) * 4u);
-        return true;
-    }
-
-    uint8_t seg = 0u;
-    for (uint8_t i = 0u; i < last; ++i) {
-        if (u >= tr->key_times[i] && u <= tr->key_times[i + 1u]) {
-            seg = i;
-            break;
+    } else {
+        uint8_t seg = 0u;
+        for (uint8_t i = 0u; i < last; ++i) {
+            if (u >= tr->key_times[i] && u <= tr->key_times[i + 1u]) {
+                seg = i;
+                break;
+            }
+        }
+        if (tr->calc_mode == SVG_ANIM_CALC_DISCRETE) {
+            memcpy(out_v, tr->vals[seg], sizeof(float) * 4u);
+        } else {
+            float t0 = tr->key_times[seg];
+            float t1 = tr->key_times[seg + 1u];
+            float span = t1 - t0;
+            float frac = (span > 1e-6f) ? ((u - t0) / span) : 1.0f;
+            if (frac < 0.0f) frac = 0.0f;
+            if (frac > 1.0f) frac = 1.0f;
+            if (tr->calc_mode == SVG_ANIM_CALC_SPLINE) {
+                frac = eval_cubic_spline(frac,
+                                         tr->splines[seg][0], tr->splines[seg][1],
+                                         tr->splines[seg][2], tr->splines[seg][3]);
+            }
+            for (int k = 0; k < 4; ++k) {
+                out_v[k] = tr->vals[seg][k] + (tr->vals[seg + 1u][k] - tr->vals[seg][k]) * frac;
+            }
         }
     }
 
-    if (tr->calc_mode == SVG_ANIM_CALC_DISCRETE) {
-        memcpy(out_v, tr->vals[seg], sizeof(float) * 4u);
-        return true;
-    }
-
-    float t0 = tr->key_times[seg];
-    float t1 = tr->key_times[seg + 1u];
-    float span = t1 - t0;
-    float frac = (span > 1e-6f) ? ((u - t0) / span) : 1.0f;
-    if (frac < 0.0f) frac = 0.0f;
-    if (frac > 1.0f) frac = 1.0f;
-
-    if (tr->calc_mode == SVG_ANIM_CALC_SPLINE) {
-        frac = eval_cubic_spline(frac,
-                                 tr->splines[seg][0], tr->splines[seg][1],
-                                 tr->splines[seg][2], tr->splines[seg][3]);
-    }
-
-    for (int k = 0; k < 4; ++k) {
-        out_v[k] = tr->vals[seg][k] + (tr->vals[seg + 1u][k] - tr->vals[seg][k]) * frac;
+    /* Issue #41: accumulate="sum" — 2 周目以降は周回数 * 最終値を加算 */
+    if (tr->accumulate_sum && iter > 0 && tr->prop != SVG_ANIM_ATTR_VISIBILITY) {
+        int max_k = (tr->prop == SVG_ANIM_XFORM_ROTATE) ? 1 : 4;
+        for (int k = 0; k < max_k; ++k) {
+            out_v[k] += (float)iter * tr->vals[last][k];
+        }
     }
     return true;
 }

@@ -13,6 +13,7 @@ extern "C" {
 #define SVG_ANIM_MAX_NODES   32u
 #define SVG_ANIM_MAX_TRACKS  48u
 #define SVG_ANIM_MAX_KEYS    12u
+#define SVG_ANIM_MAX_BEGINS  4u
 
 typedef enum {
     SVG_ANIM_PROP_NONE = 0,
@@ -71,17 +72,26 @@ typedef struct {
     svg_anim_prop_t      prop;
     svg_anim_calc_mode_t calc_mode;
     bool                 additive_sum;
+    bool                 accumulate_sum;
     bool                 fill_freeze;
+    bool                 has_repeat_count;
     bool                 repeat_indefinite;
     bool                 is_set;
     float                repeat_count;
-    float                begin_ms;
+    float                repeat_dur_ms; /* 0 = 省略, >0 = ms, <0 = indefinite */
+    float                begin_times[SVG_ANIM_MAX_BEGINS];
+    uint8_t              begin_count;   /* 0 = 開始しない (読めない begin / 循環) */
     float                dur_ms;
     uint8_t              key_count;
     uint8_t              val_arity;
     float                key_times[SVG_ANIM_MAX_KEYS];
     float                splines[SVG_ANIM_MAX_KEYS - 1u][4];
     float                vals[SVG_ANIM_MAX_KEYS][4];
+    /* コンパイル時のみ使用する一時参照 (compile 完了時にクリア) */
+    const char          *anim_id;
+    uint16_t             anim_id_len;
+    const char          *begin_str;
+    uint16_t             begin_str_len;
 } svg_anim_track_t;
 
 /**

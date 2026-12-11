@@ -2412,6 +2412,118 @@ static void test_issue_40_group_style_animation(void) {
     printf("[PASS] 23. Issue #40 (<g> opacity/visibility/fill anim, parent opacity inheritance & nested <g> multiply) verified.\n");
 }
 
+/* =========================================================================
+ * Test 24: Issue #41 (begin 連鎖/前方参照/循環/リスト、repeatDur、accumulate="sum"、読めない begin)
+ * ========================================================================= */
+static void test_issue_41_anim_timing(void) {
+    static uint8_t ir[16384], slot_a[16384], slot_b[16384];
+    static uint16_t fb[200 * 120];
+    static svg_anim_timeline_t tl;
+    uint8_t pkt_scratch[128];
+
+    /* 1. begin="a1.end+0.5s" + 前方参照 (b が後ろの行の a1 を指す) */
+    {
+        const char *svg =
+            "<svg viewBox='0 0 200 120'>"
+            "<circle id='b_c' cx='20' cy='80' r='8' fill='#00FF00'>"
+            "  <animate id='b1' attributeName='cx' from='20' to='120' begin='a1.end+0.5s' dur='1s' fill='freeze'/>"
+            "</circle>"
+            "<circle id='a_c' cx='20' cy='30' r='8' fill='#FF0000'>"
+            "  <animate id='a1' attributeName='cx' from='20' to='120' begin='0s' dur='1s' fill='freeze'/>"
+            "</circle></svg>";
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir, sizeof(ir));
+        svg_anim_timeline_reset(&tl);
+        svg_interpreter_set_anim_timeline(&ic, &tl);
+        assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+        assert(tl.track_count == 2u);
+        assert(tl.tracks[0].begin_count == 1u && fabsf(tl.tracks[0].begin_times[0] - 1500.0f) < 1e-2f);
+        svg_renderer_init(&g_rend, fb, 200, 120);
+        load_scene_into_renderer(&g_rend, slot_a, slot_b, sizeof(slot_a), ir, ic.out_len);
+        /* t=1000ms: a1 は 120 到達済み、b1 はまだ開始前 (20) */
+        assert(svg_anim_step(&tl, 1000.0f, true, true, pkt_scratch, sizeof(pkt_scratch), single_anim_sink, &g_rend) > 0);
+        assert(svg_renderer_render_active(&g_rend, 0x0000u));
+        assert(fb[30u * 200u + 120u] == 0xF800u);
+        assert(fb[80u * 200u + 20u] == 0x07E0u);
+        /* t=2500ms: b1 も 120 到達 */
+        assert(svg_anim_step(&tl, 2500.0f, false, true, pkt_scratch, sizeof(pkt_scratch), single_anim_sink, &g_rend) > 0);
+        assert(svg_renderer_render_active(&g_rend, 0x0000u));
+        assert(fb[80u * 200u + 120u] == 0x07E0u);
+    }
+
+    /* 2. begin="0s;2s" (2 秒でもう一度動く) */
+    {
+        const char *svg =
+            "<svg viewBox='0 0 200 120'>"
+            "<circle cx='20' cy='60' r='8' fill='#0000FF'>"
+            "  <animate attributeName='cx' from='20' to='120' begin='0s;2s' dur='1s'/>"
+            "</circle></svg>";
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir, sizeof(ir));
+        svg_anim_timeline_reset(&tl);
+        svg_interpreter_set_anim_timeline(&ic, &tl);
+        assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+        assert(tl.tracks[0].begin_count == 2u);
+        ir_matrix2d_t xf;
+        /* t=1500ms: 1 回目終了済み(fill=remove)なので 0 変位 */
+        assert(svg_anim_eval_node(&tl, 0, 1500.0f, &xf, NULL));
+        assert(fabsf(Q16_16_TO_FLOAT(xf.tx)) < 1e-2f);
+        /* t=2500ms: 2 回目の真ん中 (+50px) */
+        assert(svg_anim_eval_node(&tl, 0, 2500.0f, &xf, NULL));
+        assert(fabsf(Q16_16_TO_FLOAT(xf.tx) - 50.0f) < 0.5f);
+    }
+
+    /* 3. repeatDur="3s" + accumulate="sum" */
+    {
+        const char *svg =
+            "<svg viewBox='0 0 200 120'>"
+            "<circle cx='10' cy='60' r='5' fill='#FF0000'>"
+            "  <animateTransform attributeName='transform' type='translate' from='0 0' to='30 0' dur='1s' repeatDur='3s' accumulate='sum' fill='freeze'/>"
+            "</circle></svg>";
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir, sizeof(ir));
+        svg_anim_timeline_reset(&tl);
+        svg_interpreter_set_anim_timeline(&ic, &tl);
+        assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+        ir_matrix2d_t xf;
+        /* t=1500ms (2周目半分): 30 + 15 = 45 */
+        assert(svg_anim_eval_node(&tl, 0, 1500.0f, &xf, NULL));
+        assert(fabsf(Q16_16_TO_FLOAT(xf.tx) - 45.0f) < 0.5f);
+        /* t=3500ms (3秒終了後 freeze): 90 */
+        assert(svg_anim_eval_node(&tl, 0, 3500.0f, &xf, NULL));
+        assert(fabsf(Q16_16_TO_FLOAT(xf.tx) - 90.0f) < 0.5f);
+    }
+
+    /* 4. 読めない begin="click" や循環 begin は開始しない */
+    {
+        const char *svg =
+            "<svg viewBox='0 0 200 120'>"
+            "<circle cx='20' cy='30' r='5' fill='#F00'>"
+            "  <animate attributeName='cx' from='20' to='100' begin='click' dur='1s' fill='freeze'/>"
+            "</circle>"
+            "<circle cx='20' cy='60' r='5' fill='#0F0'>"
+            "  <animate id='c1' attributeName='cx' from='20' to='100' begin='c2.end' dur='1s' fill='freeze'/>"
+            "</circle>"
+            "<circle cx='20' cy='90' r='5' fill='#00F'>"
+            "  <animate id='c2' attributeName='cx' from='20' to='100' begin='c1.end' dur='1s' fill='freeze'/>"
+            "</circle></svg>";
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir, sizeof(ir));
+        svg_anim_timeline_reset(&tl);
+        svg_interpreter_set_anim_timeline(&ic, &tl);
+        assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+        assert(tl.track_count == 3u);
+        for (size_t i = 0; i < 3u; ++i) {
+            assert(tl.tracks[i].begin_count == 0u);
+            ir_matrix2d_t xf;
+            assert(svg_anim_eval_node(&tl, i, 500.0f, &xf, NULL));
+            assert(fabsf(Q16_16_TO_FLOAT(xf.tx)) < 1e-2f);
+        }
+    }
+
+    printf("[PASS] 24. Issue #41 (begin chains/forward-ref/cycles/lists, repeatDur, accumulate=sum & unparseable begin) verified.\n");
+}
+
 int main(void) {
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
@@ -2437,6 +2549,7 @@ int main(void) {
     test_svg_mask_arbitrary_shapes();
     test_issues_39_43_stroke_scale_and_anim_limits();
     test_issue_40_group_style_animation();
+    test_issue_41_anim_timing();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }
