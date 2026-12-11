@@ -1898,6 +1898,124 @@ static void test_issue_21_linear_gradient(void) {
            "userSpaceOnUse", max_dr5, max_dg6, max_db5);
 }
 
+
+static void test_radial_gradient_and_color_features(void) {
+    static uint8_t ir[16384];
+    static uint16_t fb_a[200 * 140];
+    static uint16_t fb_band[200 * 140];
+
+    /* 1. 中心 radialGradient (白 -> 青) の厳密精度検証 (RGB565 最大誤差 <= 1) */
+    const char *svg_rad =
+        "<svg viewBox='0 0 200 140'>"
+        "  <defs>"
+        "    <radialGradient id='rg' cx='50%' cy='50%' r='50%'>"
+        "      <stop offset='0%' stop-color='#ffffff'/>"
+        "      <stop offset='100%' stop-color='#0000ff'/>"
+        "    </radialGradient>"
+        "  </defs>"
+        "  <circle cx='100' cy='70' r='50' fill='url(#rg)'/>"
+        "</svg>";
+
+    svg_interpreter_ctx_t interp;
+    g_forbid_heap = true;
+    svg_interpreter_init(&interp, ir, sizeof(ir));
+    assert(svg_interpreter_compile_svg(&interp, svg_rad, strlen(svg_rad)));
+    svg_renderer_init(&g_rend, fb_a, 200, 140);
+    svg_renderer_set_antialias(&g_rend, true);
+    assert(svg_renderer_render_ir(&g_rend, ir, interp.out_len, 0x0000u));
+
+    int max_dr5 = 0, max_dg6 = 0, max_db5 = 0;
+    for (int y = 20; y < 120; ++y) {
+        for (int x = 50; x < 150; ++x) {
+            float dx = ((float)x + 0.5f) - 100.0f;
+            float dy = ((float)y + 0.5f) - 70.0f;
+            float dist = sqrtf(dx * dx + dy * dy);
+            if (dist >= 48.0f) continue;
+            float t = dist / 50.0f;
+            int er = (int)(255.0f * (1.0f - t) + 0.5f);
+            int eg = (int)(255.0f * (1.0f - t) + 0.5f);
+            int eb = 255;
+            uint16_t exp565 = pack_rgb565((uint8_t)er, (uint8_t)eg, (uint8_t)eb);
+            uint16_t got565 = fb_a[y * 200 + x];
+            int dr5 = abs((int)(got565 >> 11) - (int)(exp565 >> 11));
+            int dg6 = abs((int)((got565 >> 5) & 0x3Fu) - (int)((exp565 >> 5) & 0x3Fu));
+            int db5 = abs((int)(got565 & 0x1Fu) - (int)(exp565 & 0x1Fu));
+            if (dr5 > max_dr5) max_dr5 = dr5;
+            if (dg6 > max_dg6) max_dg6 = dg6;
+            if (db5 > max_db5) max_db5 = db5;
+        }
+    }
+    assert(max_dr5 <= 1 && max_dg6 <= 1 && max_db5 <= 1);
+
+    /* バンド描画とのビット完全一致 */
+    for (uint16_t by = 0; by < 140; by = (uint16_t)(by + 16u)) {
+        uint16_t bh = (uint16_t)((by + 16u <= 140u) ? 16u : (140u - by));
+        assert(svg_renderer_render_ir_band(&g_rend, ir, interp.out_len,
+                                           fb_band + (size_t)by * 200u, by, bh, 200u, 0x0000u));
+    }
+    assert(memcmp(fb_a, fb_band, sizeof(fb_a)) == 0);
+
+    /* 2. focal radialGradient + spreadMethod(reflect/repeat) + gradientTransform + xlink:href + currentColor + rgb(%) */
+    const char *svg_ext =
+        "<svg viewBox='0 0 200 140'>"
+        "  <defs>"
+        "    <linearGradient id='base'>"
+        "      <stop offset='0' stop-color='#ff0000'/>"
+        "      <stop offset='1' stop-color='#0000ff'/>"
+        "    </linearGradient>"
+        "    <linearGradient id='rep' xlink:href='#base' x1='0' y1='0' x2='0.5' y2='0' spreadMethod='reflect'/>"
+        "    <linearGradient id='rot' xlink:href='#base' gradientTransform='rotate(90, 0.5, 0.5)'/>"
+        "    <radialGradient id='foc' cx='0.5' cy='0.5' r='0.5' fx='0.25' fy='0.5'>"
+        "      <stop offset='0' stop-color='#ffffff'/>"
+        "      <stop offset='1' stop-color='#000000'/>"
+        "    </radialGradient>"
+        "  </defs>"
+        "  <rect x='10' y='10' width='80' height='40' fill='url(#rep)'/>"
+        "  <rect x='110' y='10' width='80' height='40' fill='url(#rot)'/>"
+        "  <rect x='10' y='60' width='80' height='60' fill='url(#foc)'/>"
+        "  <g color='#00cc88'>"
+        "    <rect x='110' y='60' width='35' height='60' fill='currentColor'/>"
+        "  </g>"
+        "  <rect x='155' y='60' width='35' height='60' fill='rgb(100%, 50%, 0%)'/>"
+        "</svg>";
+
+    svg_interpreter_init(&interp, ir, sizeof(ir));
+    assert(svg_interpreter_compile_svg(&interp, svg_ext, strlen(svg_ext)));
+    svg_renderer_init(&g_rend, fb_a, 200, 140);
+    svg_renderer_set_antialias(&g_rend, true);
+    assert(svg_renderer_render_ir(&g_rend, ir, interp.out_len, 0x0000u));
+
+    uint8_t r, g, b;
+    /* reflect (x2=0.5): x=11 は赤, x=50 (t=1.0) は青, x=88 (t≈2.0 -> 0.0) は再び赤 */
+    rgb565_to_rgb888(fb_a[30 * 200 + 11], &r, &g, &b); assert(r > 220 && b < 40);
+    rgb565_to_rgb888(fb_a[30 * 200 + 50], &r, &g, &b); assert(b > 220 && r < 40);
+    rgb565_to_rgb888(fb_a[30 * 200 + 88], &r, &g, &b); assert(r > 220 && b < 40);
+
+    /* rotate(90, 0.5, 0.5): 上端 y=11 は赤, 下端 y=48 は青 */
+    rgb565_to_rgb888(fb_a[11 * 200 + 150], &r, &g, &b); assert(r > 220 && b < 40);
+    rgb565_to_rgb888(fb_a[48 * 200 + 150], &r, &g, &b); assert(b > 220 && r < 40);
+
+    /* focal point fx=0.25 -> 左寄り x=30 が白に近く、右寄り x=75 より明るい */
+    uint8_t rf, gf, bf, rr, gr, br;
+    rgb565_to_rgb888(fb_a[90 * 200 + 30], &rf, &gf, &bf);
+    rgb565_to_rgb888(fb_a[90 * 200 + 75], &rr, &gr, &br);
+    assert(rf > 220 && rf > rr + 100);
+
+    /* currentColor = #00cc88 */
+    assert(fb_a[90 * 200 + 125] == pack_rgb565(0x00u, 0xCCu, 0x88u));
+    /* rgb(100%, 50%, 0%) = (255, 128, 0) */
+    rgb565_to_rgb888(fb_a[90 * 200 + 170], &r, &g, &b);
+    assert(r > 240 && g > 115 && g < 140 && b < 10);
+
+    /* 3. 不正 IR ガード (IR_OP_SET_FILL_RADIAL_GRAD 切り詰め) */
+    uint8_t bad_rad[] = { IR_OP_SET_FILL_RADIAL_GRAD, 0, 0, 0 };
+    assert(!svg_renderer_render_ir(&g_rend, bad_rad, sizeof(bad_rad), 0x0000u));
+    g_forbid_heap = false;
+
+    printf("[PASS] 20. radialGradient (focal/spreadMethod/gradientTransform/href, max diff=%d/%d/%d <= 1) + currentColor/rgb(%%) verified.\n",
+           max_dr5, max_dg6, max_db5);
+}
+
 int main(void) {
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
@@ -1919,6 +2037,7 @@ int main(void) {
     test_issue_20_stroke_cap_join();
     test_issue_19_clip_path();
     test_issue_21_linear_gradient();
+    test_radial_gradient_and_color_features();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }
