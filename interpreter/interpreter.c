@@ -2534,6 +2534,7 @@ uint16_t svg_interpreter_find_node_id(const svg_interpreter_ctx_t *ctx, const ch
 static bool is_anim_tag(const char *tag, size_t len) {
     return STREQ_CI_LIT(tag, len, "animate") ||
            STREQ_CI_LIT(tag, len, "animateTransform") ||
+           STREQ_CI_LIT(tag, len, "animateMotion") ||
            STREQ_CI_LIT(tag, len, "set");
 }
 
@@ -2741,6 +2742,9 @@ static void get_anim_base_value(
         case SVG_ANIM_XFORM_SKEWY:     out[0] = 0.0f; *out_arity = 1u; break;
         case SVG_ANIM_ATTR_X:          out[0] = nd->base_pos_x; break;
         case SVG_ANIM_ATTR_Y:          out[0] = nd->base_pos_y; break;
+        case SVG_ANIM_ATTR_R:          out[0] = nd->base_r; break;
+        case SVG_ANIM_ATTR_WIDTH:      out[0] = nd->base_w; break;
+        case SVG_ANIM_ATTR_HEIGHT:     out[0] = nd->base_h; break;
         case SVG_ANIM_ATTR_FILL:
             out[0] = (float)((nd->base_fill_rgba >> 24) & 0xFFu);
             out[1] = (float)((nd->base_fill_rgba >> 16) & 0xFFu);
@@ -2853,16 +2857,370 @@ static int16_t register_anim_node(
     return (int16_t)idx;
 }
 
-static void parse_anim_element(
+
+/* =========================================================================
+ * Issue #42: <animateMotion> パス平坦化 & <mpath> 抽出 (SVG_NOINLINE)
+ * ========================================================================= */
+static void motion_path_add_pt(svg_anim_motion_path_t *mp, float x, float y) {
+    if (mp->pt_count >= SVG_ANIM_MAX_MOTION_PTS) return;
+    if (mp->pt_count == 0u) {
+        mp->x[0] = x;
+        mp->y[0] = y;
+        mp->cum_len[0] = 0.0f;
+        mp->total_len = 0.0f;
+        mp->pt_count = 1u;
+        return;
+    }
+    uint16_t prev = (uint16_t)(mp->pt_count - 1u);
+    float dx = x - mp->x[prev];
+    float dy = y - mp->y[prev];
+    float seg = sqrtf(dx * dx + dy * dy);
+    mp->total_len += seg;
+    mp->x[mp->pt_count] = x;
+    mp->y[mp->pt_count] = y;
+    mp->cum_len[mp->pt_count] = mp->total_len;
+    mp->pt_count++;
+}
+
+static void motion_path_add_cubic(
+    svg_anim_motion_path_t *mp,
+    float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3
+) {
+    const int steps = 8;
+    for (int i = 1; i <= steps; ++i) {
+        float t = (float)i / (float)steps;
+        float inv = 1.0f - t;
+        float b0 = inv * inv * inv;
+        float b1 = 3.0f * inv * inv * t;
+        float b2 = 3.0f * inv * t * t;
+        float b3 = t * t * t;
+        motion_path_add_pt(mp,
+                           b0 * x0 + b1 * x1 + b2 * x2 + b3 * x3,
+                           b0 * y0 + b1 * y1 + b2 * y2 + b3 * y3);
+    }
+}
+
+static void motion_path_add_arc(
+    svg_anim_motion_path_t *mp,
+    float x1, float y1, float rx, float ry, float phi_deg,
+    int large_arc, int sweep, float x2, float y2
+) {
+    if (fabsf(x1 - x2) < 1e-6f && fabsf(y1 - y2) < 1e-6f) return;
+    rx = fabsf(rx); ry = fabsf(ry);
+    if (rx < 1e-6f || ry < 1e-6f) {
+        motion_path_add_pt(mp, x2, y2);
+        return;
+    }
+    float phi = phi_deg * (float)(M_PI / 180.0);
+    float cp = cosf(phi), sp = sinf(phi);
+    float dx2 = (x1 - x2) * 0.5f, dy2 = (y1 - y2) * 0.5f;
+    float x1p = cp * dx2 + sp * dy2;
+    float y1p = -sp * dx2 + cp * dy2;
+    float lam = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+    if (lam > 1.0f) {
+        float s = sqrtf(lam);
+        rx *= s; ry *= s;
+    }
+    float rx2 = rx * rx, ry2 = ry * ry;
+    float num = rx2 * ry2 - rx2 * y1p * y1p - ry2 * x1p * x1p;
+    float den = rx2 * y1p * y1p + ry2 * x1p * x1p;
+    float coef = (den > 1e-12f && num > 0.0f) ? sqrtf(num / den) : 0.0f;
+    if (large_arc == sweep) coef = -coef;
+    float cxp = coef * (rx * y1p / ry);
+    float cyp = coef * (-ry * x1p / rx);
+    float cx = cp * cxp - sp * cyp + (x1 + x2) * 0.5f;
+    float cy = sp * cxp + cp * cyp + (y1 + y2) * 0.5f;
+
+    float ux = (x1p - cxp) / rx, uy = (y1p - cyp) / ry;
+    float vx = (-x1p - cxp) / rx, vy = (-y1p - cyp) / ry;
+    float theta1 = atan2f(uy, ux);
+    float dtheta = atan2f(ux * vy - uy * vx, ux * vx + uy * vy);
+    if (!sweep && dtheta > 0.0f) dtheta -= (float)(2.0 * M_PI);
+    else if (sweep && dtheta < 0.0f) dtheta += (float)(2.0 * M_PI);
+
+    const int steps = 8;
+    for (int i = 1; i <= steps; ++i) {
+        float ang = theta1 + dtheta * ((float)i / (float)steps);
+        float ca = cosf(ang), sa = sinf(ang);
+        float px = cp * rx * ca - sp * ry * sa + cx;
+        float py = sp * rx * ca + cp * ry * sa + cy;
+        motion_path_add_pt(mp, px, py);
+    }
+}
+
+static SVG_NOINLINE bool parse_motion_path_d(svg_anim_motion_path_t *mp, const char *d, size_t d_len) {
+    memset(mp, 0, sizeof(*mp));
+    if (!d || d_len == 0u) return false;
+    const char *p = d;
+    const char *end = d + d_len;
+    char cmd = 0, prev_cmd = 0;
+    float cx = 0.0f, cy = 0.0f, sx = 0.0f, sy = 0.0f;
+    float last_cp_x = 0.0f, last_cp_y = 0.0f;
+
+    while (p < end) {
+        skip_ws_comma(&p, end);
+        if (p >= end) break;
+        if (cc_is_alpha(*p)) cmd = *p++;
+        else if (cmd == 0) break;
+
+        switch (cmd) {
+            case 'M': case 'm': {
+                float x, y;
+                if (!parse_float_token(&p, end, &x) || !parse_float_token(&p, end, &y)) goto done;
+                if (cmd == 'm') { x += cx; y += cy; }
+                cx = sx = x; cy = sy = y;
+                motion_path_add_pt(mp, cx, cy);
+                prev_cmd = cmd;
+                cmd = (cmd == 'M') ? 'L' : 'l';
+                break;
+            }
+            case 'L': case 'l': {
+                float x, y;
+                if (!parse_float_token(&p, end, &x) || !parse_float_token(&p, end, &y)) goto done;
+                if (cmd == 'l') { x += cx; y += cy; }
+                cx = x; cy = y;
+                motion_path_add_pt(mp, cx, cy);
+                prev_cmd = cmd;
+                break;
+            }
+            case 'H': case 'h': {
+                float x;
+                if (!parse_float_token(&p, end, &x)) goto done;
+                cx = (cmd == 'h') ? (cx + x) : x;
+                motion_path_add_pt(mp, cx, cy);
+                prev_cmd = cmd;
+                break;
+            }
+            case 'V': case 'v': {
+                float y;
+                if (!parse_float_token(&p, end, &y)) goto done;
+                cy = (cmd == 'v') ? (cy + y) : y;
+                motion_path_add_pt(mp, cx, cy);
+                prev_cmd = cmd;
+                break;
+            }
+            case 'C': case 'c': {
+                float x1, y1, x2, y2, x, y;
+                if (!parse_float_token(&p, end, &x1) || !parse_float_token(&p, end, &y1) ||
+                    !parse_float_token(&p, end, &x2) || !parse_float_token(&p, end, &y2) ||
+                    !parse_float_token(&p, end, &x)  || !parse_float_token(&p, end, &y)) goto done;
+                if (cmd == 'c') { x1 += cx; y1 += cy; x2 += cx; y2 += cy; x += cx; y += cy; }
+                motion_path_add_cubic(mp, cx, cy, x1, y1, x2, y2, x, y);
+                last_cp_x = x2; last_cp_y = y2;
+                cx = x; cy = y;
+                prev_cmd = cmd;
+                break;
+            }
+            case 'S': case 's': {
+                float x2, y2, x, y;
+                if (!parse_float_token(&p, end, &x2) || !parse_float_token(&p, end, &y2) ||
+                    !parse_float_token(&p, end, &x)  || !parse_float_token(&p, end, &y)) goto done;
+                float x1 = cx, y1 = cy;
+                if (prev_cmd == 'C' || prev_cmd == 'c' || prev_cmd == 'S' || prev_cmd == 's') {
+                    x1 = 2.0f * cx - last_cp_x;
+                    y1 = 2.0f * cy - last_cp_y;
+                }
+                if (cmd == 's') { x2 += cx; y2 += cy; x += cx; y += cy; }
+                motion_path_add_cubic(mp, cx, cy, x1, y1, x2, y2, x, y);
+                last_cp_x = x2; last_cp_y = y2;
+                cx = x; cy = y;
+                prev_cmd = cmd;
+                break;
+            }
+            case 'Q': case 'q': {
+                float qx, qy, x, y;
+                if (!parse_float_token(&p, end, &qx) || !parse_float_token(&p, end, &qy) ||
+                    !parse_float_token(&p, end, &x)  || !parse_float_token(&p, end, &y)) goto done;
+                if (cmd == 'q') { qx += cx; qy += cy; x += cx; y += cy; }
+                float c1x = cx + (2.0f / 3.0f) * (qx - cx);
+                float c1y = cy + (2.0f / 3.0f) * (qy - cy);
+                float c2x = x  + (2.0f / 3.0f) * (qx - x);
+                float c2y = y  + (2.0f / 3.0f) * (qy - y);
+                motion_path_add_cubic(mp, cx, cy, c1x, c1y, c2x, c2y, x, y);
+                last_cp_x = qx; last_cp_y = qy;
+                cx = x; cy = y;
+                prev_cmd = cmd;
+                break;
+            }
+            case 'T': case 't': {
+                float x, y;
+                if (!parse_float_token(&p, end, &x) || !parse_float_token(&p, end, &y)) goto done;
+                float qx = cx, qy = cy;
+                if (prev_cmd == 'Q' || prev_cmd == 'q' || prev_cmd == 'T' || prev_cmd == 't') {
+                    qx = 2.0f * cx - last_cp_x;
+                    qy = 2.0f * cy - last_cp_y;
+                }
+                if (cmd == 't') { x += cx; y += cy; }
+                float c1x = cx + (2.0f / 3.0f) * (qx - cx);
+                float c1y = cy + (2.0f / 3.0f) * (qy - cy);
+                float c2x = x  + (2.0f / 3.0f) * (qx - x);
+                float c2y = y  + (2.0f / 3.0f) * (qy - y);
+                motion_path_add_cubic(mp, cx, cy, c1x, c1y, c2x, c2y, x, y);
+                last_cp_x = qx; last_cp_y = qy;
+                cx = x; cy = y;
+                prev_cmd = cmd;
+                break;
+            }
+            case 'A': case 'a': {
+                float rx, ry, rot, x, y;
+                int la = 0, sw = 0;
+                if (!parse_float_token(&p, end, &rx) || !parse_float_token(&p, end, &ry) ||
+                    !parse_float_token(&p, end, &rot) ||
+                    !parse_arc_flag(&p, end, &la) || !parse_arc_flag(&p, end, &sw) ||
+                    !parse_float_token(&p, end, &x) || !parse_float_token(&p, end, &y)) goto done;
+                if (cmd == 'a') { x += cx; y += cy; }
+                motion_path_add_arc(mp, cx, cy, rx, ry, rot, la, sw, x, y);
+                cx = x; cy = y;
+                prev_cmd = cmd;
+                break;
+            }
+            case 'Z': case 'z': {
+                cx = sx; cy = sy;
+                motion_path_add_pt(mp, cx, cy);
+                prev_cmd = cmd;
+                cmd = 0;
+                break;
+            }
+            default:
+                goto done;
+        }
+    }
+done:
+    return mp->pt_count > 0u;
+}
+
+static SVG_NOINLINE bool find_mpath_href(
+    const char *p, const char *end, const char **out_id, size_t *out_len
+) {
+    int depth = 0;
+    while (p < end) {
+        const char *lt = (const char *)memchr(p, '<', (size_t)(end - p));
+        if (!lt) return false;
+        p = lt + 1;
+        if (p >= end) return false;
+        if (*p == '!' || *p == '?') {
+            const char *gt = (const char *)memchr(p, '>', (size_t)(end - p));
+            p = gt ? (gt + 1) : end;
+            continue;
+        }
+        bool closing = false;
+        if (*p == '/') { closing = true; p++; }
+        while (p < end && isspace((unsigned char)*p)) p++;
+        const char *ts = p;
+        while (p < end && !cc_is_tag_end(*p)) p++;
+        size_t tlen = (size_t)(p - ts);
+        xml_attr_t sub_attrs[8];
+        bool sc = false;
+        size_t ac = 0u;
+        if (!closing && depth == 0 && STREQ_CI_LIT(ts, tlen, "mpath")) {
+            /* parse_tag_attrs expects MAX_TAG_ATTRS; parse lightweight here */
+            while (p < end && *p != '>') {
+                while (p < end && isspace((unsigned char)*p)) p++;
+                if (p >= end || *p == '>') break;
+                if (*p == '/' && p + 1 < end && p[1] == '>') { sc = true; p++; break; }
+                const char *ns = p;
+                while (p < end && !isspace((unsigned char)*p) && *p != '=' && *p != '>' && *p != '/') p++;
+                size_t nl = (size_t)(p - ns);
+                while (p < end && isspace((unsigned char)*p)) p++;
+                if (p < end && *p == '=') {
+                    p++;
+                    while (p < end && isspace((unsigned char)*p)) p++;
+                    if (p < end && (*p == '"' || *p == '\'')) {
+                        char q = *p++;
+                        const char *vs = p;
+                        while (p < end && *p != q) p++;
+                        size_t vl = (size_t)(p - vs);
+                        if (p < end) p++;
+                        if (ac < 8u) {
+                            sub_attrs[ac].name = ns; sub_attrs[ac].name_len = nl;
+                            sub_attrs[ac].val = vs;  sub_attrs[ac].val_len = vl;
+                            ac++;
+                        }
+                    }
+                }
+            }
+            if (p < end && *p == '>') p++;
+            const xml_attr_t *h = find_attr(sub_attrs, ac, "href");
+            if (!h) h = find_attr(sub_attrs, ac, "xlink:href");
+            if (h && h->val_len > 1u && h->val[0] == '#') {
+                *out_id = h->val + 1;
+                *out_len = h->val_len - 1u;
+                return true;
+            }
+            if (!sc) depth++;
+            continue;
+        }
+        while (p < end && *p != '>') {
+            if (*p == '"' || *p == '\'') {
+                char q = *p++;
+                while (p < end && *p != q) p++;
+                if (p < end) p++;
+                continue;
+            }
+            if (*p == '/' && p + 1 < end && p[1] == '>') { sc = true; p++; break; }
+            p++;
+        }
+        if (p < end && *p == '>') p++;
+        if (closing) {
+            if (depth == 0) return false;
+            depth--;
+        } else if (!sc) {
+            depth++;
+        }
+    }
+    return false;
+}
+
+static SVG_NOINLINE bool extract_path_d_from_def(
+    const svg_def_elem_t *def, const char **out_d, size_t *out_len
+) {
+    if (!def || !def->elem_start || def->elem_len < 6u) return false;
+    const char *p = def->elem_start;
+    const char *end = def->elem_start + def->elem_len;
+    if (*p == '<') p++;
+    while (p < end && !cc_is_tag_end(*p)) p++;
+    while (p < end && *p != '>') {
+        while (p < end && isspace((unsigned char)*p)) p++;
+        if (p >= end || *p == '>' || *p == '/') break;
+        const char *ns = p;
+        while (p < end && !isspace((unsigned char)*p) && *p != '=' && *p != '>' && *p != '/') p++;
+        size_t nl = (size_t)(p - ns);
+        while (p < end && isspace((unsigned char)*p)) p++;
+        if (p < end && *p == '=') {
+            p++;
+            while (p < end && isspace((unsigned char)*p)) p++;
+            if (p < end && (*p == '"' || *p == '\'')) {
+                char q = *p++;
+                const char *vs = p;
+                while (p < end && *p != q) p++;
+                size_t vl = (size_t)(p - vs);
+                if (p < end) p++;
+                if (nl == 1u && (ns[0] == 'd' || ns[0] == 'D')) {
+                    *out_d = vs;
+                    *out_len = vl;
+                    return vl > 0u;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static SVG_NOINLINE void parse_anim_element(
     svg_interpreter_ctx_t *ctx,
     const svg_state_t *parent_st,
     const svg_grad_table_t *grads,
+    const svg_def_table_t *defs,
     const char *tag_start,
     size_t tag_len,
     const xml_attr_t *attrs,
     size_t attr_count,
+    const char *body_p,
+    const char *body_end,
+    bool self_closing,
     float vb_w,
-    float vb_h
+    float vb_h,
+    float vb_diag
 ) {
     svg_anim_timeline_t *tl = ctx->anim_timeline;
     if (!tl) return;
@@ -2902,13 +3260,16 @@ static void parse_anim_element(
     }
     svg_anim_node_t *nd = &tl->nodes[node_idx];
 
-    bool is_xform_tag = STREQ_CI_LIT(tag_start, tag_len, "animateTransform");
-    bool is_set_tag   = STREQ_CI_LIT(tag_start, tag_len, "set");
+    bool is_xform_tag  = STREQ_CI_LIT(tag_start, tag_len, "animateTransform");
+    bool is_motion_tag = STREQ_CI_LIT(tag_start, tag_len, "animateMotion");
+    bool is_set_tag    = STREQ_CI_LIT(tag_start, tag_len, "set");
 
     svg_anim_prop_t prop = SVG_ANIM_PROP_NONE;
     float vb_ref = vb_w;
 
-    if (is_xform_tag) {
+    if (is_motion_tag) {
+        prop = SVG_ANIM_MOTION;
+    } else if (is_xform_tag) {
         const xml_attr_t *t_attr = find_attr(attrs, attr_count, "type");
         if (!t_attr || STREQ_CI_LIT(t_attr->val, t_attr->val_len, "translate")) {
             prop = SVG_ANIM_XFORM_TRANSLATE;
@@ -2928,6 +3289,12 @@ static void parse_anim_element(
             prop = SVG_ANIM_ATTR_X; vb_ref = vb_w;
         } else if (STREQ_CI_LIT(an->val, an->val_len, "y") || STREQ_CI_LIT(an->val, an->val_len, "cy")) {
             prop = SVG_ANIM_ATTR_Y; vb_ref = vb_h;
+        } else if (STREQ_CI_LIT(an->val, an->val_len, "r")) {
+            prop = SVG_ANIM_ATTR_R; vb_ref = vb_diag;
+        } else if (STREQ_CI_LIT(an->val, an->val_len, "width")) {
+            prop = SVG_ANIM_ATTR_WIDTH; vb_ref = vb_w;
+        } else if (STREQ_CI_LIT(an->val, an->val_len, "height")) {
+            prop = SVG_ANIM_ATTR_HEIGHT; vb_ref = vb_h;
         } else if (STREQ_CI_LIT(an->val, an->val_len, "fill")) {
             prop = SVG_ANIM_ATTR_FILL;
         } else if (STREQ_CI_LIT(an->val, an->val_len, "stroke")) {
@@ -2951,6 +3318,7 @@ static void parse_anim_element(
     tr.node_idx = (uint16_t)node_idx;
     tr.prop = prop;
     tr.is_set = is_set_tag;
+    tr.motion_path_idx = -1;
     tr.calc_mode = (prop == SVG_ANIM_ATTR_VISIBILITY || is_set_tag)
                    ? SVG_ANIM_CALC_DISCRETE : SVG_ANIM_CALC_LINEAR;
     tr.repeat_count = 1.0f;
@@ -3035,7 +3403,126 @@ static void parse_anim_element(
     const xml_attr_t *a_to   = find_attr(attrs, attr_count, "to");
     const xml_attr_t *a_by   = find_attr(attrs, attr_count, "by");
 
-    if (is_set_tag) {
+    if (is_motion_tag) {
+        if (tl->motion_path_count >= SVG_ANIM_MAX_MOTION_PATHS) {
+            tl->dropped_tracks++;
+            return;
+        }
+        svg_anim_motion_path_t *mp = &tl->motion_paths[tl->motion_path_count];
+        memset(mp, 0, sizeof(*mp));
+        bool parsed_path = false;
+        /* Priority 1: <mpath href="#id"/> 子要素 */
+        if (!self_closing && body_p && body_end && body_p < body_end) {
+            const char *ref_id = NULL;
+            size_t ref_len = 0u;
+            if (find_mpath_href(body_p, body_end, &ref_id, &ref_len)) {
+                const svg_def_elem_t *def = find_def_elem(defs, ref_id, ref_len);
+                const char *d_str = NULL;
+                size_t d_len = 0u;
+                if (def && extract_path_d_from_def(def, &d_str, &d_len)) {
+                    parsed_path = parse_motion_path_d(mp, d_str, d_len);
+                }
+            }
+        }
+        /* Priority 2: path="..." 属性 */
+        if (!parsed_path) {
+            const xml_attr_t *a_path = find_attr(attrs, attr_count, "path");
+            if (a_path && a_path->val_len > 0u) {
+                parsed_path = parse_motion_path_d(mp, a_path->val, a_path->val_len);
+            }
+        }
+        /* Priority 3: values / from+to / by の (x, y) 座標対 */
+        if (!parsed_path) {
+            if (a_vals && a_vals->val_len > 0u) {
+                const char *vp = a_vals->val;
+                const char *ve = a_vals->val + a_vals->val_len;
+                while (vp < ve) {
+                    const char *semi = (const char *)memchr(vp, ';', (size_t)(ve - vp));
+                    const char *se = semi ? semi : ve;
+                    const char *tp = vp;
+                    float px = 0.0f, py = 0.0f;
+                    if (parse_float_token(&tp, se, &px)) {
+                        if (!parse_float_token(&tp, se, &py)) py = 0.0f;
+                        motion_path_add_pt(mp, px, py);
+                    }
+                    vp = semi ? (semi + 1) : ve;
+                }
+                parsed_path = (mp->pt_count > 0u);
+            } else if (a_to || a_by) {
+                float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+                if (a_from) {
+                    const char *tp = a_from->val;
+                    const char *te = a_from->val + a_from->val_len;
+                    if (parse_float_token(&tp, te, &x0)) {
+                        if (!parse_float_token(&tp, te, &y0)) y0 = 0.0f;
+                    }
+                }
+                if (a_to) {
+                    const char *tp = a_to->val;
+                    const char *te = a_to->val + a_to->val_len;
+                    if (parse_float_token(&tp, te, &x1)) {
+                        if (!parse_float_token(&tp, te, &y1)) y1 = 0.0f;
+                        motion_path_add_pt(mp, x0, y0);
+                        motion_path_add_pt(mp, x1, y1);
+                        parsed_path = true;
+                    }
+                } else if (a_by) {
+                    const char *tp = a_by->val;
+                    const char *te = a_by->val + a_by->val_len;
+                    float dx = 0.0f, dy = 0.0f;
+                    if (parse_float_token(&tp, te, &dx)) {
+                        if (!parse_float_token(&tp, te, &dy)) dy = 0.0f;
+                        motion_path_add_pt(mp, x0, y0);
+                        motion_path_add_pt(mp, x0 + dx, y0 + dy);
+                        parsed_path = true;
+                    }
+                }
+            }
+        }
+        if (!parsed_path || mp->pt_count == 0u) return;
+        tr.motion_path_idx = (int8_t)tl->motion_path_count++;
+
+        /* rotate 属性: auto / auto-reverse / 固定角(deg) */
+        const xml_attr_t *a_rot = find_attr(attrs, attr_count, "rotate");
+        if (a_rot && a_rot->val_len > 0u) {
+            if (STREQ_CI_LIT(a_rot->val, a_rot->val_len, "auto")) {
+                tr.motion_rot_mode = SVG_ANIM_ROT_AUTO;
+            } else if (STREQ_CI_LIT(a_rot->val, a_rot->val_len, "auto-reverse")) {
+                tr.motion_rot_mode = SVG_ANIM_ROT_AUTO_REVERSE;
+            } else {
+                const char *rp = a_rot->val;
+                float rdeg = 0.0f;
+                if (parse_float_token(&rp, a_rot->val + a_rot->val_len, &rdeg) && fabsf(rdeg) > 1e-6f) {
+                    tr.motion_rot_mode = SVG_ANIM_ROT_FIXED;
+                    tr.motion_rot_deg = rdeg;
+                }
+            }
+        }
+
+        /* keyPoints 属性 (省略時は 0.0 -> 1.0) */
+        const xml_attr_t *a_kp = find_attr(attrs, attr_count, "keyPoints");
+        if (a_kp && a_kp->val_len > 0u) {
+            const char *kp = a_kp->val;
+            const char *ke = a_kp->val + a_kp->val_len;
+            while (kp < ke && tr.key_count < SVG_ANIM_MAX_KEYS) {
+                const char *semi = (const char *)memchr(kp, ';', (size_t)(ke - kp));
+                const char *se = semi ? semi : ke;
+                const char *tp = kp;
+                float kv = 0.0f;
+                if (parse_float_token(&tp, se, &kv)) {
+                    tr.vals[tr.key_count++][0] = kv;
+                }
+                kp = semi ? (semi + 1) : ke;
+            }
+            tr.val_arity = 1u;
+        }
+        if (tr.key_count == 0u) {
+            tr.vals[0][0] = 0.0f;
+            tr.vals[1][0] = 1.0f;
+            tr.key_count = 2u;
+            tr.val_arity = 1u;
+        }
+    } else if (is_set_tag) {
         if (!a_to) return;
         uint8_t ar = 1u;
         if (!parse_anim_key_value(a_to->val, a_to->val_len, prop, grads, vb_ref, tr.vals[0], &ar)) return;
@@ -3151,7 +3638,7 @@ static void parse_anim_element(
         }
     }
 
-    if (prop >= SVG_ANIM_XFORM_TRANSLATE && prop <= SVG_ANIM_ATTR_Y) {
+    if (prop >= SVG_ANIM_XFORM_TRANSLATE && prop <= SVG_ANIM_MOTION) {
         nd->has_xform_anim = true;
     } else {
         nd->has_style_anim = true;
@@ -3445,8 +3932,9 @@ static bool compile_xml_fragment(
     ctx->last_stroke_join = IR_LINEJOIN_MITER;
     ctx->last_miter_limit = FLOAT_TO_Q16_16(4.0f);
     if (ctx->anim_timeline) {
-                parse_anim_element(ctx, &stack[sp], grads, tag_start, tag_len,
-                                   attrs, attr_count, *io_vb_w, *io_vb_h);
+                parse_anim_element(ctx, &stack[sp], grads, defs, tag_start, tag_len,
+                                   attrs, attr_count, p, end, self_closing,
+                                   *io_vb_w, *io_vb_h, *io_vb_diag);
             }
             if (!self_closing && sp + 1 < IR_MAX_PATH_DEPTH) {
                 cur.skip_render = true;
@@ -3863,6 +4351,16 @@ static bool compile_xml_fragment(
             float h = attr_length(attrs, attr_count, "height", vb_h, 0.0f);
             float rx = attr_length(attrs, attr_count, "rx", vb_w, 0.0f);
             float ry = attr_length(attrs, attr_count, "ry", vb_h, 0.0f);
+            if (cur.anim_node_idx >= 0 && ctx->anim_timeline &&
+                (size_t)cur.anim_node_idx < ctx->anim_timeline->node_count) {
+                svg_anim_node_t *and_nd = &ctx->anim_timeline->nodes[cur.anim_node_idx];
+                and_nd->base_w = w;
+                and_nd->base_h = h;
+                if (w <= 0.0f) { w = 1.0f; and_nd->has_xform_anim = true; }
+                if (h <= 0.0f) { h = 1.0f; and_nd->has_xform_anim = true; }
+                and_nd->geom_ref_w = w;
+                and_nd->geom_ref_h = h;
+            }
             if (rx > 0.0f && ry <= 0.0f) ry = rx;
             if (ry > 0.0f && rx <= 0.0f) rx = ry;
             if (rx > w * 0.5f) rx = w * 0.5f;
@@ -3900,6 +4398,13 @@ static bool compile_xml_fragment(
             float rx, ry;
             if (STREQ_CI_LIT(tag_start, tag_len, "circle")) {
                 rx = ry = attr_length(attrs, attr_count, "r", vb_diag, 0.0f);
+                if (cur.anim_node_idx >= 0 && ctx->anim_timeline &&
+                    (size_t)cur.anim_node_idx < ctx->anim_timeline->node_count) {
+                    svg_anim_node_t *and_nd = &ctx->anim_timeline->nodes[cur.anim_node_idx];
+                    and_nd->base_r = rx;
+                    if (rx <= 0.0f) { rx = ry = 1.0f; and_nd->has_xform_anim = true; }
+                    and_nd->geom_ref_r = rx;
+                }
             } else {
                 rx = attr_length(attrs, attr_count, "rx", vb_w, 0.0f);
                 ry = attr_length(attrs, attr_count, "ry", vb_h, 0.0f);

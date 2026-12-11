@@ -167,12 +167,73 @@ static bool eval_track(const svg_anim_track_t *tr, float t_ms, float out_v[4]) {
     }
 
     /* Issue #41: accumulate="sum" — 2 周目以降は周回数 * 最終値を加算 */
-    if (tr->accumulate_sum && iter > 0 && tr->prop != SVG_ANIM_ATTR_VISIBILITY) {
+    if (tr->accumulate_sum && iter > 0 &&
+        tr->prop != SVG_ANIM_ATTR_VISIBILITY &&
+        tr->prop != SVG_ANIM_MOTION) {
         int max_k = (tr->prop == SVG_ANIM_XFORM_ROTATE) ? 1 : 4;
         for (int k = 0; k < max_k; ++k) {
             out_v[k] += (float)iter * tr->vals[last][k];
         }
     }
+    return true;
+}
+
+/* Issue #42: モーションパス上の弧長パラメータ u ∈ [0,1] の位置と接線角 (rad) を評価 */
+static bool eval_motion_path(
+    const svg_anim_motion_path_t *mp,
+    float u,
+    float *out_x,
+    float *out_y,
+    float *out_angle_rad
+) {
+    if (!mp || mp->pt_count == 0u) return false;
+    if (mp->pt_count == 1u || mp->total_len <= 1e-6f) {
+        *out_x = mp->x[0];
+        *out_y = mp->y[0];
+        *out_angle_rad = 0.0f;
+        return true;
+    }
+    if (u < 0.0f) u = 0.0f;
+    if (u > 1.0f) u = 1.0f;
+
+    float target = u * mp->total_len;
+    uint16_t seg = (uint16_t)(mp->pt_count - 2u);
+    if (u < 1.0f) {
+        for (uint16_t i = 0u; i + 1u < mp->pt_count; ++i) {
+            if (target <= mp->cum_len[i + 1u]) {
+                seg = i;
+                break;
+            }
+        }
+    }
+
+    float l0 = mp->cum_len[seg];
+    float l1 = mp->cum_len[seg + 1u];
+    float span = l1 - l0;
+    float frac = (span > 1e-6f) ? ((target - l0) / span) : 0.0f;
+    if (frac < 0.0f) frac = 0.0f;
+    if (frac > 1.0f) frac = 1.0f;
+
+    *out_x = mp->x[seg] + (mp->x[seg + 1u] - mp->x[seg]) * frac;
+    *out_y = mp->y[seg] + (mp->y[seg + 1u] - mp->y[seg]) * frac;
+
+    float dx = mp->x[seg + 1u] - mp->x[seg];
+    float dy = mp->y[seg + 1u] - mp->y[seg];
+    if (dx * dx + dy * dy <= 1e-10f) {
+        for (uint16_t i = seg + 1u; i + 1u < mp->pt_count; ++i) {
+            dx = mp->x[i + 1u] - mp->x[i];
+            dy = mp->y[i + 1u] - mp->y[i];
+            if (dx * dx + dy * dy > 1e-10f) break;
+        }
+        if (dx * dx + dy * dy <= 1e-10f) {
+            for (int i = (int)seg - 1; i >= 0; --i) {
+                dx = mp->x[i + 1] - mp->x[i];
+                dy = mp->y[i + 1] - mp->y[i];
+                if (dx * dx + dy * dy > 1e-10f) break;
+            }
+        }
+    }
+    *out_angle_rad = (dx * dx + dy * dy > 1e-10f) ? atan2f(dy, dx) : 0.0f;
     return true;
 }
 
@@ -214,6 +275,7 @@ void svg_anim_timeline_reset(svg_anim_timeline_t *tl) {
     if (!tl) return;
     tl->node_count = 0u;
     tl->track_count = 0u;
+    tl->motion_path_count = 0u;
     tl->packet_seq = 0u;
     tl->dropped_nodes = 0u;
     tl->dropped_tracks = 0u;
@@ -232,7 +294,13 @@ bool svg_anim_eval_node(
 
     float local_m[6];
     memcpy(local_m, nd->local_xform, sizeof(local_m));
+    float motion_m[6] = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+    bool  has_motion = false;
     float pos_dx = 0.0f, pos_dy = 0.0f;
+    float cur_r = nd->base_r;
+    float cur_w = nd->base_w;
+    float cur_h = nd->base_h;
+    bool  has_r = false, has_w = false, has_h = false;
 
     uint32_t fill_rgba = nd->base_fill_rgba;
     uint32_t stroke_rgba = nd->base_stroke_rgba;
@@ -266,11 +334,51 @@ bool svg_anim_eval_node(
                 }
                 break;
             }
+            case SVG_ANIM_MOTION: {
+                if (tr->motion_path_idx >= 0 &&
+                    (size_t)tr->motion_path_idx < tl->motion_path_count) {
+                    float mx = 0.0f, my = 0.0f, ang = 0.0f;
+                    if (eval_motion_path(&tl->motion_paths[tr->motion_path_idx], v[0], &mx, &my, &ang)) {
+                        float rot_rad = 0.0f;
+                        if (tr->motion_rot_mode == SVG_ANIM_ROT_AUTO) {
+                            rot_rad = ang;
+                        } else if (tr->motion_rot_mode == SVG_ANIM_ROT_AUTO_REVERSE) {
+                            rot_rad = ang + (float)M_PI;
+                        } else if (tr->motion_rot_mode == SVG_ANIM_ROT_FIXED) {
+                            rot_rad = tr->motion_rot_deg * (float)(M_PI / 180.0);
+                        }
+                        float c = cosf(rot_rad), s = sinf(rot_rad);
+                        float mm[6] = { c, s, -s, c, mx, my };
+                        if (has_motion && tr->additive_sum) {
+                            mat_mul(motion_m, mm, motion_m);
+                        } else {
+                            memcpy(motion_m, mm, sizeof(mm));
+                        }
+                        has_motion = true;
+                    }
+                }
+                break;
+            }
             case SVG_ANIM_ATTR_X:
                 pos_dx = tr->additive_sum ? (pos_dx + v[0]) : (v[0] - nd->base_pos_x);
                 break;
             case SVG_ANIM_ATTR_Y:
                 pos_dy = tr->additive_sum ? (pos_dy + v[0]) : (v[0] - nd->base_pos_y);
+                break;
+            case SVG_ANIM_ATTR_R:
+                cur_r = tr->additive_sum ? (cur_r + v[0]) : v[0];
+                if (cur_r < 0.0f) cur_r = 0.0f;
+                has_r = true;
+                break;
+            case SVG_ANIM_ATTR_WIDTH:
+                cur_w = tr->additive_sum ? (cur_w + v[0]) : v[0];
+                if (cur_w < 0.0f) cur_w = 0.0f;
+                has_w = true;
+                break;
+            case SVG_ANIM_ATTR_HEIGHT:
+                cur_h = tr->additive_sum ? (cur_h + v[0]) : v[0];
+                if (cur_h < 0.0f) cur_h = 0.0f;
+                has_h = true;
                 break;
             case SVG_ANIM_ATTR_FILL: {
                 uint8_t r = clamp_u8(v[0]), g = clamp_u8(v[1]), b = clamp_u8(v[2]), a = clamp_u8(v[3]);
@@ -305,9 +413,29 @@ bool svg_anim_eval_node(
     }
 
     if (out_xform) {
+        /* SVG 1.1 §19.2.12: animateMotion の補足変換は transform / animateTransform に右乗算 */
+        if (has_motion) {
+            mat_mul(local_m, motion_m, local_m);
+        }
         if (pos_dx != 0.0f || pos_dy != 0.0f) {
             float tm[6] = { 1.0f, 0.0f, 0.0f, 1.0f, pos_dx, pos_dy };
             mat_mul(local_m, tm, local_m);
+        }
+        /* Issue #42: <circle r> の中心固定スケーリング */
+        if (nd->geom_ref_r > 0.0f && (has_r || nd->base_r != nd->geom_ref_r)) {
+            float sr = cur_r / nd->geom_ref_r;
+            float ox = nd->base_pos_x, oy = nd->base_pos_y;
+            float sm[6] = { sr, 0.0f, 0.0f, sr, ox * (1.0f - sr), oy * (1.0f - sr) };
+            mat_mul(local_m, sm, local_m);
+        }
+        /* Issue #42: <rect width/height> の左上原点固定スケーリング */
+        if ((nd->geom_ref_w > 0.0f && (has_w || nd->base_w != nd->geom_ref_w)) ||
+            (nd->geom_ref_h > 0.0f && (has_h || nd->base_h != nd->geom_ref_h))) {
+            float sx = (nd->geom_ref_w > 0.0f) ? (cur_w / nd->geom_ref_w) : 1.0f;
+            float sy = (nd->geom_ref_h > 0.0f) ? (cur_h / nd->geom_ref_h) : 1.0f;
+            float ox = nd->base_pos_x, oy = nd->base_pos_y;
+            float sm[6] = { sx, 0.0f, 0.0f, sy, ox * (1.0f - sx), oy * (1.0f - sy) };
+            mat_mul(local_m, sm, local_m);
         }
         float final_m[6];
         mat_mul(nd->parent_xform, local_m, final_m);

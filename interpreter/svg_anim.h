@@ -10,10 +10,12 @@
 extern "C" {
 #endif
 
-#define SVG_ANIM_MAX_NODES   32u
-#define SVG_ANIM_MAX_TRACKS  48u
-#define SVG_ANIM_MAX_KEYS    12u
-#define SVG_ANIM_MAX_BEGINS  4u
+#define SVG_ANIM_MAX_NODES        32u
+#define SVG_ANIM_MAX_TRACKS       48u
+#define SVG_ANIM_MAX_KEYS         12u
+#define SVG_ANIM_MAX_BEGINS       4u
+#define SVG_ANIM_MAX_MOTION_PATHS 8u
+#define SVG_ANIM_MAX_MOTION_PTS   64u
 
 typedef enum {
     SVG_ANIM_PROP_NONE = 0,
@@ -24,6 +26,10 @@ typedef enum {
     SVG_ANIM_XFORM_SKEWY,
     SVG_ANIM_ATTR_X,
     SVG_ANIM_ATTR_Y,
+    SVG_ANIM_ATTR_R,
+    SVG_ANIM_ATTR_WIDTH,
+    SVG_ANIM_ATTR_HEIGHT,
+    SVG_ANIM_MOTION,
     SVG_ANIM_ATTR_FILL,
     SVG_ANIM_ATTR_STROKE,
     SVG_ANIM_ATTR_STROKE_WIDTH,
@@ -39,6 +45,21 @@ typedef enum {
     SVG_ANIM_CALC_SPLINE = 2
 } svg_anim_calc_mode_t;
 
+typedef enum {
+    SVG_ANIM_ROT_NONE = 0,
+    SVG_ANIM_ROT_AUTO = 1,
+    SVG_ANIM_ROT_AUTO_REVERSE = 2,
+    SVG_ANIM_ROT_FIXED = 3
+} svg_anim_rot_mode_t;
+
+typedef struct {
+    float    x[SVG_ANIM_MAX_MOTION_PTS];
+    float    y[SVG_ANIM_MAX_MOTION_PTS];
+    float    cum_len[SVG_ANIM_MAX_MOTION_PTS];
+    uint16_t pt_count;
+    float    total_len;
+} svg_anim_motion_path_t;
+
 typedef struct {
     uint16_t node_id;
     float    parent_xform[6]; /* a, b, c, d, tx, ty */
@@ -52,6 +73,12 @@ typedef struct {
     float    base_stroke_opacity;
     float    base_pos_x;
     float    base_pos_y;
+    float    base_r;         /* <circle r> 初期値 */
+    float    geom_ref_r;     /* IR に出力した <circle> 半径 (0 = 非対象) */
+    float    base_w;         /* <rect width> 初期値 */
+    float    geom_ref_w;     /* IR に出力した <rect> 幅 (0 = 非対象) */
+    float    base_h;         /* <rect height> 初期値 */
+    float    geom_ref_h;     /* IR に出力した <rect> 高さ (0 = 非対象) */
     float    stroke_scale;
     uint16_t anim_style_mask;/* 実際にトラックが付いたスタイル属性マスク */
     bool     is_group;       /* <g>/<use>/<symbol> 等コンテナノード */
@@ -77,6 +104,9 @@ typedef struct {
     bool                 has_repeat_count;
     bool                 repeat_indefinite;
     bool                 is_set;
+    int8_t               motion_path_idx; /* -1 = 非モーション */
+    uint8_t              motion_rot_mode; /* svg_anim_rot_mode_t */
+    float                motion_rot_deg;
     float                repeat_count;
     float                repeat_dur_ms; /* 0 = 省略, >0 = ms, <0 = indefinite */
     float                begin_times[SVG_ANIM_MAX_BEGINS];
@@ -99,15 +129,17 @@ typedef struct {
  * 呼び出し側が静的領域等に確保し、svg_interpreter_set_anim_timeline() で渡す。
  */
 typedef struct {
-    svg_anim_node_t  nodes[SVG_ANIM_MAX_NODES];
-    size_t           node_count;
-    svg_anim_track_t tracks[SVG_ANIM_MAX_TRACKS];
-    size_t           track_count;
-    uint16_t         packet_seq;
+    svg_anim_node_t        nodes[SVG_ANIM_MAX_NODES];
+    size_t                 node_count;
+    svg_anim_track_t       tracks[SVG_ANIM_MAX_TRACKS];
+    size_t                 track_count;
+    svg_anim_motion_path_t motion_paths[SVG_ANIM_MAX_MOTION_PATHS];
+    size_t                 motion_path_count;
+    uint16_t               packet_seq;
     /* Issue #43: 上限超過で破棄された要素数 (0 なら全件収容) */
-    uint32_t         dropped_nodes;
-    uint32_t         dropped_tracks;
-    uint32_t         dropped_keys;
+    uint32_t               dropped_nodes;
+    uint32_t               dropped_tracks;
+    uint32_t               dropped_keys;
 } svg_anim_timeline_t;
 
 typedef bool (*svg_anim_packet_sink_fn)(const uint8_t *pkt, size_t pkt_len, void *user_arg);
