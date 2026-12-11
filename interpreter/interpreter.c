@@ -2955,8 +2955,22 @@ static void parse_anim_element(
                    ? SVG_ANIM_CALC_DISCRETE : SVG_ANIM_CALC_LINEAR;
     tr.repeat_count = 1.0f;
 
+    const xml_attr_t *a_id = find_attr(attrs, attr_count, "id");
+    if (a_id && a_id->val_len > 0) {
+        tr.anim_id = a_id->val;
+        tr.anim_id_len = (uint16_t)((a_id->val_len > 0xFFFFu) ? 0xFFFFu : a_id->val_len);
+    }
+
     const xml_attr_t *a_begin = find_attr(attrs, attr_count, "begin");
-    if (a_begin) (void)parse_anim_time_ms(a_begin->val, a_begin->val_len, &tr.begin_ms);
+    if (a_begin && a_begin->val_len > 0) {
+        /* Issue #41: 複数開始時刻・id.begin/end 連鎖はコンパイル後の resolve_anim_begins で解決 */
+        tr.begin_str = a_begin->val;
+        tr.begin_str_len = (uint16_t)((a_begin->val_len > 0xFFFFu) ? 0xFFFFu : a_begin->val_len);
+        tr.begin_count = 0u;
+    } else {
+        tr.begin_times[0] = 0.0f;
+        tr.begin_count = 1u;
+    }
 
     const xml_attr_t *a_dur = find_attr(attrs, attr_count, "dur");
     if (a_dur) {
@@ -2969,6 +2983,7 @@ static void parse_anim_element(
 
     const xml_attr_t *a_rep = find_attr(attrs, attr_count, "repeatCount");
     if (a_rep) {
+        tr.has_repeat_count = true;
         if (STREQ_CI_LIT(a_rep->val, a_rep->val_len, "indefinite")) {
             tr.repeat_indefinite = true;
         } else {
@@ -2976,6 +2991,18 @@ static void parse_anim_element(
             float rv = 1.0f;
             if (parse_float_token(&rp, a_rep->val + a_rep->val_len, &rv) && rv >= 0.0f) {
                 tr.repeat_count = rv;
+            }
+        }
+    }
+
+    const xml_attr_t *a_rdur = find_attr(attrs, attr_count, "repeatDur");
+    if (a_rdur) {
+        if (STREQ_CI_LIT(a_rdur->val, a_rdur->val_len, "indefinite")) {
+            tr.repeat_dur_ms = -1.0f;
+        } else {
+            float rd_ms = 0.0f;
+            if (parse_anim_time_ms(a_rdur->val, a_rdur->val_len, &rd_ms) && rd_ms > 0.0f) {
+                tr.repeat_dur_ms = rd_ms;
             }
         }
     }
@@ -2988,6 +3015,11 @@ static void parse_anim_element(
     const xml_attr_t *a_add = find_attr(attrs, attr_count, "additive");
     if (a_add && STREQ_CI_LIT(a_add->val, a_add->val_len, "sum")) {
         tr.additive_sum = true;
+    }
+
+    const xml_attr_t *a_acc = find_attr(attrs, attr_count, "accumulate");
+    if (a_acc && STREQ_CI_LIT(a_acc->val, a_acc->val_len, "sum")) {
+        tr.accumulate_sum = true;
     }
 
     const xml_attr_t *a_cm = find_attr(attrs, attr_count, "calcMode");
@@ -3149,6 +3181,138 @@ static void parse_anim_element(
         }
     }
     tl->tracks[tl->track_count++] = tr;
+}
+
+static void track_add_begin_time(svg_anim_track_t *tr, float t_ms) {
+    for (uint8_t i = 0u; i < tr->begin_count; ++i) {
+        if (fabsf(tr->begin_times[i] - t_ms) < 1e-3f) return;
+    }
+    if (tr->begin_count >= SVG_ANIM_MAX_BEGINS) return;
+    uint8_t pos = tr->begin_count++;
+    while (pos > 0u && tr->begin_times[pos - 1u] > t_ms) {
+        tr->begin_times[pos] = tr->begin_times[pos - 1u];
+        pos--;
+    }
+    tr->begin_times[pos] = t_ms;
+}
+
+static float interp_track_active_dur(const svg_anim_track_t *tr) {
+    if (tr->is_set) return (tr->dur_ms > 0.0f) ? tr->dur_ms : -1.0f;
+    if (tr->dur_ms <= 0.0f) return 0.0f;
+    float rc_dur = tr->repeat_indefinite ? -1.0f : (tr->dur_ms * tr->repeat_count);
+    float rd_dur = tr->repeat_dur_ms;
+    if (rd_dur == 0.0f) return rc_dur;
+    if (rd_dur < 0.0f) return (tr->has_repeat_count && !tr->repeat_indefinite) ? rc_dur : -1.0f;
+    if (tr->has_repeat_count && !tr->repeat_indefinite && rc_dur < rd_dur) return rc_dur;
+    return rd_dur;
+}
+
+/* Issue #41: 全トラックの begin リスト・id.begin/end±offset (前方参照・循環防止) を解決 */
+static SVG_NOINLINE void resolve_anim_begins(svg_anim_timeline_t *tl) {
+    if (!tl || tl->track_count == 0u) return;
+
+    /* Pass 0: 絶対時刻 (数値・時計表記) のみ先に抽出 */
+    for (size_t i = 0u; i < tl->track_count; ++i) {
+        svg_anim_track_t *tr = &tl->tracks[i];
+        if (!tr->begin_str || tr->begin_str_len == 0u) continue;
+        const char *p = tr->begin_str;
+        const char *e = tr->begin_str + tr->begin_str_len;
+        while (p < e) {
+            const char *semi = (const char *)memchr(p, ';', (size_t)(e - p));
+            const char *se = semi ? semi : e;
+            const char *ts = p, *te = se;
+            while (ts < te && isspace((unsigned char)*ts)) ts++;
+            while (te > ts && isspace((unsigned char)te[-1])) te--;
+            float ms = 0.0f;
+            if (te > ts && parse_anim_time_ms(ts, (size_t)(te - ts), &ms)) {
+                /* 数値トークンの後ろにゴミがないことも確認 (id.end 等を誤認識しない) */
+                const char *dot = (const char *)memchr(ts, '.', (size_t)(te - ts));
+                bool looks_sync = false;
+                if (dot && dot + 1 < te && isalpha((unsigned char)dot[1])) looks_sync = true;
+                if (!looks_sync && (isdigit((unsigned char)*ts) || *ts == '+' || *ts == '-' || *ts == '.')) {
+                    track_add_begin_time(tr, ms);
+                }
+            }
+            p = semi ? (semi + 1) : e;
+        }
+    }
+
+    /* Pass 1..N: id.begin / id.end (+ / - offset) を不動点反復で解決 (循環は未解決のまま開始しない) */
+    for (size_t pass = 0u; pass < tl->track_count; ++pass) {
+        bool changed = false;
+        for (size_t i = 0u; i < tl->track_count; ++i) {
+            svg_anim_track_t *tr = &tl->tracks[i];
+            if (!tr->begin_str || tr->begin_str_len == 0u) continue;
+            const char *p = tr->begin_str;
+            const char *e = tr->begin_str + tr->begin_str_len;
+            while (p < e) {
+                const char *semi = (const char *)memchr(p, ';', (size_t)(e - p));
+                const char *se = semi ? semi : e;
+                const char *ts = p, *te = se;
+                while (ts < te && isspace((unsigned char)*ts)) ts++;
+                while (te > ts && isspace((unsigned char)te[-1])) te--;
+                const char *dot = (const char *)memchr(ts, '.', (size_t)(te - ts));
+                if (dot && dot > ts && dot + 1 < te) {
+                    const char *ref_id = ts;
+                    size_t ref_len = (size_t)(dot - ts);
+                    const char *ev = dot + 1;
+                    bool is_end = false;
+                    const char *rest = NULL;
+                    if ((size_t)(te - ev) >= 5u && STREQ_CI_LIT(ev, 5u, "begin")) {
+                        is_end = false;
+                        rest = ev + 5u;
+                    } else if ((size_t)(te - ev) >= 3u && STREQ_CI_LIT(ev, 3u, "end")) {
+                        is_end = true;
+                        rest = ev + 3u;
+                    }
+                    if (rest) {
+                        while (rest < te && isspace((unsigned char)*rest)) rest++;
+                        float off_ms = 0.0f;
+                        bool off_ok = true;
+                        if (rest < te) {
+                            float sign = 1.0f;
+                            if (*rest == '+') { rest++; }
+                            else if (*rest == '-') { sign = -1.0f; rest++; }
+                            else { off_ok = false; }
+                            while (rest < te && isspace((unsigned char)*rest)) rest++;
+                            float mag = 0.0f;
+                            if (off_ok && parse_anim_time_ms(rest, (size_t)(te - rest), &mag)) {
+                                off_ms = sign * mag;
+                            } else {
+                                off_ok = false;
+                            }
+                        }
+                        if (off_ok) {
+                            for (size_t j = 0u; j < tl->track_count; ++j) {
+                                if (i == j) continue;
+                                const svg_anim_track_t *src = &tl->tracks[j];
+                                if (!src->anim_id || src->anim_id_len != ref_len ||
+                                    memcmp(src->anim_id, ref_id, ref_len) != 0) continue;
+                                if (src->begin_count == 0u) continue;
+                                float adur = is_end ? interp_track_active_dur(src) : 0.0f;
+                                if (is_end && adur <= 0.0f) continue;
+                                for (uint8_t k = 0u; k < src->begin_count; ++k) {
+                                    uint8_t prev_cnt = tr->begin_count;
+                                    track_add_begin_time(tr, src->begin_times[k] + adur + off_ms);
+                                    if (tr->begin_count != prev_cnt) changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                p = semi ? (semi + 1) : e;
+            }
+        }
+        if (!changed) break;
+    }
+
+    /* 一時 XML 参照ポインタをクリア (呼び出し側が svg_xml を解放しても安全) */
+    for (size_t i = 0u; i < tl->track_count; ++i) {
+        tl->tracks[i].anim_id = NULL;
+        tl->tracks[i].anim_id_len = 0u;
+        tl->tracks[i].begin_str = NULL;
+        tl->tracks[i].begin_str_len = 0u;
+    }
 }
 
 /* Issue #19: clip-path="url(#id)" から id 部分を抽出 */
@@ -3895,6 +4059,9 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
         return false;
     }
 
+    if (ctx->anim_timeline) {
+        resolve_anim_begins(ctx->anim_timeline);
+    }
     if (ctx->out_len == 0) {
         ctx->last_error = SVG_ERR_EMPTY_SCENE;
         return false;
