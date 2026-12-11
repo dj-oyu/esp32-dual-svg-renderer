@@ -1714,6 +1714,7 @@ typedef struct {
     bool     clip_geom_only;
     bool     in_mask_def;
     bool     skip_render;
+    bool     in_use_body;
     bool     hidden;
 } svg_state_t;
 
@@ -2737,6 +2738,31 @@ static void get_anim_base_value(
     }
 }
 
+/* Issue #43: 静的 id 付き要素が <animate>/<animateTransform>/<set> の href="#id" 対象か確認 */
+static bool svg_has_anim_href_for_id(const char *xml, size_t xml_len, const char *id, size_t id_len) {
+    if (!xml || !id || id_len == 0u || xml_len < id_len + 8u) return false;
+    const char *p = xml;
+    const char *end = xml + xml_len;
+    while (p < end) {
+        const char *h = (const char *)memchr(p, '#', (size_t)(end - p));
+        if (!h) return false;
+        p = h + 1;
+        if ((size_t)(end - p) < id_len) return false;
+        if (memcmp(p, id, id_len) != 0) continue;
+        char after = (p + id_len < end) ? p[id_len] : '\0';
+        if (after != '\"' && after != '\'') continue;
+        /* 直前の '<' まで戻ってアニメーションタグかつ href 属性内か確認 */
+        const char *lt = h;
+        while (lt > xml && *lt != '<') lt--;
+        if (*lt != '<') continue;
+        const char *ts = lt + 1;
+        const char *te = ts;
+        while (te < h && !cc_is_tag_end(*te)) te++;
+        if (is_anim_tag(ts, (size_t)(te - ts))) return true;
+    }
+    return false;
+}
+
 static int16_t register_anim_node(
     svg_anim_timeline_t *tl,
     uint16_t node_id,
@@ -2752,7 +2778,10 @@ static int16_t register_anim_node(
     for (size_t i = 0; i < tl->node_count; ++i) {
         if (tl->nodes[i].node_id == node_id) return (int16_t)i;
     }
-    if (tl->node_count >= SVG_ANIM_MAX_NODES) return -1;
+    if (tl->node_count >= SVG_ANIM_MAX_NODES) {
+        tl->dropped_nodes++;
+        return -2;
+    }
     size_t idx = tl->node_count++;
     svg_anim_node_t *nd = &tl->nodes[idx];
     memset(nd, 0, sizeof(*nd));
@@ -2790,7 +2819,7 @@ static void parse_anim_element(
     float vb_h
 ) {
     svg_anim_timeline_t *tl = ctx->anim_timeline;
-    if (!tl || tl->track_count >= SVG_ANIM_MAX_TRACKS) return;
+    if (!tl) return;
 
     int16_t node_idx = parent_st->anim_node_idx;
     /* href="#id" / xlink:href="#id" 指定があれば該当登録ノードを優先検索 */
@@ -2804,15 +2833,27 @@ static void parse_anim_element(
         id_buf[n] = '\0';
         uint16_t ref_nid = svg_interpreter_find_node_id(ctx, id_buf);
         if (ref_nid > 0u) {
+            node_idx = -1;
             for (size_t i = 0; i < tl->node_count; ++i) {
                 if (tl->nodes[i].node_id == ref_nid) {
                     node_idx = (int16_t)i;
                     break;
                 }
             }
+            if (node_idx < 0 && tl->dropped_nodes > 0u) {
+                node_idx = -2;
+            }
         }
     }
+    if (node_idx == -2) {
+        tl->dropped_tracks++;
+        return;
+    }
     if (node_idx < 0 || (size_t)node_idx >= tl->node_count) return;
+    if (tl->track_count >= SVG_ANIM_MAX_TRACKS) {
+        tl->dropped_tracks++;
+        return;
+    }
     svg_anim_node_t *nd = &tl->nodes[node_idx];
 
     bool is_xform_tag = STREQ_CI_LIT(tag_start, tag_len, "animateTransform");
@@ -2926,16 +2967,28 @@ static void parse_anim_element(
         const char *vp = a_vals->val;
         const char *ve = a_vals->val + a_vals->val_len;
         uint8_t max_ar = 0u;
-        while (vp < ve && tr.key_count < SVG_ANIM_MAX_KEYS) {
+        bool overflow_keys = false;
+        while (vp < ve) {
             const char *semi = (const char *)memchr(vp, ';', (size_t)(ve - vp));
             const char *seg_end = semi ? semi : ve;
+            float tmp_v[4] = {0};
             uint8_t ar = 0u;
-            if (parse_anim_key_value(vp, (size_t)(seg_end - vp), prop, grads, vb_ref,
-                                     tr.vals[tr.key_count], &ar)) {
-                if (ar > max_ar) max_ar = ar;
-                tr.key_count++;
+            if (parse_anim_key_value(vp, (size_t)(seg_end - vp), prop, grads, vb_ref, tmp_v, &ar)) {
+                if (tr.key_count < SVG_ANIM_MAX_KEYS) {
+                    memcpy(tr.vals[tr.key_count], tmp_v, sizeof(tmp_v));
+                    if (ar > max_ar) max_ar = ar;
+                    tr.key_count++;
+                } else {
+                    overflow_keys = true;
+                    tl->dropped_keys++;
+                }
             }
             vp = semi ? (semi + 1) : ve;
+        }
+        if (overflow_keys) {
+            /* Issue #43: 上限超過の values は途中切り詰めで全区間がずれるためトラックごと破棄 */
+            tl->dropped_tracks++;
+            return;
         }
         if (tr.key_count == 0u) return;
         tr.val_arity = max_ar;
@@ -3054,6 +3107,8 @@ static bool compile_xml_fragment(
     svg_interpreter_ctx_t *ctx,
     const svg_grad_table_t *grads,
     const svg_def_table_t *defs,
+    const char *root_xml,
+    size_t root_xml_len,
     const char *xml,
     size_t xml_len,
     svg_state_t *stack,
@@ -3143,7 +3198,7 @@ static bool compile_xml_fragment(
             continue;
         }
 
-        if (cur.skip_render) {
+        if (cur.skip_render || (cur.in_use_body && !is_anim_tag(tag_start, tag_len))) {
             if (!self_closing && sp + 1 < IR_MAX_PATH_DEPTH) {
                 stack[++sp] = cur;
             }
@@ -3265,7 +3320,10 @@ static bool compile_xml_fragment(
                 cur.xform = fmat_identity();
                 cur.emitted_begin_node = true;
                 opened_dynamic_node = true;
-                if (ctx->anim_timeline) {
+                if (ctx->anim_timeline &&
+                    (has_anim_child ||
+                     (id_attr && id_attr->val_len > 0 &&
+                      svg_has_anim_href_for_id(root_xml, root_xml_len, id_attr->val, id_attr->val_len)))) {
                     float bx = 0.0f, by = 0.0f;
                     if (STREQ_CI_LIT(tag_start, tag_len, "circle") || STREQ_CI_LIT(tag_start, tag_len, "ellipse")) {
                         bx = attr_length(attrs, attr_count, "cx", vb_w, 0.0f);
@@ -3329,7 +3387,7 @@ static bool compile_xml_fragment(
                     clip_st.hidden = false;
                     stack[sp + 1] = clip_st;
                     size_t before_clip_len = ctx->out_len;
-                    if (!compile_xml_fragment(ctx, grads, defs,
+                    if (!compile_xml_fragment(ctx, grads, defs, root_xml, root_xml_len,
                                               cp_def->elem_start, cp_def->elem_len,
                                               stack, sp + 1,
                                               io_vb_w, io_vb_h, io_vb_diag,
@@ -3412,7 +3470,7 @@ static bool compile_xml_fragment(
                     ctx->last_stroke_join = IR_LINEJOIN_MITER;
                     ctx->last_miter_limit = FLOAT_TO_Q16_16(4.0f);
 
-                    if (!compile_xml_fragment(ctx, grads, defs,
+                    if (!compile_xml_fragment(ctx, grads, defs, root_xml, root_xml_len,
                                               mk_def->elem_start, mk_def->elem_len,
                                               stack, sp + 1,
                                               io_vb_w, io_vb_h, io_vb_diag,
@@ -3455,7 +3513,7 @@ static bool compile_xml_fragment(
                 if (target) {
                     bool cycle = false;
                     for (uint8_t ci = 0; ci < active_use_count; ++ci) {
-                        if (strcmp(active_use_ids[ci], target->id) == 0) {
+                        if (active_use_ids[ci] == target->id) {
                             cycle = true;
                             break;
                         }
@@ -3464,7 +3522,7 @@ static bool compile_xml_fragment(
                         active_use_ids[active_use_count] = target->id;
                         cur.emitted_begin_node = false;
                         stack[sp + 1] = cur;
-                        if (!compile_xml_fragment(ctx, grads, defs,
+                        if (!compile_xml_fragment(ctx, grads, defs, root_xml, root_xml_len,
                                                   target->elem_start, target->elem_len,
                                                   stack, sp + 1,
                                                   io_vb_w, io_vb_h, io_vb_diag,
@@ -3488,7 +3546,7 @@ static bool compile_xml_fragment(
                 cur.emitted_begin_node = false;
                 cur.emitted_push_clip = false;
                 cur.emitted_push_mask = false;
-                cur.skip_render = true;
+                cur.in_use_body = true;
                 stack[++sp] = cur;
             }
             continue;
@@ -3748,7 +3806,7 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
     float vb_w = 0.0f, vb_h = 0.0f, vb_diag = 0.0f;
     const char *active_use_ids[SVG_MAX_USE_DEPTH];
 
-    if (!compile_xml_fragment(ctx, &grads, &defs, svg_xml, svg_len,
+    if (!compile_xml_fragment(ctx, &grads, &defs, svg_xml, svg_len, svg_xml, svg_len,
                               stack, 0, &vb_w, &vb_h, &vb_diag,
                               0, active_use_ids, 0)) {
         return false;
