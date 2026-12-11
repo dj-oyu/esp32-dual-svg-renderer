@@ -75,6 +75,8 @@ typedef enum {
     IR_OP_SET_VIEWBOX   = 0x01, /* min_x, min_y, width, height (q16_16_t x 4) */
     IR_OP_BEGIN_NODE    = 0x10, /* node_id (uint16_t) + 初期行列 (ir_matrix2d_t) */
     IR_OP_END_NODE      = 0x11,
+    IR_OP_PUSH_CLIP     = 0x12, /* clip_rule (uint8_t); 現在のパスをクリップ領域として積む */
+    IR_OP_POP_CLIP      = 0x13, /* クリップスタックを 1 段ポップ */
     IR_OP_SET_FILL      = 0x20, /* RGBA8888 (uint32_t) + fill_rule (uint8_t) */
     IR_OP_SET_STROKE       = 0x21, /* RGBA8888 (uint32_t) + width (q16_16_t) */
     IR_OP_SET_STROKE_STYLE = 0x22, /* linecap (u8) + linejoin (u8) + miter_limit (q16_16_t) */
