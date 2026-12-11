@@ -797,6 +797,114 @@ static void test_issues_7_8_9_13_renderer_optimizations(void) {
     printf("[PASS] 11. Issues #7/#8/#9/#13 (AA X-clamp+flat-run, capsule X-bounds, div-free blend, AET 400-edge star) verified.\n");
 }
 
+static void test_issues_11_12_bg_skip_and_band_cache(void) {
+    svg_interpreter_ctx_t interp;
+    static uint16_t band_fb[320 * 10];
+
+    /* 1. Issue #11: viewBox 余白ありは clear_color を省かない */
+    const char *svg_letterbox =
+        "<svg viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" fill=\"#00FF00\"/></svg>";
+    svg_interpreter_init(&interp, g_ir_buf, sizeof(g_ir_buf));
+    assert(svg_interpreter_compile_svg(&interp, svg_letterbox, strlen(svg_letterbox)));
+    svg_renderer_init(&g_rend, g_fb_320, 320, 240);
+    g_forbid_heap = true;
+    assert(svg_renderer_render_ir(&g_rend, g_ir_buf, interp.out_len, 0xF800u));
+    g_forbid_heap = false;
+    assert(g_fb_320[120 * 320 + 5]   == 0xF800u); /* 左余白: clear_color (赤) */
+    assert(g_fb_320[120 * 320 + 160] == 0x07E0u); /* 中央: 緑 */
+    assert(g_fb_320[120 * 320 + 315] == 0xF800u); /* 右余白: clear_color (赤) */
+
+    /* 2. Issue #11: 半透明背景は clear_color とブレンドされる */
+    const char *svg_translucent_bg =
+        "<svg viewBox=\"0 0 320 240\"><rect width=\"320\" height=\"240\" fill=\"#0000FF\" fill-opacity=\"0.5\"/></svg>";
+    svg_interpreter_init(&interp, g_ir_buf, sizeof(g_ir_buf));
+    assert(svg_interpreter_compile_svg(&interp, svg_translucent_bg, strlen(svg_translucent_bg)));
+    svg_renderer_init(&g_rend, g_fb_320, 320, 240);
+    g_forbid_heap = true;
+    assert(svg_renderer_render_ir(&g_rend, g_ir_buf, interp.out_len, 0xFFFFu));
+    g_forbid_heap = false;
+    assert(g_fb_320[0] != 0x001Fu && g_fb_320[0] != 0xFFFFu);
+
+    /* 3. Issue #11 + #12: ノード付き背景を NODE_XFORM でずらした際に余白と帯キャッシュ無効化が正しい */
+    const char *svg_node_bg =
+        "<svg viewBox=\"0 0 320 240\">"
+        "  <g id=\"bg\"><rect width=\"320\" height=\"240\" fill=\"#00FF00\"/></g>"
+        "  <g id=\"dot\"><circle cx=\"160\" cy=\"30\" r=\"15\" fill=\"#FF0000\"/></g>"
+        "</svg>";
+    svg_interpreter_init(&interp, g_ir_buf, sizeof(g_ir_buf));
+    assert(svg_interpreter_compile_svg(&interp, svg_node_bg, strlen(svg_node_bg)));
+    uint16_t bg_id  = svg_interpreter_find_node_id(&interp, "bg");
+    uint16_t dot_id = svg_interpreter_find_node_id(&interp, "dot");
+    assert(bg_id > 0 && dot_id > 0);
+
+    static uint8_t slot_a[8192], slot_b[8192], pkt[8400];
+    svg_renderer_init(&g_rend, g_fb_320, 320, 240);
+    svg_renderer_attach_ir_buffers(&g_rend, slot_a, slot_b, sizeof(slot_a));
+    size_t plen = ir_packet_pack(pkt, sizeof(pkt), IR_PKT_SCENE_FULL, 1, g_ir_buf, interp.out_len);
+    assert(plen > 0 && svg_renderer_apply_packet(&g_rend, pkt, plen));
+    plen = ir_packet_pack(pkt, sizeof(pkt), IR_PKT_FRAME_COMMIT, 2, NULL, 0);
+    assert(plen > 0 && svg_renderer_apply_packet(&g_rend, pkt, plen));
+
+    /* まず帯描画して band_cache を構築 */
+    for (uint16_t by = 0; by < 240; by += 10) {
+        g_forbid_heap = true;
+        assert(svg_renderer_render_active_band(&g_rend, band_fb, by, 10, 320, 0x001Fu));
+        g_forbid_heap = false;
+    }
+
+    /* bg を右に +50px、dot を下に +150px 移動 -> キャッシュ無効化 + 左余白 clear_color (青) 確認 */
+    ir_node_xform_payload_t xf_bg = { bg_id, 0, { Q16_16_ONE, 0, 0, Q16_16_ONE, FLOAT_TO_Q16_16(50.0f), 0 } };
+    plen = ir_packet_pack(pkt, sizeof(pkt), IR_PKT_NODE_XFORM, 3, (const uint8_t *)&xf_bg, sizeof(xf_bg));
+    assert(plen > 0 && svg_renderer_apply_packet(&g_rend, pkt, plen));
+    ir_node_xform_payload_t xf_dot = { dot_id, 0, { Q16_16_ONE, 0, 0, Q16_16_ONE, 0, FLOAT_TO_Q16_16(150.0f) } };
+    plen = ir_packet_pack(pkt, sizeof(pkt), IR_PKT_NODE_XFORM, 4, (const uint8_t *)&xf_dot, sizeof(xf_dot));
+    assert(plen > 0 && svg_renderer_apply_packet(&g_rend, pkt, plen));
+
+    g_forbid_heap = true;
+    assert(svg_renderer_render_active(&g_rend, 0x001Fu));
+    g_forbid_heap = false;
+    assert(g_fb_320[120 * 320 + 10]  == 0x001Fu); /* 左余白: clear_color (青) */
+    assert(g_fb_320[180 * 320 + 160] == 0xF800u); /* 移動後の dot: 赤 */
+
+    /* 帯描画 (320x10 x 24) が移動後もフルフレームとビット完全一致 */
+    for (uint16_t by = 0; by < 240; by += 10) {
+        g_forbid_heap = true;
+        assert(svg_renderer_render_active_band(&g_rend, band_fb, by, 10, 320, 0x001Fu));
+        g_forbid_heap = false;
+        assert(memcmp(band_fb, g_fb_320 + (size_t)by * 320u, sizeof(band_fb)) == 0);
+    }
+
+    /* 4. Issue #11 + #12: 全画面静的背景 + 多数の円/ストローク (AA=0/1) で帯描画が完全一致 */
+    static char multi_svg[16384];
+    size_t pos = (size_t)snprintf(multi_svg, sizeof(multi_svg),
+        "<svg viewBox=\"0 0 320 240\"><rect width=\"320\" height=\"240\" fill=\"#112233\"/>");
+    for (int i = 0; i < 64; ++i) {
+        int cx = 20 + (i % 8) * 40;
+        int cy = 15 + (i / 8) * 30;
+        pos += (size_t)snprintf(multi_svg + pos, sizeof(multi_svg) - pos,
+            "<circle cx=\"%d\" cy=\"%d\" r=\"10\" fill=\"#%02X%02X80\" stroke=\"#FFFFFF\" stroke-width=\"2\"/>",
+            cx, cy, (i * 4) & 255, (255 - i * 3) & 255);
+    }
+    pos += (size_t)snprintf(multi_svg + pos, sizeof(multi_svg) - pos, "</svg>");
+    svg_interpreter_init(&interp, g_ir_buf, sizeof(g_ir_buf));
+    assert(svg_interpreter_compile_svg(&interp, multi_svg, pos));
+    for (int aa = 0; aa < 2; ++aa) {
+        svg_renderer_init(&g_rend, g_fb_320, 320, 240);
+        svg_renderer_set_antialias(&g_rend, aa != 0);
+        g_forbid_heap = true;
+        assert(svg_renderer_render_ir(&g_rend, g_ir_buf, interp.out_len, 0xFFFFu));
+        g_forbid_heap = false;
+        for (uint16_t by = 0; by < 240; by += 10) {
+            g_forbid_heap = true;
+            assert(svg_renderer_render_ir_band(&g_rend, g_ir_buf, interp.out_len, band_fb, by, 10, 320, 0xFFFFu));
+            g_forbid_heap = false;
+            assert(memcmp(band_fb, g_fb_320 + (size_t)by * 320u, sizeof(band_fb)) == 0);
+        }
+    }
+
+    printf("[PASS] 12. Issues #11/#12 (fullscreen static bg skip, 64-bit fill, band path Y-cache & invalidation) verified.\n");
+}
+
 int main(void) {
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
@@ -810,6 +918,7 @@ int main(void) {
     test_fast_svg_scanner_edge_cases();
     test_issue_16_hsl_colors();
     test_issues_7_8_9_13_renderer_optimizations();
+    test_issues_11_12_bg_skip_and_band_cache();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }
