@@ -2743,6 +2743,73 @@ static bool exec_bbox_geom_op(
     }
 }
 
+/* IR ストリーム内に出現する IR_OP_BEGIN_NODE の node_id を収集（マスク内アニメの dirty-rect 用） */
+static uint8_t collect_ir_node_ids(const uint8_t *ir, size_t len, uint16_t *out_nids, uint8_t max_nids) {
+    uint8_t cnt = 0u;
+    size_t pos = 0u;
+    while (pos < len) {
+        uint8_t op = ir[pos++];
+        switch (op) {
+            case IR_OP_SET_VIEWBOX: pos += 16u; break;
+            case IR_OP_BEGIN_NODE: {
+                if (pos + sizeof(uint16_t) + sizeof(ir_matrix2d_t) > len) return cnt;
+                uint16_t nid = 0u;
+                memcpy(&nid, ir + pos, sizeof(uint16_t));
+                pos += sizeof(uint16_t) + sizeof(ir_matrix2d_t);
+                if (nid > 0u && nid < IR_MAX_NODES && cnt < max_nids) {
+                    bool dup = false;
+                    for (uint8_t i = 0u; i < cnt; ++i) {
+                        if (out_nids[i] == nid) { dup = true; break; }
+                    }
+                    if (!dup) out_nids[cnt++] = nid;
+                }
+                break;
+            }
+            case IR_OP_END_NODE:
+            case IR_OP_POP_CLIP:
+            case IR_OP_POP_MASK:
+            case IR_OP_CLOSE_PATH:
+            case IR_OP_DRAW_PATH:
+                break;
+            case IR_OP_PUSH_CLIP: pos += 1u; break;
+            case IR_OP_PUSH_MASK: {
+                if (pos + 2u > len) return cnt;
+                uint16_t mlen = 0u;
+                memcpy(&mlen, ir + pos, 2u);
+                pos += 2u;
+                if (pos + (size_t)mlen > len) return cnt;
+                cnt = (uint8_t)(cnt + collect_ir_node_ids(ir + pos, (size_t)mlen,
+                                                          out_nids + cnt, (uint8_t)(max_nids - cnt)));
+                pos += (size_t)mlen;
+                break;
+            }
+            case IR_OP_SET_FILL: pos += 5u; break;
+            case IR_OP_SET_FILL_GRAD:
+            case IR_OP_SET_FILL_RADIAL_GRAD: {
+                size_t hdr = (op == IR_OP_SET_FILL_RADIAL_GRAD) ? 34u : 18u;
+                if (pos + hdr > len) return cnt;
+                uint8_t scnt = ir[pos + hdr - 1u];
+                pos += hdr + (size_t)scnt * 8u;
+                break;
+            }
+            case IR_OP_SET_STROKE: pos += 8u; break;
+            case IR_OP_SET_STROKE_STYLE: pos += 6u; break;
+            case IR_OP_MOVE_TO:
+            case IR_OP_LINE_TO: pos += 8u; break;
+            case IR_OP_QUAD_TO: pos += 16u; break;
+            case IR_OP_CUBIC_TO: pos += 24u; break;
+            case IR_OP_REL_MOVE_TO:
+            case IR_OP_REL_LINE_TO: pos += 4u; break;
+            case IR_OP_REL_QUAD_TO: pos += 8u; break;
+            case IR_OP_REL_CUBIC_TO: pos += 12u; break;
+            case IR_OP_REPLAY_PATH: pos += 12u; break;
+            default: return cnt;
+        }
+        if (pos > len) break;
+    }
+    return cnt;
+}
+
 static bool compute_node_bboxes(
     const svg_renderer_ctx_t *ctx,
     const svg_render_node_table_t *nt,
@@ -2769,6 +2836,15 @@ static bool compute_node_bboxes(
     memset(&bs, 0, sizeof(bs));
     bs.vp = &vp;
     bs.pmin_x = 1e9f; bs.pmax_x = -1e9f; bs.pmin_y = 1e9f; bs.pmax_y = -1e9f;
+
+    uint16_t pending_clip_nids[8];
+    uint8_t  pending_clip_cnt = 0u;
+    uint16_t clip_scope_nids[SVG_RENDER_MAX_CLIP_DEPTH][8];
+    uint8_t  clip_scope_cnt[SVG_RENDER_MAX_CLIP_DEPTH];
+    uint8_t  clip_scope_sp = 0u;
+    uint16_t mask_scope_nids[SVG_RENDER_MAX_MASK_DEPTH][8];
+    uint8_t  mask_scope_cnt[SVG_RENDER_MAX_MASK_DEPTH];
+    uint8_t  mask_scope_sp = 0u;
     size_t pos = 0;
     while (pos < ir_len) {
         size_t op_off = pos;
@@ -2807,6 +2883,9 @@ static bool compute_node_bboxes(
                 node_stack[nsp + 1].node_id = node_id;
                 node_stack[nsp + 1].xform = matrix_mul_q16(&node_stack[nsp].xform, &local_m);
                 nsp++;
+                if (node_id > 0u && node_id < IR_MAX_NODES && pending_clip_cnt < 8u) {
+                    pending_clip_nids[pending_clip_cnt++] = node_id;
+                }
                 break;
             }
             case IR_OP_END_NODE: {
@@ -2816,6 +2895,15 @@ static bool compute_node_bboxes(
             case IR_OP_PUSH_CLIP: {
                 if (pos + 1u > ir_len) return false;
                 pos++;
+                if (clip_scope_sp < SVG_RENDER_MAX_CLIP_DEPTH) {
+                    clip_scope_cnt[clip_scope_sp] = pending_clip_cnt;
+                    if (pending_clip_cnt > 0u) {
+                        memcpy(clip_scope_nids[clip_scope_sp], pending_clip_nids,
+                               (size_t)pending_clip_cnt * sizeof(uint16_t));
+                    }
+                    clip_scope_sp++;
+                }
+                pending_clip_cnt = 0u;
                 bs.ir_cur_x = bs.ir_cur_y = 0;
                 bs.ir_start_x = bs.ir_start_y = 0;
                 bs.has_subpath = false;
@@ -2823,6 +2911,7 @@ static bool compute_node_bboxes(
                 break;
             }
             case IR_OP_POP_CLIP:
+                if (clip_scope_sp > 0u) clip_scope_sp--;
                 break;
             case IR_OP_PUSH_MASK: {
                 if (pos + 2u > ir_len) return false;
@@ -2830,10 +2919,16 @@ static bool compute_node_bboxes(
                 memcpy(&mlen, ir_buf + pos, 2u);
                 pos += 2u;
                 if (pos + (size_t)mlen > ir_len) return false;
+                if (mask_scope_sp < SVG_RENDER_MAX_MASK_DEPTH) {
+                    mask_scope_cnt[mask_scope_sp] = collect_ir_node_ids(
+                        ir_buf + pos, (size_t)mlen, mask_scope_nids[mask_scope_sp], 8u);
+                    mask_scope_sp++;
+                }
                 pos += (size_t)mlen;
                 break;
             }
             case IR_OP_POP_MASK:
+                if (mask_scope_sp > 0u) mask_scope_sp--;
                 break;
             case IR_OP_SET_FILL: {
                 if (pos + 5u > ir_len) return false;
@@ -2903,7 +2998,8 @@ static bool compute_node_bboxes(
                 break;
             }
             case IR_OP_DRAW_PATH: {
-                if (nsp > 0 && bs.pmin_x <= bs.pmax_x && bs.pmin_y <= bs.pmax_y) {
+                if ((nsp > 0 || clip_scope_sp > 0u || mask_scope_sp > 0u) &&
+                    bs.pmin_x <= bs.pmax_x && bs.pmin_y <= bs.pmax_y) {
                     uint32_t eff_fill = fill_rgba;
                     uint32_t eff_stroke = stroke_rgba;
                     float    eff_sw = stroke_width;
@@ -2942,8 +3038,25 @@ static bool compute_node_bboxes(
                                 bbox_expand(&out_bboxes[nid], bx0, by0, bx1, by1);
                             }
                         }
+                        for (uint8_t ci = 0u; ci < clip_scope_sp; ++ci) {
+                            for (uint8_t cj = 0u; cj < clip_scope_cnt[ci]; ++cj) {
+                                uint16_t nid = clip_scope_nids[ci][cj];
+                                if (nid > 0 && nid < IR_MAX_NODES) {
+                                    bbox_expand(&out_bboxes[nid], bx0, by0, bx1, by1);
+                                }
+                            }
+                        }
+                        for (uint8_t mi = 0u; mi < mask_scope_sp; ++mi) {
+                            for (uint8_t mj = 0u; mj < mask_scope_cnt[mi]; ++mj) {
+                                uint16_t nid = mask_scope_nids[mi][mj];
+                                if (nid > 0 && nid < IR_MAX_NODES) {
+                                    bbox_expand(&out_bboxes[nid], bx0, by0, bx1, by1);
+                                }
+                            }
+                        }
                     }
                 }
+                pending_clip_cnt = 0u;
                 bs.ir_cur_x = bs.ir_cur_y = 0;
                 bs.ir_start_x = bs.ir_start_y = 0;
                 bs.has_subpath = false;

@@ -2677,6 +2677,159 @@ static void test_issue_42_motion_and_geom_animation(void) {
     printf("[PASS] 25. Issue #42 (<animateMotion path/mpath/rotate=auto>, SVG 1.1 order, <circle r> & <rect width/height>) verified.\n");
 }
 
+
+/* =========================================================================
+ * Test 26: 動的 <clipPath> / <mask> アニメーション (ワイプ・スポットライト・
+ *          帯分割等価・dirty-rect bit-exact・共有マスク重複防止・ゼロヒープ)
+ * ========================================================================= */
+static void test_animated_mask_and_clip_path(void) {
+    static uint8_t ir[16384], slot_a[16384], slot_b[16384];
+    static uint16_t fb_full[120 * 80], fb_dirty[120 * 80], fb_band[120 * 80];
+    static svg_anim_timeline_t tl;
+    uint8_t pkt_scratch[128];
+
+    /* 1. 動的 <clipPath>: 横スライドするワイプ + 拡大スポットライト (<circle r>) */
+    {
+        const char *svg =
+            "<svg viewBox='0 0 120 80'>"
+            "<defs>"
+            "  <clipPath id='wipe'>"
+            "    <rect x='0' y='0' width='40' height='80'>"
+            "      <animate attributeName='x' from='0' to='80' dur='1s' fill='freeze'/>"
+            "    </rect>"
+            "  </clipPath>"
+            "</defs>"
+            "<rect x='0' y='0' width='120' height='80' fill='#FF0000' clip-path='url(#wipe)'/>"
+            "</svg>";
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir, sizeof(ir));
+        svg_anim_timeline_reset(&tl);
+        svg_interpreter_set_anim_timeline(&ic, &tl);
+        g_forbid_heap = true;
+        assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+        assert(tl.node_count == 1u && tl.track_count == 1u);
+
+        svg_renderer_init(&g_rend, fb_dirty, 120, 80);
+        svg_renderer_set_antialias(&g_rend, true);
+        load_scene_into_renderer(&g_rend, slot_a, slot_b, sizeof(slot_a), ir, ic.out_len);
+
+        /* t=0: x=0..40 が赤、x=100 は黒 */
+        assert(svg_anim_step(&tl, 0.0f, true, true, pkt_scratch, sizeof(pkt_scratch), single_anim_sink, &g_rend) > 0);
+        assert(svg_renderer_render_changes(&g_rend, 0x0000u, NULL));
+        assert(fb_dirty[40u * 120u + 20u] == 0xF800u);
+        assert(fb_dirty[40u * 120u + 100u] == 0x0000u);
+
+        /* t=1000ms: x=80..120 が赤、x=20 は黒 (dirty-rect 更新と全画面描画が bit-exact) */
+        assert(svg_anim_step(&tl, 1000.0f, true, true, pkt_scratch, sizeof(pkt_scratch), single_anim_sink, &g_rend) > 0);
+        svg_rect_t dr;
+        assert(svg_renderer_render_changes(&g_rend, 0x0000u, &dr));
+        assert(dr.w > 0u && dr.h > 0u);
+        assert(fb_dirty[40u * 120u + 20u] == 0x0000u);
+        assert(fb_dirty[40u * 120u + 100u] == 0xF800u);
+
+        /* 全画面フル描画と bit-exact 一致を確認 */
+        g_rend.framebuffer = fb_full;
+        assert(svg_renderer_render_active(&g_rend, 0x0000u));
+        assert(memcmp(fb_dirty, fb_full, sizeof(fb_full)) == 0);
+
+        /* 10px 帯分割レンダリングとの bit-exact 一致 */
+        memset(fb_band, 0, sizeof(fb_band));
+        for (uint16_t y = 0; y < 80; y = (uint16_t)(y + 10u)) {
+            assert(svg_renderer_render_active_band(&g_rend, fb_band + (size_t)y * 120u, y, 10u, 120u, 0x0000u));
+        }
+        assert(memcmp(fb_band, fb_full, sizeof(fb_full)) == 0);
+        g_forbid_heap = false;
+    }
+
+    /* 2. 動的 <mask>: 移動する白スポットライト + opacity フェード + 帯分割 & dirty-rect bit-exact */
+    {
+        const char *svg =
+            "<svg viewBox='0 0 120 80'>"
+            "<defs>"
+            "  <mask id='spot'>"
+            "    <rect x='0' y='0' width='120' height='80' fill='#000000'/>"
+            "    <circle id='hole' cx='25' cy='40' r='18' fill='#FFFFFF'>"
+            "      <animate attributeName='cx' from='25' to='95' dur='1s' fill='freeze'/>"
+            "      <animate attributeName='opacity' from='1' to='0.5' dur='1s' fill='freeze'/>"
+            "    </circle>"
+            "  </mask>"
+            "</defs>"
+            "<rect x='0' y='0' width='120' height='80' fill='#00FF00' mask='url(#spot)'/>"
+            "</svg>";
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir, sizeof(ir));
+        svg_anim_timeline_reset(&tl);
+        svg_interpreter_set_anim_timeline(&ic, &tl);
+        g_forbid_heap = true;
+        assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+        assert(tl.node_count == 1u && tl.track_count == 2u);
+
+        svg_renderer_init(&g_rend, fb_dirty, 120, 80);
+        svg_renderer_set_antialias(&g_rend, true);
+        load_scene_into_renderer(&g_rend, slot_a, slot_b, sizeof(slot_a), ir, ic.out_len);
+
+        /* t=0: (25, 40) が純緑、(95, 40) は黒 */
+        assert(svg_anim_step(&tl, 0.0f, true, true, pkt_scratch, sizeof(pkt_scratch), single_anim_sink, &g_rend) > 0);
+        assert(svg_renderer_render_changes(&g_rend, 0x0000u, NULL));
+        assert(fb_dirty[40u * 120u + 25u] == 0x07E0u);
+        assert(fb_dirty[40u * 120u + 95u] == 0x0000u);
+
+        /* t=1000ms: (25, 40) は黒、(95, 40) は半輝度の緑 (opacity=0.5) */
+        assert(svg_anim_step(&tl, 1000.0f, true, true, pkt_scratch, sizeof(pkt_scratch), single_anim_sink, &g_rend) > 0);
+        svg_rect_t dr;
+        assert(svg_renderer_render_changes(&g_rend, 0x0000u, &dr));
+        assert(dr.w > 0u && dr.h > 0u);
+        assert(fb_dirty[40u * 120u + 25u] == 0x0000u);
+        uint8_t r, g, b;
+        rgb565_to_rgb888(fb_dirty[40u * 120u + 95u], &r, &g, &b);
+        assert(r < 10u && g > 110u && g < 145u && b < 10u);
+
+        /* 全画面フル描画 & 10px 帯分割と bit-exact 一致 */
+        g_rend.framebuffer = fb_full;
+        assert(svg_renderer_render_active(&g_rend, 0x0000u));
+        assert(memcmp(fb_dirty, fb_full, sizeof(fb_full)) == 0);
+
+        memset(fb_band, 0, sizeof(fb_band));
+        for (uint16_t y = 0; y < 80; y = (uint16_t)(y + 10u)) {
+            assert(svg_renderer_render_active_band(&g_rend, fb_band + (size_t)y * 120u, y, 10u, 120u, 0x0000u));
+        }
+        assert(memcmp(fb_band, fb_full, sizeof(fb_full)) == 0);
+        g_forbid_heap = false;
+    }
+
+    /* 3. 同一 id 付きアニメ <mask> を 2 要素で共有してもトラック重複しない */
+    {
+        const char *svg =
+            "<svg viewBox='0 0 120 80'>"
+            "<defs>"
+            "  <mask id='shared_m'>"
+            "    <rect id='mbar' x='0' y='0' width='20' height='80' fill='#FFFFFF'>"
+            "      <animate attributeName='x' from='0' to='80' dur='1s' fill='freeze'/>"
+            "    </rect>"
+            "  </mask>"
+            "</defs>"
+            "<rect x='0' y='0' width='120' height='40' fill='#FF0000' mask='url(#shared_m)'/>"
+            "<rect x='0' y='40' width='120' height='40' fill='#0000FF' mask='url(#shared_m)'/>"
+            "</svg>";
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir, sizeof(ir));
+        svg_anim_timeline_reset(&tl);
+        svg_interpreter_set_anim_timeline(&ic, &tl);
+        assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+        assert(tl.node_count == 1u && tl.track_count == 1u);
+        svg_renderer_init(&g_rend, fb_full, 120, 80);
+        load_scene_into_renderer(&g_rend, slot_a, slot_b, sizeof(slot_a), ir, ic.out_len);
+        assert(svg_anim_step(&tl, 1000.0f, true, true, pkt_scratch, sizeof(pkt_scratch), single_anim_sink, &g_rend) > 0);
+        assert(svg_renderer_render_active(&g_rend, 0x0000u));
+        assert(fb_full[20u * 120u + 90u] == 0xF800u);
+        assert(fb_full[60u * 120u + 90u] == 0x001Fu);
+        assert(fb_full[20u * 120u + 10u] == 0x0000u);
+        assert(fb_full[60u * 120u + 10u] == 0x0000u);
+    }
+
+    printf("[PASS] 26. Animated <clipPath> & <mask> (wipe/spotlight/opacity, shared mask, AA+bands+dirty-rect+zero-heap) verified.\n");
+}
+
 int main(void) {
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
@@ -2704,6 +2857,7 @@ int main(void) {
     test_issue_40_group_style_animation();
     test_issue_41_anim_timing();
     test_issue_42_motion_and_geom_animation();
+    test_animated_mask_and_clip_path();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }
