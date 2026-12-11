@@ -427,16 +427,21 @@ static bool parse_solid_color(const char *s, size_t len, uint32_t *out_rgba, boo
         return false;
     }
 
-    if ((len > 4 && strncmp(s, "rgb(", 4) == 0) || (len > 5 && strncmp(s, "rgba(", 5) == 0)) {
-        const char *p = strchr(s, '(');
+    if ((len > 4 && STREQ_CI_LIT(s, 4, "rgb(")) || (len > 5 && STREQ_CI_LIT(s, 5, "rgba("))) {
         const char *end = s + len;
-        if (!p || p >= end) return false;
+        const char *p = scan_char(s, end, '(');
+        if (p >= end) return false;
         p++;
         float r = 0, g = 0, b = 0, a = 1.0f;
         if (!parse_float_token(&p, end, &r)) return false;
         if (!parse_float_token(&p, end, &g)) return false;
         if (!parse_float_token(&p, end, &b)) return false;
-        if (!parse_float_token(&p, end, &a)) a = 1.0f;
+        while (p < end && (cc_is_ws_comma(*p) || *p == '/')) p++;
+        if (parse_float_token(&p, end, &a)) {
+            if (p < end && *p == '%') { a *= 0.01f; p++; }
+        } else {
+            a = 1.0f;
+        }
         if (r < 0) r = 0;
         if (r > 255) r = 255;
         if (g < 0) g = 0;
@@ -449,6 +454,63 @@ static bool parse_solid_color(const char *s, size_t len, uint32_t *out_rgba, boo
                     ((uint32_t)(uint8_t)(g + 0.5f) << 16) |
                     ((uint32_t)(uint8_t)(b + 0.5f) << 8)  |
                     (uint32_t)(uint8_t)(a * 255.0f + 0.5f);
+        return true;
+    }
+
+    if ((len > 4 && STREQ_CI_LIT(s, 4, "hsl(")) || (len > 5 && STREQ_CI_LIT(s, 5, "hsla("))) {
+        const char *end = s + len;
+        const char *p = scan_char(s, end, '(');
+        if (p >= end) return false;
+        p++;
+        float h = 0.0f, sat = 0.0f, lit = 0.0f, a = 1.0f;
+        if (!parse_float_token(&p, end, &h)) return false;
+        if (p + 3 <= end && STREQ_CI_LIT(p, 3, "deg")) p += 3;
+        if (!parse_float_token(&p, end, &sat)) return false;
+        if (p >= end || *p != '%') return false;
+        p++;
+        if (!parse_float_token(&p, end, &lit)) return false;
+        if (p >= end || *p != '%') return false;
+        p++;
+        while (p < end && (cc_is_ws_comma(*p) || *p == '/')) p++;
+        if (p < end && *p != ')') {
+            if (!parse_float_token(&p, end, &a)) return false;
+            if (p < end && *p == '%') { a *= 0.01f; p++; }
+        }
+        while (p < end && cc_is_ws(*p)) p++;
+        if (p >= end || *p != ')') return false;
+
+        h = fmodf(h, 360.0f);
+        if (h < 0.0f) h += 360.0f;
+        if (sat < 0.0f) sat = 0.0f;
+        if (sat > 100.0f) sat = 100.0f;
+        if (lit < 0.0f) lit = 0.0f;
+        if (lit > 100.0f) lit = 100.0f;
+        if (a < 0.0f) a = 0.0f;
+        if (a > 1.0f) a = 1.0f;
+
+        float sf = sat * 0.01f;
+        float lf = lit * 0.01f;
+        float c = (1.0f - fabsf(2.0f * lf - 1.0f)) * sf;
+        float hp = h / 60.0f;
+        float x = c * (1.0f - fabsf(fmodf(hp, 2.0f) - 1.0f));
+        float m = lf - c * 0.5f;
+        float r1 = 0.0f, g1 = 0.0f, b1 = 0.0f;
+        if (hp < 1.0f)      { r1 = c; g1 = x; b1 = 0.0f; }
+        else if (hp < 2.0f) { r1 = x; g1 = c; b1 = 0.0f; }
+        else if (hp < 3.0f) { r1 = 0.0f; g1 = c; b1 = x; }
+        else if (hp < 4.0f) { r1 = 0.0f; g1 = x; b1 = c; }
+        else if (hp < 5.0f) { r1 = x; g1 = 0.0f; b1 = c; }
+        else                { r1 = c; g1 = 0.0f; b1 = x; }
+
+        uint32_t ri = (uint32_t)((r1 + m) * 255.0f + 0.5f);
+        uint32_t gi = (uint32_t)((g1 + m) * 255.0f + 0.5f);
+        uint32_t bi = (uint32_t)((b1 + m) * 255.0f + 0.5f);
+        uint32_t ai = (uint32_t)(a * 255.0f + 0.5f);
+        if (ri > 255u) ri = 255u;
+        if (gi > 255u) gi = 255u;
+        if (bi > 255u) bi = 255u;
+        if (ai > 255u) ai = 255u;
+        *out_rgba = (ri << 24) | (gi << 16) | (bi << 8) | ai;
         return true;
     }
 
