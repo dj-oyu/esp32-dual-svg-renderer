@@ -8,6 +8,7 @@ set(COMPONENT_SRCS
     "interpreter/svg_anim.c"
     "renderer/renderer.c"
     "renderer/renderer_pie.c"
+    "renderer/renderer_fx.c"
 )
 
 set(COMPONENT_INCLUDE_DIRS

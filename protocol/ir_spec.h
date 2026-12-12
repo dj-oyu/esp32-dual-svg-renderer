@@ -19,7 +19,9 @@ extern "C" {
 /* v4: IR_PKT_NODE_STYLE に opacity_u8 / visible / 継承マスクを追加 (20B) */
 /* v5: IR_OP_PATH_MORPH / IR_OP_PATH_DASH と IR_PKT_NODE_PATH を追加 (線の形と破線位相のアニメーション) */
 /* v6: IR_OP_SET_STROKE_GRAD / IR_OP_SET_STROKE_RADIAL_GRAD を追加 (線のグラデーション) */
-#define IR_PROTOCOL_VERSION 6u
+/* v7: IR_OP_PUSH_GROUP (まとめて掛ける不透明度) と IR_OP_FILTER (ぼかし・影・ゆがみ) を追加。
+ *     グラデーションの flags に、色を光の強さで混ぜる指定を追加 */
+#define IR_PROTOCOL_VERSION 7u
 
 /* ハードウェアメモリ予算の境界定数 */
 #define IR_MAX_BUFFER_BYTES (64u * 1024u)
@@ -82,10 +84,18 @@ typedef enum {
     IR_OP_POP_CLIP      = 0x13, /* クリップスタックを 1 段ポップ */
     IR_OP_PUSH_MASK     = 0x14, /* byte_len (uint16_t) + マスク用 IR 列 (輝度 -> アルファ) */
     IR_OP_POP_MASK      = 0x15, /* マスクスタックを 1 段ポップ */
+    /* 中身を不透明度 1 で重ねた結果に、まとめて不透明度を掛ける。
+     * opacity (u8), flags (u8), byte_len (u16: 中身の長さ), 中身, IR_OP_POP_GROUP */
+    IR_OP_PUSH_GROUP    = 0x16,
+    IR_OP_POP_GROUP     = 0x17,
+    /* ir_filter_head_t, 値 (q16_16_t) x param_count, ir_filter_layer_t x layer_count, 中身, IR_OP_END_FILTER。
+     * 中身を、重ねる枚数だけ違う見せ方で描く。中身の描画状態は初期値から始まり、外へは残らない */
+    IR_OP_FILTER        = 0x18,
+    IR_OP_END_FILTER    = 0x19,
     IR_OP_SET_FILL      = 0x20, /* RGBA8888 (uint32_t) + fill_rule (uint8_t) */
     IR_OP_SET_STROKE       = 0x21, /* RGBA8888 (uint32_t) + width (q16_16_t) */
     IR_OP_SET_STROKE_STYLE = 0x22, /* linecap (u8) + linejoin (u8) + miter_limit (q16_16_t) */
-    IR_OP_SET_FILL_GRAD        = 0x23, /* flags (u8: bit0=fill_rule, bits1..2=spread), x0,y0,x1,y1 (q16_16_t x 4), stop_count (u8), [offset, rgba] x N */
+    IR_OP_SET_FILL_GRAD        = 0x23, /* flags (u8: bit0=fill_rule, bits1..2=spread, bit3=linearRGB), x0,y0,x1,y1 (q16_16_t x 4), stop_count (u8), [offset, rgba] x N */
     IR_OP_SET_FILL_RADIAL_GRAD = 0x24, /* flags (u8), cx,cy,fx,fy,ax,ay,bx,by (q16_16_t x 8), stop_count (u8), [offset, rgba] x N */
     /* 線のグラデーション。中身は塗り用と同じ (flags の bit0 は使わない)。IR_OP_SET_STROKE の後に置き、次の IR_OP_SET_STROKE まで効く */
     IR_OP_SET_STROKE_GRAD        = 0x25,
@@ -141,6 +151,46 @@ typedef struct __attribute__((packed)) {
 #define IR_GRAD_SPREAD_REFLECT 1u
 #define IR_GRAD_SPREAD_REPEAT  2u
 
+#define IR_GRAD_FLAG_LINEAR_RGB 0x08u /* color-interpolation="linearRGB" */
+
+/* IR_OP_PUSH_GROUP の flags: このノードの NODE_STYLE の不透明度は、1 つずつではなくまとめて掛ける */
+#define IR_GROUP_NODE_OPACITY  0x01u
+
+/* IR_OP_FILTER。長さと位置は、フィルターを付けた要素の座標で持つ (matrix でノードの座標へ直す) */
+#define IR_MAX_FILTER_LAYERS   4u
+#define IR_MAX_FILTER_PARAMS   24u
+#define IR_MAX_FILTER_DEPTH    2u    /* フィルターの中のフィルターまで */
+#define IR_FILTER_REGION       0x01u /* region の外には描かない */
+#define IR_FILTER_REGION_USER  0x02u /* region は座標そのもの。なければ、中身の範囲に対する割合 */
+
+typedef struct __attribute__((packed)) {
+    uint8_t       layer_count;
+    uint8_t       param_count;
+    uint8_t       flags;
+    uint8_t       reserved;
+    uint16_t      byte_len;
+    ir_matrix2d_t matrix;
+    q16_16_t      region[4]; /* x, y, 幅, 高さ */
+} ir_filter_head_t;
+
+#define IR_FILTER_SOLID      0x01u /* 形だけを使い、rgba の色で塗る (影・光) */
+#define IR_FILTER_LINEAR_RGB 0x02u /* 色を光の強さで混ぜる */
+#define IR_FILTER_FLOOD      0x04u /* 範囲を rgba で塗りつぶす */
+
+/* 重ねる 1 枚。sx などは値の番号 (1 始まり。0 = なし)。
+ * 値は、そのノードの IR_PKT_NODE_PATH (key = 番号, weight = 値) で置き換えられる */
+typedef struct __attribute__((packed)) {
+    uint8_t  flags;
+    uint8_t  octaves;  /* ゆがみのノイズの重ね数。0 = ゆがませない */
+    uint8_t  noise;    /* bit0: turbulence, bits1-2: 横にずらす成分, bits3-4: 縦にずらす成分 */
+    uint8_t  sx, sy;   /* ぼかしの標準偏差 */
+    uint8_t  dx, dy;   /* ずらす量 */
+    uint8_t  scale, fx, fy, seed; /* ゆがみの大きさ、ノイズの細かさと種 */
+    uint8_t  gain, bias;          /* ぼかした後の濃さ = gain * 濃さ + bias */
+    uint8_t  reserved;
+    uint32_t rgba;
+} ir_filter_layer_t;
+
 /* 動的ノードスタイルパケットペイロード (20 bytes) */
 typedef struct __attribute__((packed)) {
     uint16_t node_id;
@@ -177,6 +227,8 @@ IR_STATIC_ASSERT(sizeof(ir_packet_header_t) == 16, packet_header_size_16);
 IR_STATIC_ASSERT(sizeof(ir_node_xform_payload_t) == 28, node_xform_payload_size_28);
 IR_STATIC_ASSERT(sizeof(ir_node_style_payload_t) == 20, node_style_payload_size_20);
 IR_STATIC_ASSERT(sizeof(ir_node_path_payload_t) == 28, node_path_payload_size_28);
+IR_STATIC_ASSERT(sizeof(ir_filter_head_t) == 46, filter_head_size_46);
+IR_STATIC_ASSERT(sizeof(ir_filter_layer_t) == 18, filter_layer_size_18);
 
 #ifdef __cplusplus
 }

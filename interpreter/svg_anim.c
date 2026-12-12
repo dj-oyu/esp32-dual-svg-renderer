@@ -494,6 +494,22 @@ bool svg_anim_eval_node_path(
     if (!tl || !out_path || node_idx >= tl->node_count) return false;
     const svg_anim_node_t *nd = &tl->nodes[node_idx];
     if (!nd->has_path_anim) return false;
+    if (nd->is_filter) {
+        memset(out_path, 0, sizeof(*out_path));
+        out_path->node_id = nd->node_id;
+        for (size_t i = 0; i < tl->track_count; ++i) {
+            const svg_anim_track_t *tr = &tl->tracks[i];
+            float v[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            if ((size_t)tr->node_idx != node_idx || !eval_track(tr, t_ms, v)) continue;
+            uint8_t k = 0u;
+            while (k < out_path->term_count && out_path->key[k] != tr->filter_key) k++;
+            if (k >= IR_MORPH_MAX_TERMS) continue;
+            if (k == out_path->term_count) out_path->term_count++;
+            out_path->key[k] = tr->filter_key;
+            out_path->weight[k] = anim_clamp_q16(v[0]);
+        }
+        return true;
+    }
 
     uint8_t shape_a = 0u, shape_b = 0u;
     float   shape_f = 0.0f;

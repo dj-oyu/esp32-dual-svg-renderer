@@ -2,8 +2,8 @@ CC ?= gcc
 CFLAGS ?= -std=c99 -Wall -Wextra -Werror -O2 -Iprotocol -Iinterpreter -Irenderer
 LDFLAGS ?= -lm -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc
 
-LIB_SRCS = protocol/ir_framing.c renderer/renderer.c renderer/renderer_pie.c interpreter/interpreter.c interpreter/svg_ttf_provider.c interpreter/svg_anim.c
-HDRS = protocol/ir_spec.h protocol/ir_framing.h interpreter/interpreter.h interpreter/svg_ttf_provider.h interpreter/svg_anim.h renderer/renderer.h renderer/renderer_pie.h
+LIB_SRCS = protocol/ir_framing.c renderer/renderer.c renderer/renderer_pie.c renderer/renderer_fx.c interpreter/interpreter.c interpreter/svg_ttf_provider.c interpreter/svg_anim.c
+HDRS = protocol/ir_spec.h protocol/ir_framing.h interpreter/interpreter.h interpreter/svg_ttf_provider.h interpreter/svg_anim.h renderer/renderer.h renderer/renderer_pie.h renderer/renderer_fx.h
 
 HARNESS_BIN = build/test_harness
 PROPS_BIN   = build/test_properties
@@ -62,7 +62,7 @@ spec-deep:
 stack-check: | build
 	$(CC) $(CFLAGS) -fstack-usage -c interpreter/interpreter.c -o build/interp_su.o
 	$(CC) $(CFLAGS) -fstack-usage -c renderer/renderer.c -o build/rend_su.o
-	@awk -F'\t' '{ 	  n=split($$1,a,":"); fn=a[n]; bytes=$$2+0; 	  if (fn=="svg_interpreter_compile_svg" && bytes > 7168) { printf("[FAIL] %s stack=%d > 7168\n", fn, bytes); err=1 } 	  if (fn=="compile_xml_fragment" && bytes > 2048) { printf("[FAIL] %s stack=%d > 2048\n", fn, bytes); err=1 } 	  if (fn=="prescan_def_elements" && bytes > 2048) { printf("[FAIL] %s stack=%d > 2048\n", fn, bytes); err=1 } 	  if (fn=="render_ir_rect_core" && bytes > 2048) { printf("[FAIL] %s stack=%d > 2048\n", fn, bytes); err=1 } 	  if (fn=="ensure_clip_row" && bytes > 256) { printf("[FAIL] %s stack=%d > 256\n", fn, bytes); err=1 } 	} END { exit err }' build/interp_su.su build/rend_su.su
+	@awk -F'\t' '{ 	  n=split($$1,a,":"); fn=a[n]; bytes=$$2+0; 	  if (fn=="svg_interpreter_compile_svg" && bytes > 7168) { printf("[FAIL] %s stack=%d > 7168\n", fn, bytes); err=1 } 	  if (fn=="compile_xml_fragment" && bytes > 2048) { printf("[FAIL] %s stack=%d > 2048\n", fn, bytes); err=1 } 	  if (fn=="prescan_def_elements" && bytes > 2048) { printf("[FAIL] %s stack=%d > 2048\n", fn, bytes); err=1 } 	  if (fn=="render_part" && bytes > 2048) { printf("[FAIL] %s stack=%d > 2048\n", fn, bytes); err=1 } 	  if (fn=="ensure_clip_row" && bytes > 256) { printf("[FAIL] %s stack=%d > 256\n", fn, bytes); err=1 } 	} END { exit err }' build/interp_su.su build/rend_su.su
 	@echo "[PASS] Stack usage within ESP32 CoreS3 budget:"
 	@sort -k2 -nr build/interp_su.su | head -n 3
 	@sort -k2 -nr build/rend_su.su | head -n 3

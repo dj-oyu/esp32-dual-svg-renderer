@@ -550,7 +550,8 @@ enum {
     GRAD_F_HAS_C1     = (1u << 7),  /* y1 / cy */
     GRAD_F_HAS_C2     = (1u << 8),  /* x2 / r  */
     GRAD_F_HAS_C3     = (1u << 9),  /* y2 / fx */
-    GRAD_F_HAS_C4     = (1u << 10)  /* -- / fy */
+    GRAD_F_HAS_C4     = (1u << 10), /* -- / fy */
+    GRAD_F_LINEAR_RGB = (1u << 11)  /* color-interpolation="linearRGB" */
 };
 
 typedef struct {
@@ -918,6 +919,9 @@ static uint32_t apply_alpha_scale(uint32_t rgba, float scale) {
 
 /* Issue #3: SVG 全体を軽く事前走査し、<linearGradient>/<radialGradient> の代表色を集める
  * (<defs> が図形より後ろに書かれていても解決できる) */
+/* color-interpolation="linearRGB" (属性または style) */
+static bool mixes_in_linear_rgb(const xml_attr_t *attrs, size_t attr_count);
+
 static SVG_NOINLINE void prescan_gradients(const char *svg_xml, size_t svg_len, svg_grad_table_t *gt) {
     gt->count = 0;
     if (!has_gradient_keyword(svg_xml, svg_len)) {
@@ -1009,6 +1013,7 @@ static SVG_NOINLINE void prescan_gradients(const char *svg_xml, size_t svg_len, 
                     else if (STREQ_CI_LIT(sm->val, sm->val_len, "repeat")) ge->spread_method = IR_GRAD_SPREAD_REPEAT;
                     else                                                   ge->spread_method = IR_GRAD_SPREAD_PAD;
                 }
+                if (mixes_in_linear_rgb(attrs, n_attr)) ge->flags |= GRAD_F_LINEAR_RGB;
                 const xml_attr_t *gtf = find_attr(attrs, n_attr, "gradientTransform");
                 if (gtf && gtf->val_len > 0) {
                     ge->flags |= GRAD_F_HAS_XFORM;
@@ -1405,6 +1410,12 @@ static SVG_NOINLINE bool find_prop(const svg_def_table_t *defs, const char *tag,
     *out_val = a->val;
     *out_len = a->val_len;
     return true;
+}
+
+static bool mixes_in_linear_rgb(const xml_attr_t *attrs, size_t attr_count) {
+    const char *v;
+    size_t len;
+    return find_prop(NULL, "", 0u, attrs, attr_count, "color-interpolation", &v, &len) && STREQ_CI_LIT(v, len, "linearRGB");
 }
 
 static const svg_def_elem_t *find_def_elem(const svg_def_table_t *defs, const char *id, size_t len) {
@@ -2127,7 +2138,13 @@ typedef struct {
     bool     hidden : 1;
     bool     fill_explicit : 1;
     bool     stroke_explicit : 1;
+    bool     emitted_group : 1;
+    bool     emitted_filter : 1;
+    bool     emitted_filter_node : 1;
+    uint8_t  filter_depth : 2;
 } svg_state_t;
+
+#define SVG_MAX_FILTERS      24u
 
 static bool is_non_rendering_container(const char *tag, size_t len) {
     /* Issue #2: 参照されるまで直接描かない入れ物タグを網羅 */
@@ -2137,6 +2154,7 @@ static bool is_non_rendering_container(const char *tag, size_t len) {
            STREQ_CI_LIT(tag, len, "pattern") ||
            STREQ_CI_LIT(tag, len, "marker") ||
            STREQ_CI_LIT(tag, len, "symbol") ||
+           STREQ_CI_LIT(tag, len, "filter") ||
            STREQ_CI_LIT(tag, len, "style") ||
            STREQ_CI_LIT(tag, len, "title") ||
            STREQ_CI_LIT(tag, len, "desc") ||
@@ -2380,7 +2398,8 @@ static bool emit_gradient_op(svg_interpreter_ctx_t *ctx, const svg_grad_entry_t 
                              uint8_t rule, uint8_t linear_op, uint8_t radial_op) {
     const bool linear = (ge->flags & GRAD_F_IS_LINEAR) != 0u;
     if (!emit_u8(ctx, linear ? linear_op : radial_op)) return false;
-    if (!emit_u8(ctx, (uint8_t)(rule | ((ge->spread_method & 3u) << 1)))) return false;
+    if (!emit_u8(ctx, (uint8_t)(rule | ((ge->spread_method & 3u) << 1) |
+                                ((ge->flags & GRAD_F_LINEAR_RGB) ? IR_GRAD_FLAG_LINEAR_RGB : 0u)))) return false;
     for (int k = linear ? 4 : 8; k > 0; --k) {
         if (!emit_q16(ctx, 0)) return false;
     }
@@ -3286,6 +3305,9 @@ void svg_interpreter_init(svg_interpreter_ctx_t *ctx, uint8_t *out_buf, size_t o
     ctx->id_count = 0;
     ctx->glyph_cache_count = 0;
     ctx->anim_timeline = NULL;
+    ctx->filter_count = 0u;
+    ctx->effect_count = 0u;
+    ctx->fx.anim_key = NULL;
     ctx->arc_fixed_segs = false;
     ctx->last_stroke_cap = IR_LINECAP_BUTT;
     ctx->last_stroke_join = IR_LINEJOIN_MITER;
@@ -4345,6 +4367,9 @@ static SVG_NOINLINE bool emit_path_modifiers(
     return true;
 }
 
+/* <filter> の部品の、動かせる値 */
+static const char *const k_fx_anim_attr[SVG_FX_ANIM_ATTRS] = { "stdDeviation", "dx", "dy", "scale", "baseFrequency", "seed" };
+
 static SVG_NOINLINE void parse_anim_element(
     svg_interpreter_ctx_t *ctx,
     const svg_state_t *parent_st,
@@ -4364,7 +4389,8 @@ static SVG_NOINLINE void parse_anim_element(
     svg_anim_timeline_t *tl = ctx->anim_timeline;
     if (!tl) return;
 
-    int16_t node_idx = parent_st->anim_node_idx;
+    const uint8_t *const fx_key = ctx->fx.anim_key;
+    int16_t node_idx = fx_key ? ctx->fx.anim_node : parent_st->anim_node_idx;
     /* href="#id" / xlink:href="#id" 指定があれば該当登録ノードを優先検索 */
     const xml_attr_t *href = find_attr(attrs, attr_count, "href");
     if (!href) href = find_attr(attrs, attr_count, "xlink:href");
@@ -4406,7 +4432,18 @@ static SVG_NOINLINE void parse_anim_element(
     svg_anim_prop_t prop = SVG_ANIM_PROP_NONE;
     float vb_ref = vb_w;
 
-    if (is_motion_tag) {
+    uint8_t filter_key = 0u;
+    if (fx_key) {
+        const xml_attr_t *an = find_attr(attrs, attr_count, "attributeName");
+        for (uint32_t i = 0u; an && i < SVG_FX_ANIM_ATTRS; ++i) {
+            if (streq_ci(an->val, an->val_len, k_fx_anim_attr[i])) filter_key = fx_key[i];
+        }
+        if (filter_key == 0u || is_motion_tag || is_xform_tag) {
+            tl->dropped_tracks++;
+            return;
+        }
+        prop = SVG_ANIM_FILTER_PARAM;
+    } else if (is_motion_tag) {
         prop = SVG_ANIM_MOTION;
     } else if (is_xform_tag) {
         const xml_attr_t *t_attr = find_attr(attrs, attr_count, "type");
@@ -4475,6 +4512,7 @@ static SVG_NOINLINE void parse_anim_element(
     memset(&tr, 0, sizeof(tr));
     tr.node_idx = (uint16_t)node_idx;
     tr.prop = prop;
+    tr.filter_key = filter_key;
     tr.is_set = is_set_tag;
     tr.motion_path_idx = -1;
     tr.calc_mode = (prop == SVG_ANIM_ATTR_VISIBILITY || is_set_tag)
@@ -4741,6 +4779,7 @@ static SVG_NOINLINE void parse_anim_element(
             if (!parse_anim_key_value(a_from->val, a_from->val_len, prop, grads, vb_ref, v0, &ar0)) return;
         } else {
             get_anim_base_value(nd, prop, v0, &ar0);
+            if (filter_key) v0[0] = ctx->fx.param[filter_key - 1u];
         }
         if (a_to) {
             if (!parse_anim_key_value(a_to->val, a_to->val_len, prop, grads, vb_ref, v1, &ar1)) return;
@@ -4755,6 +4794,11 @@ static SVG_NOINLINE void parse_anim_element(
         memcpy(tr.vals[1], v1, sizeof(v1));
         tr.key_count = 2u;
         tr.val_arity = (ar1 > ar0) ? ar1 : ar0;
+    }
+
+    if (filter_key && tr.additive_sum) {
+        for (uint8_t i = 0u; i < tr.key_count; ++i) tr.vals[i][0] += ctx->fx.param[filter_key - 1u];
+        tr.additive_sum = false;
     }
 
     /* keyTimes パース（省略時・個数不一致時は等間隔） */
@@ -5242,6 +5286,613 @@ static SVG_NOINLINE bool find_prop_url(
     size_t vlen = 0u;
     return find_prop(defs, tag, tag_len, attrs, attr_count, prop_name, &val, &vlen) &&
            extract_url_ref_id(val, vlen, out_id, out_len);
+}
+
+/* =========================================================================
+ * filter="url(#id)" / filter: blur() drop-shadow() opacity()
+ *
+ * <filter> の部品のつながりを、「元の絵を、違う見せ方で何枚か重ねる」形 (ir_filter_layer_t の並び) に直す。
+ * ぼかし・ずらし・1 色で塗る・濃さの変更・ゆがみは 1 枚の見せ方で表せるので、
+ * 影、光、ネオン、にじみ、手描き風のゆれは、途中の絵を持たずに描ける。
+ * 表せない部品は、入力をそのまま通す (絵が消えるより、効果が弱いほうがよい)。
+ * ========================================================================= */
+static uint8_t fx_param(svg_filter_work_t *w, float v, bool keep) {
+    if ((v == 0.0f && !keep) || w->param_count >= IR_MAX_FILTER_PARAMS) return 0u;
+    w->param[w->param_count++] = v;
+    return w->param_count;
+}
+
+static float fx_value(const svg_filter_work_t *w, uint8_t key, float def) {
+    return key ? w->param[key - 1u] : def;
+}
+
+/* 2 つのぼかしを続けると、分散が足し算になる */
+static uint8_t fx_join_blur(svg_filter_work_t *w, uint8_t a, uint8_t b) {
+    if (a == 0u || b == 0u) return a ? a : b;
+    const float x = fx_value(w, a, 0.0f), y = fx_value(w, b, 0.0f);
+    return fx_param(w, sqrtf(x * x + y * y), false);
+}
+
+static uint8_t fx_join_sum(svg_filter_work_t *w, uint8_t a, uint8_t b) {
+    if (a == 0u || b == 0u) return a ? a : b;
+    return fx_param(w, fx_value(w, a, 0.0f) + fx_value(w, b, 0.0f), false);
+}
+
+static void fx_blur(svg_filter_work_t *w, svg_filter_result_t *r, uint8_t sx, uint8_t sy, bool linear) {
+    for (uint32_t i = 0u; i < r->count; ++i) {
+        r->layer[i].sx = fx_join_blur(w, r->layer[i].sx, sx);
+        r->layer[i].sy = fx_join_blur(w, r->layer[i].sy, sy);
+        if (linear) r->layer[i].flags |= IR_FILTER_LINEAR_RGB;
+    }
+}
+
+static void fx_offset(svg_filter_work_t *w, svg_filter_result_t *r, uint8_t dx, uint8_t dy) {
+    for (uint32_t i = 0u; i < r->count; ++i) {
+        r->layer[i].dx = fx_join_sum(w, r->layer[i].dx, dx);
+        r->layer[i].dy = fx_join_sum(w, r->layer[i].dy, dy);
+    }
+}
+
+/* 濃さ = gain * 濃さ + bias */
+static void fx_alpha(svg_filter_work_t *w, svg_filter_result_t *r, float gain, float bias) {
+    if (gain == 1.0f && bias == 0.0f) return;
+    for (uint32_t i = 0u; i < r->count; ++i) {
+        ir_filter_layer_t *l = &r->layer[i];
+        const float g = fx_value(w, l->gain, 1.0f), b = fx_value(w, l->bias, 0.0f);
+        l->gain = fx_param(w, g * gain, true);
+        l->bias = fx_param(w, b * gain + bias, false);
+    }
+}
+
+static void fx_color(svg_filter_result_t *r, uint32_t rgba) {
+    for (uint32_t i = 0u; i < r->count; ++i) {
+        ir_filter_layer_t *l = &r->layer[i];
+        uint32_t a = rgba & 0xFFu;
+        if (l->flags & (IR_FILTER_SOLID | IR_FILTER_FLOOD)) a = (a * (l->rgba & 0xFFu) + 127u) / 255u;
+        else l->flags |= IR_FILTER_SOLID;
+        l->rgba = (rgba & 0xFFFFFF00u) | a;
+    }
+}
+
+/* top を上に重ねる。多すぎれば下のものから捨てる */
+static void fx_over(svg_filter_result_t *r, const svg_filter_result_t *top) {
+    for (uint32_t i = 0u; i < top->count; ++i) {
+        if (r->count == IR_MAX_FILTER_LAYERS) {
+            memmove(&r->layer[0], &r->layer[1], (IR_MAX_FILTER_LAYERS - 1u) * sizeof(r->layer[0]));
+            r->count--;
+        }
+        r->layer[r->count++] = top->layer[i];
+    }
+}
+
+static void fx_source(svg_filter_result_t *r, bool alpha_only) {
+    memset(r, 0, sizeof(*r));
+    r->count = 1u;
+    if (alpha_only) {
+        r->layer[0].flags = IR_FILTER_SOLID;
+        r->layer[0].rgba = 0x000000FFu;
+    }
+}
+
+static void fx_shadow(svg_filter_work_t *w, svg_filter_result_t *r, uint8_t dx, uint8_t dy, uint8_t sx, uint8_t sy,
+                      uint32_t rgba, bool linear) {
+    svg_filter_result_t below = *r;
+    fx_color(&below, rgba);
+    fx_blur(w, &below, sx, sy, linear);
+    fx_offset(w, &below, dx, dy);
+    fx_over(&below, r);
+    *r = below;
+}
+
+/* in="..." の指すもの。なければ直前の結果 */
+static void fx_input(const svg_filter_work_t *w, const xml_attr_t *a, svg_filter_result_t *out) {
+    if (a && STREQ_CI_LIT(a->val, a->val_len, "SourceGraphic")) {
+        fx_source(out, false);
+        return;
+    }
+    if (a && STREQ_CI_LIT(a->val, a->val_len, "SourceAlpha")) {
+        fx_source(out, true);
+        return;
+    }
+    if (a) {
+        for (uint32_t i = w->result_count; i-- > 0u;) {
+            if (w->result[i].name_len == a->val_len && a->val_len > 0u && memcmp(w->result[i].name, a->val, a->val_len) == 0) {
+                *out = w->result[i];
+                return;
+            }
+        }
+    }
+    *out = w->last;
+}
+
+/* 次の開きタグ。中身へは入らず、閉じタグは depth で数える。p は属性の後ろへ進む */
+static bool fx_next_tag(const char **io_p, const char *end, int *io_depth, const char **tag, size_t *tag_len,
+                        xml_attr_t *attrs, size_t *attr_count, bool *self_closing) {
+    const char *p = *io_p;
+    while (p < end) {
+        p = scan_char(p, end, '<');
+        if (p + 1 >= end) break;
+        p++;
+        if (*p == '!' || *p == '?') {
+            p = (end - p >= 3 && p[1] == '-' && p[2] == '-') ? scan_comment_end(p + 3, end) : skip_tag_body(p, end);
+            continue;
+        }
+        if (*p == '/') {
+            p = skip_tag_body(p, end);
+            if (--*io_depth < 0) break;
+            continue;
+        }
+        *tag = p;
+        while (p < end && !cc_is_tag_end(*p)) p++;
+        *tag_len = (size_t)(p - *tag);
+        *attr_count = parse_tag_attrs(&p, end, attrs, self_closing);
+        if (!*self_closing) ++*io_depth;
+        *io_p = p;
+        return true;
+    }
+    *io_p = end;
+    return false;
+}
+
+static float fx_number(const xml_attr_t *attrs, size_t n, const char *name, float def) {
+    const xml_attr_t *a = find_attr(attrs, n, name);
+    float v = def;
+    if (a) {
+        const char *p = a->val;
+        if (!parse_float_token(&p, a->val + a->val_len, &v)) v = def;
+    }
+    return v;
+}
+
+/* "a" または "a b"。1 つだけなら、2 つとも同じ番号になる (動かすときも一緒に動く) */
+static void fx_pair(svg_filter_work_t *w, const xml_attr_t *attrs, size_t n, const char *name, float def, bool keep,
+                    uint8_t *out_x, uint8_t *out_y) {
+    const xml_attr_t *a = find_attr(attrs, n, name);
+    float x = def, y = def;
+    bool two = false;
+    if (a) {
+        const char *p = a->val, *e = a->val + a->val_len;
+        if (!parse_float_token(&p, e, &x)) x = def;
+        else two = parse_float_token(&p, e, &y);
+    }
+    if (x < 0.0f) x = 0.0f;
+    if (y < 0.0f) y = 0.0f;
+    *out_x = fx_param(w, x, keep);
+    *out_y = two ? fx_param(w, y, keep) : *out_x;
+}
+
+static uint32_t fx_flood(const svg_def_table_t *defs, const char *tag, size_t tag_len, const xml_attr_t *attrs, size_t n) {
+    const char *v;
+    size_t vl;
+    uint32_t rgba = 0x000000FFu;
+    bool none = false;
+    if (find_prop(defs, tag, tag_len, attrs, n, "flood-color", &v, &vl)) {
+        uint32_t c;
+        if (parse_solid_color(v, vl, &c, &none)) rgba = c;
+    }
+    float o = 1.0f;
+    if (find_prop(defs, tag, tag_len, attrs, n, "flood-opacity", &v, &vl)) {
+        const char *p = v;
+        if (!parse_float_token(&p, v + vl, &o)) o = 1.0f;
+        else if (p < v + vl && *p == '%') o *= 0.01f;
+    }
+    return apply_alpha_scale(rgba, o);
+}
+
+static uint32_t fx_srgb8(float v, bool linear) {
+    v = (v < 0.0f) ? 0.0f : (v > 1.0f) ? 1.0f : v;
+    if (linear) v = (v <= 0.0031308f) ? v * 12.92f : 1.055f * powf(v, 1.0f / 2.4f) - 0.055f;
+    return (uint32_t)(v * 255.0f + 0.5f);
+}
+
+static void fx_matrix(svg_filter_work_t *w, svg_filter_result_t *r, const xml_attr_t *values, bool linear) {
+    float m[20];
+    const char *p = values->val, *e = values->val + values->val_len;
+    for (uint32_t i = 0u; i < 20u; ++i) if (!parse_float_token(&p, e, &m[i])) return;
+    bool constant = true;
+    for (uint32_t row = 0u; row < 3u; ++row) {
+        for (uint32_t c = 0u; c < 3u; ++c) if (fabsf(m[row * 5u + c]) > 0.01f) constant = false;
+    }
+    if (constant) { /* 元の色を使わない: 影や光の色づけ */
+        fx_color(r, (fx_srgb8(m[3] + m[4], linear) << 24) | (fx_srgb8(m[8] + m[9], linear) << 16) |
+                    (fx_srgb8(m[13] + m[14], linear) << 8) | 0xFFu);
+    }
+    fx_alpha(w, r, m[18], m[19]);
+}
+
+/* <feMerge> と <feComponentTransfer> の子。body は開きタグの直後 */
+static SVG_NOINLINE void fx_children(svg_filter_work_t *w, const char *body, const char *end, bool merge, svg_filter_result_t *r) {
+    xml_attr_t attrs[MAX_TAG_ATTRS];
+    const char *tag;
+    size_t tag_len, n;
+    int depth = 0;
+    bool sc;
+    if (merge) r->count = 0u;
+    while (fx_next_tag(&body, end, &depth, &tag, &tag_len, attrs, &n, &sc)) {
+        if (merge && STREQ_CI_LIT(tag, tag_len, "feMergeNode")) {
+            svg_filter_result_t in;
+            fx_input(w, find_attr(attrs, n, "in"), &in);
+            fx_over(r, &in);
+        } else if (!merge && STREQ_CI_LIT(tag, tag_len, "feFuncA")) {
+            const xml_attr_t *t = find_attr(attrs, n, "type"), *tv = find_attr(attrs, n, "tableValues");
+            if (t && STREQ_CI_LIT(t->val, t->val_len, "linear")) {
+                fx_alpha(w, r, fx_number(attrs, n, "slope", 1.0f), fx_number(attrs, n, "intercept", 0.0f));
+            } else if (t && tv && STREQ_CI_LIT(t->val, t->val_len, "table")) {
+                const char *p = tv->val, *e = tv->val + tv->val_len;
+                float a, b;
+                if (parse_float_token(&p, e, &a) && parse_float_token(&p, e, &b)) fx_alpha(w, r, b - a, a);
+            }
+        }
+    }
+}
+
+static uint8_t fx_channel(const xml_attr_t *a) {
+    if (a && a->val_len == 1u) {
+        if (a->val[0] == 'R') return 0u;
+        if (a->val[0] == 'G') return 1u;
+        if (a->val[0] == 'B') return 2u;
+    }
+    return 3u;
+}
+
+static bool fx_is_source(const svg_filter_result_t *r) {
+    if (r->count != 1u) return false;
+    const ir_filter_layer_t *l = &r->layer[0];
+    return !(l->flags & IR_FILTER_FLOOD) && (l->sx | l->sy | l->dx | l->dy | l->octaves | l->gain | l->bias) == 0u;
+}
+
+static bool fx_is_flood(const svg_filter_result_t *r) {
+    return r->count == 1u && (r->layer[0].flags & IR_FILTER_FLOOD) != 0u;
+}
+
+static SVG_NOINLINE void fx_primitives(svg_interpreter_ctx_t *ctx, const svg_def_table_t *defs, const char *p, const char *end, bool linear_all) {
+    svg_filter_work_t *w = &ctx->fx;
+    xml_attr_t attrs[MAX_TAG_ATTRS];
+    const char *tag;
+    size_t tag_len, n;
+    bool sc;
+    int depth = 0;
+    while (fx_next_tag(&p, end, &depth, &tag, &tag_len, attrs, &n, &sc)) {
+        if (depth > (sc ? 0 : 1)) continue; /* 部品の中の子は、部品ごとに読む */
+        if (tag_len < 3u || (tag[0] != 'f' && tag[0] != 'F') || (tag[1] != 'e' && tag[1] != 'E')) continue;
+        bool linear = linear_all;
+        const char *v;
+        size_t vl;
+        if (find_prop(defs, tag, tag_len, attrs, n, "color-interpolation-filters", &v, &vl)) linear = !STREQ_CI_LIT(v, vl, "sRGB");
+        const bool moves = !sc && ctx->anim_timeline != NULL && element_has_direct_anim_child(p, end, NULL);
+        uint8_t key[SVG_FX_ANIM_ATTRS] = { 0u }; /* k_fx_anim_attr の順 */
+        svg_filter_result_t r, b;
+        fx_input(w, find_attr(attrs, n, "in"), &r);
+        const xml_attr_t *in2 = find_attr(attrs, n, "in2");
+
+        if (STREQ_CI_LIT(tag, tag_len, "feGaussianBlur")) {
+            uint8_t sx, sy;
+            fx_pair(w, attrs, n, "stdDeviation", 0.0f, moves, &sx, &sy);
+            fx_blur(w, &r, sx, sy, linear);
+            key[0] = sx;
+        } else if (STREQ_CI_LIT(tag, tag_len, "feOffset")) {
+            key[1] = fx_param(w, fx_number(attrs, n, "dx", 0.0f), moves);
+            key[2] = fx_param(w, fx_number(attrs, n, "dy", 0.0f), moves);
+            fx_offset(w, &r, key[1], key[2]);
+        } else if (STREQ_CI_LIT(tag, tag_len, "feDropShadow")) {
+            uint8_t sx, sy;
+            fx_pair(w, attrs, n, "stdDeviation", 2.0f, moves, &sx, &sy);
+            key[0] = sx;
+            key[1] = fx_param(w, fx_number(attrs, n, "dx", 2.0f), moves);
+            key[2] = fx_param(w, fx_number(attrs, n, "dy", 2.0f), moves);
+            fx_shadow(w, &r, key[1], key[2], sx, sy, fx_flood(defs, tag, tag_len, attrs, n), linear);
+        } else if (STREQ_CI_LIT(tag, tag_len, "feFlood")) {
+            memset(&r, 0, sizeof(r));
+            r.count = 1u;
+            r.layer[0].flags = IR_FILTER_FLOOD;
+            r.layer[0].rgba = fx_flood(defs, tag, tag_len, attrs, n);
+        } else if (STREQ_CI_LIT(tag, tag_len, "feMerge")) {
+            fx_children(w, p, sc ? p : end, true, &r);
+        } else if (STREQ_CI_LIT(tag, tag_len, "feBlend")) {
+            fx_input(w, in2, &b);
+            fx_over(&b, &r);
+            r = b;
+        } else if (STREQ_CI_LIT(tag, tag_len, "feComposite")) {
+            fx_input(w, in2, &b);
+            const xml_attr_t *op = find_attr(attrs, n, "operator");
+            if (!op || STREQ_CI_LIT(op->val, op->val_len, "over")) {
+                fx_over(&b, &r);
+                r = b;
+            } else if (STREQ_CI_LIT(op->val, op->val_len, "arithmetic")) {
+                const float k2 = fx_number(attrs, n, "k2", 0.0f), k3 = fx_number(attrs, n, "k3", 0.0f);
+                if (fx_number(attrs, n, "k1", 0.0f) != 0.0f) r.count = 0u;
+                fx_alpha(w, &r, k2, 0.0f);
+                fx_alpha(w, &b, k3, 0.0f);
+                if (k2 == 0.0f) r.count = 0u;
+                if (k3 == 0.0f) b.count = 0u;
+                fx_over(&b, &r);
+                r = b;
+            } else if (STREQ_CI_LIT(op->val, op->val_len, "in") && fx_is_flood(&r)) {
+                const uint32_t rgba = r.layer[0].rgba;
+                r = b;
+                fx_color(&r, rgba);
+            } else if (!(STREQ_CI_LIT(op->val, op->val_len, "in") && (fx_is_flood(&b) || (fx_is_source(&b) && fx_is_source(&r))))) {
+                r.count = 0u; /* 形どうしの切り抜きは表せない */
+            }
+        } else if (STREQ_CI_LIT(tag, tag_len, "feColorMatrix")) {
+            const xml_attr_t *t = find_attr(attrs, n, "type"), *vals = find_attr(attrs, n, "values");
+            if (vals && (!t || STREQ_CI_LIT(t->val, t->val_len, "matrix"))) fx_matrix(w, &r, vals, linear);
+        } else if (STREQ_CI_LIT(tag, tag_len, "feComponentTransfer")) {
+            fx_children(w, p, sc ? p : end, false, &r);
+        } else if (STREQ_CI_LIT(tag, tag_len, "feTurbulence")) {
+            memset(&r, 0, sizeof(r));
+            r.noise = true;
+            ir_filter_layer_t *l = &r.layer[0];
+            const float oct = fx_number(attrs, n, "numOctaves", 1.0f);
+            l->octaves = (uint8_t)((oct < 1.0f) ? 0.0f : (oct > 6.0f) ? 6.0f : oct);
+            const xml_attr_t *t = find_attr(attrs, n, "type");
+            l->noise = (t && STREQ_CI_LIT(t->val, t->val_len, "fractalNoise")) ? 0u : 1u;
+            fx_pair(w, attrs, n, "baseFrequency", 0.0f, moves, &l->fx, &l->fy);
+            l->seed = fx_param(w, fx_number(attrs, n, "seed", 0.0f), moves);
+            key[4] = l->fx;
+            key[5] = l->seed;
+        } else if (STREQ_CI_LIT(tag, tag_len, "feDisplacementMap")) {
+            fx_input(w, in2, &b);
+            const uint8_t scale = fx_param(w, fx_number(attrs, n, "scale", 0.0f), moves);
+            if (b.noise) {
+                const ir_filter_layer_t *t = &b.layer[0];
+                const uint8_t cx = fx_channel(find_attr(attrs, n, "xChannelSelector"));
+                const uint8_t cy = fx_channel(find_attr(attrs, n, "yChannelSelector"));
+                for (uint32_t i = 0u; i < r.count; ++i) {
+                    ir_filter_layer_t *l = &r.layer[i];
+                    l->octaves = t->octaves;
+                    l->noise = (uint8_t)(t->noise | (cx << 1) | (cy << 3));
+                    l->fx = t->fx;
+                    l->fy = t->fy;
+                    l->seed = t->seed;
+                    l->scale = scale;
+                }
+                key[3] = scale;
+            }
+        }
+        if (moves && w->anim_count < SVG_FX_MAX_ANIMS) {
+            w->anim[w->anim_count].body = p;
+            memcpy(w->anim[w->anim_count].key, key, sizeof(key));
+            w->anim_count++;
+        }
+        const xml_attr_t *name = find_attr(attrs, n, "result");
+        r.name = name ? name->val : NULL;
+        r.name_len = name ? (uint16_t)name->val_len : 0u;
+        w->last = r;
+        if (name && w->result_count < SVG_FX_MAX_RESULTS) w->result[w->result_count++] = r;
+    }
+}
+
+/* CSS の関数の並び。p は名前の先頭 */
+static SVG_NOINLINE void fx_functions(svg_filter_work_t *w, const char *p, const char *end, float font_size) {
+    svg_filter_result_t *r = &w->last;
+    while (p < end) {
+        while (p < end && cc_is_ws(*p)) p++;
+        const char *name = p;
+        while (p < end && *p != '(' && !cc_is_ws(*p)) p++;
+        const size_t name_len = (size_t)(p - name);
+        if (p >= end || *p != '(') return;
+        const char *a = ++p;
+        int depth = 1;
+        while (p < end && depth > 0) {
+            if (*p == '(') depth++;
+            else if (*p == ')') depth--;
+            p++;
+        }
+        const char *e = p - 1;
+        float v[3] = { 0.0f, 0.0f, 0.0f };
+        uint32_t nv = 0u, rgba = 0x000000FFu;
+        while (a < e) { /* 長さ 3 つまでと、色 1 つ */
+            while (a < e && cc_is_ws(*a)) a++;
+            const char *t = a;
+            depth = 0;
+            while (a < e && (depth > 0 || !cc_is_ws(*a))) {
+                if (*a == '(') depth++;
+                else if (*a == ')') depth--;
+                a++;
+            }
+            if (a == t) break;
+            const char *q = t;
+            uint32_t c;
+            bool none = false;
+            if ((isdigit((unsigned char)*t) || *t == '.' || *t == '-' || *t == '+') && nv < 3u) {
+                if (parse_length_em(&q, a, 1.0f, font_size, &v[nv])) nv++;
+            } else if (parse_solid_color(t, (size_t)(a - t), &c, &none)) {
+                rgba = c;
+            }
+        }
+        if (STREQ_CI_LIT(name, name_len, "blur")) {
+            const uint8_t s = fx_param(w, (v[0] < 0.0f) ? 0.0f : v[0], false);
+            fx_blur(w, r, s, s, false);
+        } else if (STREQ_CI_LIT(name, name_len, "drop-shadow")) {
+            const uint8_t s = fx_param(w, (v[2] < 0.0f) ? 0.0f : v[2], false);
+            const uint8_t dx = fx_param(w, v[0], false), dy = fx_param(w, v[1], false);
+            fx_shadow(w, r, dx, dy, s, s, rgba, false);
+        } else if (STREQ_CI_LIT(name, name_len, "opacity") && nv > 0u) {
+            fx_alpha(w, r, (v[0] < 0.0f) ? 0.0f : (v[0] > 1.0f) ? 1.0f : v[0], 0.0f);
+        }
+    }
+}
+
+/* 部品の中の <animate> を、フィルター専用のノードへ登録する */
+static SVG_NOINLINE void fx_register_anims(svg_interpreter_ctx_t *ctx, const svg_state_t *st, const svg_grad_table_t *grads,
+                                           const svg_def_table_t *defs, uint16_t nid, const char *end) {
+    svg_filter_work_t *w = &ctx->fx;
+    const fmat2d_t ident = fmat_identity();
+    const int16_t node = register_anim_node(ctx->anim_timeline, nid, &ident, &ident, st, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, true, false);
+    if (node < 0) return;
+    ctx->anim_timeline->nodes[node].is_filter = true;
+    for (uint32_t i = 0u; i < w->anim_count; ++i) {
+        const char *p = w->anim[i].body, *tag;
+        xml_attr_t attrs[MAX_TAG_ATTRS];
+        size_t tag_len, n;
+        bool sc;
+        int depth = 0;
+        w->anim_node = node;
+        w->anim_key = w->anim[i].key;
+        while (fx_next_tag(&p, end, &depth, &tag, &tag_len, attrs, &n, &sc)) {
+            if (is_anim_tag(tag, tag_len)) {
+                parse_anim_element(ctx, st, grads, defs, tag, tag_len, attrs, n, p, end, sc, 1.0f, 1.0f, 1.0f);
+            }
+        }
+        w->anim_key = NULL;
+    }
+}
+
+/* グループかフィルターを開く要素のために、今の線の端の形を覚える */
+static bool push_effect(svg_interpreter_ctx_t *ctx) {
+    if (ctx->effect_count >= IR_MAX_PATH_DEPTH) return false;
+    const uint8_t i = ctx->effect_count++;
+    ctx->effects[i].cap = ctx->last_stroke_cap;
+    ctx->effects[i].join = ctx->last_stroke_join;
+    ctx->effects[i].miter = ctx->last_miter_limit;
+    return true;
+}
+
+/* 要素に付いたフィルターを読み、IR_OP_FILTER を書く。書いたら cur に印を付ける */
+static SVG_NOINLINE bool open_filter(svg_interpreter_ctx_t *ctx, svg_state_t *cur, const svg_grad_table_t *grads, const svg_def_table_t *defs,
+                                     const char *el, size_t el_len, const xml_attr_t *el_attrs, size_t el_attr_count,
+                                     float vb_w, float vb_h) {
+    const char *value;
+    size_t value_len;
+    if (cur->clip_geom_only || cur->filter_depth >= IR_MAX_FILTER_DEPTH || ctx->filter_count >= SVG_MAX_FILTERS ||
+        STREQ_CI_LIT(el, el_len, "tspan") ||
+        !find_prop(defs, el, el_len, el_attrs, el_attr_count, "filter", &value, &value_len)) return true;
+    svg_filter_work_t *w = &ctx->fx;
+    memset(w, 0, sizeof(*w));
+    fx_source(&w->last, false);
+    ir_filter_head_t head;
+    memset(&head, 0, sizeof(head));
+    const char *id, *end = NULL;
+    size_t id_len;
+    if (extract_url_ref_id(value, value_len, &id, &id_len)) {
+        const svg_def_elem_t *def = find_def_elem(defs, id, id_len);
+        if (!def || def->elem_len < 8u) return true;
+        const char *p = def->elem_start + 1, *tag = p;
+        end = def->elem_start + def->elem_len;
+        while (p < end && !cc_is_tag_end(*p)) p++;
+        const size_t tag_len = (size_t)(p - tag);
+        if (!STREQ_CI_LIT(tag, tag_len, "filter")) return true;
+        xml_attr_t attrs[MAX_TAG_ATTRS];
+        bool sc;
+        const size_t n = parse_tag_attrs(&p, end, attrs, &sc);
+        if (sc) return true;
+        const char *v;
+        size_t vl;
+        const bool linear = !(find_prop(defs, tag, tag_len, attrs, n, "color-interpolation-filters", &v, &vl) && STREQ_CI_LIT(v, vl, "sRGB"));
+        const xml_attr_t *u = find_attr(attrs, n, "filterUnits");
+        const bool user = u && STREQ_CI_LIT(u->val, u->val_len, "userSpaceOnUse");
+        static const char *const names[4] = { "x", "y", "width", "height" };
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            const float ref = user ? ((i & 1u) ? vb_h : vb_w) : 1.0f;
+            head.region[i] = clamp_f_to_q16(attr_length(attrs, n, names[i], ref, ((i < 2u) ? -0.1f : 1.2f) * ref));
+        }
+        head.flags = (uint8_t)(IR_FILTER_REGION | (user ? IR_FILTER_REGION_USER : 0u));
+        fx_primitives(ctx, defs, p, end, linear);
+    } else {
+        fx_functions(w, value, value + value_len, cur->font_size);
+    }
+    const svg_filter_result_t *r = &w->last;
+    if (r->count == 0u || (fx_is_source(r) && !(r->layer[0].flags & IR_FILTER_SOLID))) return true; /* 変わらない */
+
+    if (w->anim_count > 0u && ctx->next_node_id < IR_MAX_NODES) {
+        const uint16_t nid = ctx->next_node_id++;
+        const ir_matrix2d_t one = fmat_to_ir(fmat_identity());
+        if (!emit_u8(ctx, IR_OP_BEGIN_NODE) || !emit_u16(ctx, nid) || !emit_bytes(ctx, &one, sizeof(one))) return false;
+        cur->emitted_filter_node = true;
+        fx_register_anims(ctx, cur, grads, defs, nid, end);
+    }
+    if (!cur->emitted_group && !push_effect(ctx)) return false;
+    head.layer_count = r->count;
+    head.param_count = w->param_count;
+    head.matrix = fmat_to_ir(cur->xform);
+    if (!emit_u8(ctx, IR_OP_FILTER) || !emit_bytes(ctx, &head, sizeof(head))) return false;
+    const size_t len_off = ctx->out_len - sizeof(head) + offsetof(ir_filter_head_t, byte_len);
+    for (uint32_t i = 0u; i < w->param_count; ++i) if (!emit_q16(ctx, clamp_f_to_q16(w->param[i]))) return false;
+    if (!emit_bytes(ctx, r->layer, r->count * sizeof(r->layer[0]))) return false;
+    ctx->effects[ctx->effect_count - 1u].filter_body = (uint32_t)ctx->out_len;
+    ctx->effects[ctx->effect_count - 1u].filter_len_back = (uint8_t)(ctx->out_len - len_off);
+    cur->emitted_filter = true;
+    cur->filter_depth++;
+    ctx->filter_count++;
+    ctx->last_stroke_cap = IR_LINECAP_BUTT;
+    ctx->last_stroke_join = IR_LINEJOIN_MITER;
+    ctx->last_miter_limit = FLOAT_TO_Q16_16(4.0f);
+    return true;
+}
+
+/* 開きタグで出した命令を、逆の順に閉じる */
+static SVG_NOINLINE bool close_element(svg_interpreter_ctx_t *ctx, const svg_state_t *st) {
+    const bool effect = st->emitted_group || st->emitted_filter;
+    const size_t top = effect ? (size_t)--ctx->effect_count : 0u;
+    if (st->emitted_filter) {
+        const uint32_t body = ctx->effects[top].filter_body;
+        const uint16_t len = (uint16_t)(ctx->out_len - body);
+        if (!emit_u8(ctx, IR_OP_END_FILTER)) return false;
+        memcpy(ctx->out_buf + body - ctx->effects[top].filter_len_back, &len, 2u);
+        ctx->last_stroke_cap = ctx->effects[top].cap;
+        ctx->last_stroke_join = ctx->effects[top].join;
+        ctx->last_miter_limit = ctx->effects[top].miter;
+    }
+    if (st->emitted_filter_node && !emit_u8(ctx, IR_OP_END_NODE)) return false;
+    if (st->emitted_push_mask && !emit_u8(ctx, IR_OP_POP_MASK)) return false;
+    if (st->emitted_push_clip && !emit_u8(ctx, IR_OP_POP_CLIP)) return false;
+    if (st->emitted_group) {
+        const uint32_t body = ctx->effects[top].group_body;
+        const uint16_t len = (uint16_t)(ctx->out_len - body);
+        if (!emit_u8(ctx, IR_OP_POP_GROUP)) return false;
+        memcpy(ctx->out_buf + body - 2u, &len, 2u);
+        /* 中身は飛ばされることがあるので、中で変えた線の端の形は、次の線で書き直す */
+        if (ctx->last_stroke_cap != ctx->effects[top].cap || ctx->last_stroke_join != ctx->effects[top].join ||
+            ctx->last_miter_limit != ctx->effects[top].miter) ctx->last_stroke_cap = 0xFFu;
+    }
+    if (st->emitted_begin_node && !emit_u8(ctx, IR_OP_END_NODE)) return false;
+    return true;
+}
+
+static void clear_emitted(svg_state_t *st) {
+    st->emitted_begin_node = false;
+    st->emitted_push_clip = false;
+    st->emitted_push_mask = false;
+    st->emitted_group = false;
+    st->emitted_filter = false;
+    st->emitted_filter_node = false;
+}
+
+/*
+ * 中身を 1 枚の絵として重ねる不透明度か。図形 1 つを塗りか線の片方で描くだけなら、色に掛ければ同じになる。
+ * 文字は、字どうしがほとんど重ならないので、塗りだけなら色に掛ける。
+ */
+static bool needs_group(const svg_state_t *cur, const svg_def_table_t *defs, const char *tag, size_t tag_len,
+                        const xml_attr_t *attrs, size_t attr_count, bool moves) {
+    if (!(cur->opacity < 0.999f) && !moves) return false;
+    if (STREQ_CI_LIT(tag, tag_len, "tspan")) return false;
+    const bool drawn = STREQ_CI_LIT(tag, tag_len, "text") || STREQ_CI_LIT(tag, tag_len, "rect") || STREQ_CI_LIT(tag, tag_len, "circle") ||
+                       STREQ_CI_LIT(tag, tag_len, "ellipse") || STREQ_CI_LIT(tag, tag_len, "line") ||
+                       STREQ_CI_LIT(tag, tag_len, "polyline") || STREQ_CI_LIT(tag, tag_len, "polygon") || STREQ_CI_LIT(tag, tag_len, "path");
+    if (!drawn || (cur->has_fill && cur->has_stroke && !STREQ_CI_LIT(tag, tag_len, "line"))) return true;
+    static const char *const marks[4] = { "marker-end", "marker-start", "marker-mid", "marker" };
+    const char *v;
+    size_t vl;
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        if (find_prop(defs, tag, tag_len, attrs, attr_count, marks[i], &v, &vl)) return true;
+    }
+    return false;
+}
+
+/* moving: 動く不透明度の始めの値。動かないなら負 */
+static SVG_NOINLINE bool open_group(svg_interpreter_ctx_t *ctx, svg_state_t *cur, const svg_def_table_t *defs, const char *tag, size_t tag_len,
+                                    const xml_attr_t *attrs, size_t attr_count, float moving) {
+    const bool moves = moving >= 0.0f;
+    const float opacity = moves ? moving : cur->opacity;
+    if (cur->clip_geom_only || !needs_group(cur, defs, tag, tag_len, attrs, attr_count, moves)) return true;
+    if (!push_effect(ctx)) return false;
+    if (!emit_u8(ctx, IR_OP_PUSH_GROUP) || !emit_u8(ctx, (uint8_t)(opacity * 255.0f + 0.5f)) ||
+        !emit_u8(ctx, moves ? IR_GROUP_NODE_OPACITY : 0u) || !emit_u16(ctx, 0u)) return false;
+    ctx->effects[ctx->effect_count - 1u].group_body = (uint32_t)ctx->out_len;
+    cur->emitted_group = true;
+    cur->opacity = 1.0f;
+    return true;
 }
 
 static bool compile_xml_fragment(
@@ -5803,15 +6454,7 @@ static bool compile_xml_fragment(
                 float child_ty = stack[sp].text_y;
                 bool was_in_text = stack[sp].in_text;
                 bool child_space = stack[sp].text_space;
-                if (stack[sp].emitted_push_mask) {
-                    if (!emit_u8(ctx, IR_OP_POP_MASK)) return false;
-                }
-                if (stack[sp].emitted_push_clip) {
-                    if (!emit_u8(ctx, IR_OP_POP_CLIP)) return false;
-                }
-                if (stack[sp].emitted_begin_node) {
-                    if (!emit_u8(ctx, IR_OP_END_NODE)) return false;
-                }
+                if (!close_element(ctx, &stack[sp])) return false;
                 sp--;
                 if (was_in_text && stack[sp].in_text) {
                     stack[sp].text_x = child_tx;
@@ -5831,9 +6474,7 @@ static bool compile_xml_fragment(
         size_t attr_count = parse_tag_attrs(&p, end, attrs, &self_closing);
 
         svg_state_t cur = stack[sp];
-        cur.emitted_begin_node = false;
-        cur.emitted_push_clip = false;
-        cur.emitted_push_mask = false;
+        clear_emitted(&cur);
         bool was_use_root = is_use_root;
         is_use_root = false;
 
@@ -5859,10 +6500,7 @@ static bool compile_xml_fragment(
 
         /* Issue #29: <animate> / <animateTransform> / <set> はスタイル適用前にタイムラインへ抽出 */
         if (is_anim_tag(tag_start, tag_len)) {
-            ctx->last_stroke_cap = IR_LINECAP_BUTT;
-    ctx->last_stroke_join = IR_LINEJOIN_MITER;
-    ctx->last_miter_limit = FLOAT_TO_Q16_16(4.0f);
-    if (ctx->anim_timeline) {
+            if (ctx->anim_timeline) {
                 parse_anim_element(ctx, &stack[sp], grads, defs, tag_start, tag_len,
                                    attrs, attr_count, p, end, self_closing,
                                    *io_vb_w, *io_vb_h, *io_vb_diag);
@@ -5910,6 +6548,7 @@ static bool compile_xml_fragment(
         float org_x = 0.0f, org_y = 0.0f;
         resolve_transform(ctx, defs, tag_start, tag_len, attrs, attr_count, vb_w, vb_h, cur.font_size,
                           &local_xf, &org_x, &org_y);
+        float moving_opacity = -1.0f;
         bool opened_anim_node = false;        /* この要素自身がアニメーションの対象か (親は含めない) */
         fmat2d_t use_shift = fmat_identity(); /* <use x y>。transform の内側に掛かる */
         if (STREQ_CI_LIT(tag_start, tag_len, "use")) {
@@ -5933,7 +6572,6 @@ static bool compile_xml_fragment(
             continue;
         }
 
-        bool opened_dynamic_node = false;
         fmat2d_t anim_parent_xf = cur.xform;
         if ((id_attr && id_attr->val_len > 0) || has_anim_child) {
             uint16_t nid = 0u;
@@ -5981,7 +6619,6 @@ static bool compile_xml_fragment(
                 cur.node_id = nid;
                 cur.xform = use_shift;
                 cur.emitted_begin_node = true;
-                opened_dynamic_node = true;
                 opened_anim_node = is_anim_target;
                 bool is_group_elem = STREQ_CI_LIT(tag_start, tag_len, "g") ||
                                      STREQ_CI_LIT(tag_start, tag_len, "use") ||
@@ -6011,7 +6648,8 @@ static bool compile_xml_fragment(
                         ctx->anim_timeline, nid, &anim_parent_xf, &local_xf,
                         &cur, parent_opacity, own_opacity, s_scale, bx, by,
                         !anim_initially_hidden, is_group_elem);
-                    if (has_opacity_anim || href_has_op) {
+                    if (has_opacity_anim || href_has_op) { /* この要素の NODE_STYLE で届く */
+                        moving_opacity = parent_opacity * own_opacity;
                         cur.opacity = 1.0f;
                     }
                     if (is_group_elem) {
@@ -6025,8 +6663,10 @@ static bool compile_xml_fragment(
             fmat_mul_to(&cur.xform, &cur.xform, &local_xf);
         }
 
+        if (!is_clip_or_mask_root &&
+            !open_group(ctx, &cur, defs, tag_start, tag_len, attrs, attr_count, moving_opacity)) return false;
+
         /* Issue #19: clip-path="url(#id)" 解決 (属性または style 内) */
-        bool opened_clip = false;
         if (!cur.clip_geom_only && use_depth < SVG_MAX_USE_DEPTH && sp + 1 < IR_MAX_PATH_DEPTH) {
             const char *ref_id = NULL;
             size_t ref_len = 0;
@@ -6037,9 +6677,7 @@ static bool compile_xml_fragment(
                     stack[sp + 1].clip_geom_only = true;
                     stack[sp + 1].clip_rule = IR_FILL_NONZERO;
                     stack[sp + 1].anim_node_idx = -1;
-                    stack[sp + 1].emitted_begin_node = false;
-                    stack[sp + 1].emitted_push_clip = false;
-                    stack[sp + 1].emitted_push_mask = false;
+                    clear_emitted(&stack[sp + 1]);
                     stack[sp + 1].skip_render = false;
                     stack[sp + 1].hidden = false;
                     size_t before_clip_len = ctx->out_len;
@@ -6057,14 +6695,12 @@ static bool compile_xml_fragment(
                             return false;
                         }
                         cur.emitted_push_clip = true;
-                        opened_clip = true;
                     }
                 }
             }
         }
 
         /* 任意図形マスク: mask="url(#id)" 解決 (属性または style 内) */
-        bool opened_mask = false;
         if (!cur.clip_geom_only && use_depth < SVG_MAX_USE_DEPTH && sp + 1 < IR_MAX_PATH_DEPTH) {
             const char *mref_id = NULL;
             size_t mref_len = 0;
@@ -6086,9 +6722,7 @@ static bool compile_xml_fragment(
                     stack[sp + 1].fill_opacity = 1.0f;
                     stack[sp + 1].stroke_opacity = 1.0f;
                     stack[sp + 1].anim_node_idx = -1;
-                    stack[sp + 1].emitted_begin_node = false;
-                    stack[sp + 1].emitted_push_clip = false;
-                    stack[sp + 1].emitted_push_mask = false;
+                    clear_emitted(&stack[sp + 1]);
                     stack[sp + 1].clip_geom_only = false;
                     stack[sp + 1].in_mask_def = true;
                     stack[sp + 1].skip_render = false;
@@ -6118,13 +6752,15 @@ static bool compile_xml_fragment(
                         uint16_t ml16 = (uint16_t)mask_body_len;
                         memcpy(ctx->out_buf + mask_hdr_off + 1u, &ml16, 2u);
                         cur.emitted_push_mask = true;
-                        opened_mask = true;
                     } else {
                         ctx->out_len = mask_hdr_off;
                     }
                 }
             }
         }
+
+        if (!is_clip_or_mask_root &&
+            !open_filter(ctx, &cur, grads, defs, tag_start, tag_len, attrs, attr_count, vb_w, vb_h)) return false;
 
         /* 初期非表示でも IR_STYLE_MASK_VISIBILITY で制御するため子の色/透明度は保持する */
         float saved_opacity = cur.opacity;
@@ -6148,8 +6784,8 @@ static bool compile_xml_fragment(
                     }
                     if (!cycle && active_use_count < SVG_MAX_USE_DEPTH) {
                         active_use_ids[active_use_count] = target->id;
-                        cur.emitted_begin_node = false;
                         stack[sp + 1] = cur;
+                        clear_emitted(&stack[sp + 1]);
                         float sub_vb_w = *io_vb_w;
                         float sub_vb_h = *io_vb_h;
                         float sub_vb_diag = *io_vb_diag;
@@ -6164,19 +6800,9 @@ static bool compile_xml_fragment(
                     }
                 }
             }
-            if (opened_mask) {
-                if (!emit_u8(ctx, IR_OP_POP_MASK)) return false;
-            }
-            if (opened_clip) {
-                if (!emit_u8(ctx, IR_OP_POP_CLIP)) return false;
-            }
-            if (opened_dynamic_node) {
-                if (!emit_u8(ctx, IR_OP_END_NODE)) return false;
-            }
+            if (!close_element(ctx, &cur)) return false;
             if (!self_closing && sp + 1 < IR_MAX_PATH_DEPTH) {
-                cur.emitted_begin_node = false;
-                cur.emitted_push_clip = false;
-                cur.emitted_push_mask = false;
+                clear_emitted(&cur);
                 cur.in_use_body = true;
                 stack[++sp] = cur;
             }
@@ -6213,9 +6839,7 @@ static bool compile_xml_fragment(
                 cur.use_h = 0.0f;
             }
             if (self_closing) {
-                if (opened_mask && !emit_u8(ctx, IR_OP_POP_MASK)) return false;
-                if (opened_clip && !emit_u8(ctx, IR_OP_POP_CLIP)) return false;
-                if (opened_dynamic_node && !emit_u8(ctx, IR_OP_END_NODE)) return false;
+                if (!close_element(ctx, &cur)) return false;
             } else if (sp + 1 < IR_MAX_PATH_DEPTH) {
                 stack[++sp] = cur;
             }
@@ -6226,9 +6850,7 @@ static bool compile_xml_fragment(
             begin_text(ctx, &cur, defs, STREQ_CI_LIT(tag_start, tag_len, "text"), attrs, attr_count, vb_w, vb_h, p, end);
 
             if (self_closing) {
-                if (opened_mask && !emit_u8(ctx, IR_OP_POP_MASK)) return false;
-                if (opened_clip && !emit_u8(ctx, IR_OP_POP_CLIP)) return false;
-                if (opened_dynamic_node && !emit_u8(ctx, IR_OP_END_NODE)) return false;
+                if (!close_element(ctx, &cur)) return false;
             } else if (sp + 1 < IR_MAX_PATH_DEPTH) {
                 stack[++sp] = cur;
             }
@@ -6374,40 +6996,20 @@ static bool compile_xml_fragment(
 
         cur.opacity = saved_opacity;
         if (is_shape) {
-            if (opened_mask) {
-                if (!emit_u8(ctx, IR_OP_POP_MASK)) return false;
-            }
-            if (opened_clip) {
-                if (!emit_u8(ctx, IR_OP_POP_CLIP)) return false;
-            }
-            if (opened_dynamic_node) {
-                if (!emit_u8(ctx, IR_OP_END_NODE)) return false;
-            }
+            if (!close_element(ctx, &cur)) return false;
             if (!self_closing && sp + 1 < IR_MAX_PATH_DEPTH) {
-                cur.emitted_begin_node = false;
-                cur.emitted_push_clip = false;
-                cur.emitted_push_mask = false;
+                clear_emitted(&cur);
                 stack[++sp] = cur;
             }
         } else if (!self_closing && sp + 1 < IR_MAX_PATH_DEPTH) {
             stack[++sp] = cur;
         } else if (self_closing) {
-            if (opened_mask && !emit_u8(ctx, IR_OP_POP_MASK)) return false;
-                if (opened_clip && !emit_u8(ctx, IR_OP_POP_CLIP)) return false;
-            if (opened_dynamic_node && !emit_u8(ctx, IR_OP_END_NODE)) return false;
+            if (!close_element(ctx, &cur)) return false;
         }
     }
 
     while (sp > base_sp) {
-        if (stack[sp].emitted_push_mask) {
-            if (!emit_u8(ctx, IR_OP_POP_MASK)) return false;
-        }
-        if (stack[sp].emitted_push_clip) {
-            if (!emit_u8(ctx, IR_OP_POP_CLIP)) return false;
-        }
-        if (stack[sp].emitted_begin_node) {
-            if (!emit_u8(ctx, IR_OP_END_NODE)) return false;
-        }
+        if (!close_element(ctx, &stack[sp])) return false;
         sp--;
     }
     return true;
@@ -6423,6 +7025,9 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
     ctx->next_node_id = 1;
     ctx->id_count = 0;
     ctx->glyph_cache_count = 0;
+    ctx->filter_count = 0u;
+    ctx->effect_count = 0u;
+    ctx->fx.anim_key = NULL;
     ctx->last_error = SVG_OK;
     ctx->arc_fixed_segs = false;
     ctx->vb_x = 0.0f;

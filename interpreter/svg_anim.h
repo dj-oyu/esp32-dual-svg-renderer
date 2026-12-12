@@ -50,7 +50,8 @@ typedef enum {
     SVG_ANIM_PATH_Y2,
     SVG_ANIM_PATH_RX,
     SVG_ANIM_PATH_RY,
-    SVG_ANIM_PATH_DASHOFFSET
+    SVG_ANIM_PATH_DASHOFFSET,
+    SVG_ANIM_FILTER_PARAM     /* <filter> の部品の値。filter_key 番を置き換える */
 } svg_anim_prop_t;
 
 #define SVG_ANIM_GEOM_ATTRS 6u
@@ -113,6 +114,7 @@ typedef struct {
     float    base_dash_offset;
     float    dash_scale;                         /* stroke-dashoffset の単位 -> パス座標系 */
     bool     has_dash;
+    bool     is_filter;                          /* <filter> の値だけを動かすノード */
     /* 差分送出用キャッシュ */
     bool                    has_emitted_xform;
     bool                    has_emitted_style;
@@ -142,6 +144,7 @@ typedef struct {
     float                dur_ms;
     uint8_t              key_count;
     uint8_t              val_arity;
+    uint8_t              filter_key;
     float                key_times[SVG_ANIM_MAX_KEYS];
     float                splines[SVG_ANIM_MAX_KEYS - 1u][4];
     float                vals[SVG_ANIM_MAX_KEYS][4];
