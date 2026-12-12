@@ -147,8 +147,9 @@ typedef struct {
     uint8_t           clip_depth;
     uint16_t          clip_edge_used;
 
-    /* Issue #21: linearGradient 256-entry RGBA8888 LUT (未使用時 0 オーバーヘッド) */
+    /* Issue #21/#55: 256-entry RGBA8888 & pre-packed RGB565 LUT (未使用時 0 オーバーヘッド) */
     uint32_t          grad_lut[256];
+    uint16_t          grad_lut565[256];
 
     /* 任意図形マスク (<mask>) 用ゼロヒープ・ストリップバッファ (未使用時 0 オーバーヘッド) */
     uint16_t          mask_scratch_fb[SVG_RENDER_MASK_STRIP_H * SVG_RENDER_MAX_WIDTH];

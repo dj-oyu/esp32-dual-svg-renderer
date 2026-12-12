@@ -360,6 +360,9 @@ typedef struct {
     bool            is_radial;
     uint8_t         spread;
     bool            degenerate;
+    bool            all_opaque;
+    bool            is_vertical;
+    bool            is_concentric;
     float           x0, y0;
     float           dx_norm, dy_norm;
     /* radial: スクリーン座標 -> 単位円空間 (u, v) 変換行列 + 焦点 (fu, fv) */
@@ -368,6 +371,7 @@ typedef struct {
     float           neg_c;
     float           inv_neg_c;
     const uint32_t *lut;
+    const uint16_t *lut565;
 } screen_grad_t;
 
 static void build_screen_grad(
@@ -376,6 +380,7 @@ static void build_screen_grad(
     const ir_matrix2d_t *m,
     const viewport_xform_t *vp,
     uint8_t opacity_u8,
+    bool swap,
     screen_grad_t *out
 ) {
     memset(out, 0, sizeof(*out));
@@ -431,9 +436,14 @@ static void build_screen_grad(
             out->fv = fv;
             out->neg_c = 1.0f - f2;
             out->inv_neg_c = 1.0f / out->neg_c;
+            out->is_concentric = (fabsf(fu) < 1e-6f && fabsf(fv) < 1e-6f);
         }
     }
+    if (!fg->is_radial && !out->degenerate && fabsf(out->dx_norm) < 1e-6f) {
+        out->is_vertical = true;
+    }
 
+    bool all_opaque = (opacity_u8 == 255u);
     uint8_t n = fg->stop_count;
     for (uint32_t i = 0; i < 256u; ++i) {
         float t = (float)i * (1.0f / 255.0f);
@@ -463,8 +473,15 @@ static void build_screen_grad(
             rgba = (rgba & 0xFFFFFF00u) | ga;
         }
         ctx->grad_lut[i] = rgba;
+        uint16_t c565 = (uint16_t)((((rgba >> 24) & 0xF8u) << 8) |
+                                   (((rgba >> 16) & 0xFCu) << 3) |
+                                   (((rgba >> 8)  & 0xFFu) >> 3));
+        ctx->grad_lut565[i] = swap ? (uint16_t)((c565 >> 8) | (c565 << 8)) : c565;
+        if ((rgba & 0xFFu) != 255u) all_opaque = false;
     }
+    out->all_opaque = all_opaque;
     out->lut = ctx->grad_lut;
+    out->lut565 = ctx->grad_lut565;
 }
 
 static inline uint16_t pack_rgba_to_rgb565(uint32_t rgba, bool swap) {
@@ -486,6 +503,56 @@ static inline float apply_grad_spread(float t, uint8_t spread) {
     return t;
 }
 
+static inline uint32_t grad_lut_idx_q24(int64_t t_q, uint8_t spread) {
+    const int64_t one_q = (int64_t)1 << 24;
+    int32_t tc;
+    if (spread == IR_GRAD_SPREAD_REPEAT) {
+        tc = (int32_t)(t_q & (one_q - 1));
+    } else if (spread == IR_GRAD_SPREAD_REFLECT) {
+        int32_t m = (int32_t)(t_q & ((one_q << 1) - 1));
+        tc = (m > (int32_t)one_q) ? ((int32_t)(one_q << 1) - m) : m;
+    } else {
+        tc = (t_q <= 0) ? 0 : ((t_q >= one_q) ? (int32_t)one_q : (int32_t)t_q);
+    }
+    return (uint32_t)(((int64_t)tc * 255 + (one_q >> 1)) >> 24);
+}
+
+static inline float eval_radial_t(const screen_grad_t *sg, float u, float v) {
+    if (sg->is_concentric) {
+        float a = u * u + v * v;
+        if (sg->spread == IR_GRAD_SPREAD_PAD && a >= 1.0f) return 1.0f;
+        return sqrtf(a);
+    }
+    float du = u - sg->fu;
+    float dv = v - sg->fv;
+    float a = du * du + dv * dv;
+    float b = sg->fu * du + sg->fv * dv;
+    float disc = b * b + a * sg->neg_c;
+    if (disc < 0.0f) disc = 0.0f;
+    return (b + sqrtf(disc)) * sg->inv_neg_c;
+}
+
+static inline void write_grad_idx_pixel(
+    uint16_t *row,
+    int32_t x,
+    uint32_t idx,
+    uint8_t cov8,
+    const screen_grad_t *sg,
+    bool swap,
+    const uint8_t *mm
+) {
+    uint32_t rgba = sg->lut[idx];
+    uint32_t sa = rgba & 0xFFu;
+    uint32_t eff = (cov8 == 255u) ? sa : div255_exact(sa * (uint32_t)cov8 + 127u);
+    if (mm) eff = div255_exact(eff * (uint32_t)mm[x] + 127u);
+    uint8_t eff_a = (uint8_t)eff;
+    if (eff_a == 255u) {
+        row[x] = sg->lut565[idx];
+    } else if (eff_a > 0u) {
+        row[x] = blend_pixel(row[x], (rgba & 0xFFFFFF00u) | (uint32_t)eff_a, swap);
+    }
+}
+
 static void fill_grad_span(
     uint16_t *row,
     int32_t x0,
@@ -499,56 +566,132 @@ static void fill_grad_span(
 ) {
     if (x0 > x1 || cov8 == 0u) return;
     if (!sg->is_radial) {
-        float t = sg->degenerate ? 1.0f :
-                  (((float)x0 + 0.5f - sg->x0) * sg->dx_norm +
-                   ((float)y  + 0.5f - sg->y0) * sg->dy_norm);
-        float dt = sg->degenerate ? 0.0f : sg->dx_norm;
+        /* Issue #55: 垂直 linearGradient (dx_norm == 0) は 1行 = 1定数色 */
+        if (sg->is_vertical || sg->degenerate) {
+            float t = sg->degenerate ? 1.0f : (((float)y + 0.5f - sg->y0) * sg->dy_norm);
+            float tc = apply_grad_spread(t, sg->spread);
+            uint32_t idx = (uint32_t)(tc * 255.0f + 0.5f);
+            uint32_t rgba = sg->lut[idx];
+            uint32_t sa = rgba & 0xFFu;
+            uint32_t eff = (cov8 == 255u) ? sa : div255_exact(sa * (uint32_t)cov8 + 127u);
+            if (eff == 0u) return;
+            uint16_t c565 = sg->lut565[idx];
+            if (!mm && eff == 255u) {
+                if (!cm) {
+                    svg_pie_fill_u16(row + x0, (size_t)(x1 - x0 + 1), c565);
+                } else {
+                    int32_t cx = x0;
+                    while (cx <= x1) {
+                        while (cx <= x1 && !cm[cx]) cx++;
+                        int32_t cs = cx;
+                        while (cx <= x1 && cm[cx]) cx++;
+                        if (cx > cs) svg_pie_fill_u16(row + cs, (size_t)(cx - cs), c565);
+                    }
+                }
+                return;
+            }
+            uint32_t rgb_only = rgba & 0xFFFFFF00u;
+            for (int32_t x = x0; x <= x1; ++x) {
+                if (cm && !cm[x]) continue;
+                uint32_t px_eff = mm ? div255_exact(eff * (uint32_t)mm[x] + 127u) : eff;
+                uint8_t eff_a = (uint8_t)px_eff;
+                if (eff_a == 255u) row[x] = c565;
+                else if (eff_a > 0u) row[x] = blend_pixel(row[x], rgb_only | (uint32_t)eff_a, swap);
+            }
+            return;
+        }
+
+        /* Issue #55: 不透明 linearGradient は固定小数点ステップ + RGB565 LUT 直接参照 */
+        if (sg->all_opaque && cov8 == 255u && !mm) {
+            float t_start = ((float)x0 + 0.5f - sg->x0) * sg->dx_norm +
+                            ((float)y  + 0.5f - sg->y0) * sg->dy_norm;
+            int64_t t_q = (int64_t)llroundf(t_start * 16777216.0f);
+            int64_t dt_q = (int64_t)llroundf(sg->dx_norm * 16777216.0f);
+            const uint16_t *lut565 = sg->lut565;
+            uint8_t spread = sg->spread;
+            if (!cm) {
+                for (int32_t x = x0; x <= x1; ++x, t_q += dt_q) {
+                    row[x] = lut565[grad_lut_idx_q24(t_q, spread)];
+                }
+            } else {
+                for (int32_t x = x0; x <= x1; ++x, t_q += dt_q) {
+                    if (cm[x]) row[x] = lut565[grad_lut_idx_q24(t_q, spread)];
+                }
+            }
+            return;
+        }
+
+        float t = ((float)x0 + 0.5f - sg->x0) * sg->dx_norm +
+                  ((float)y  + 0.5f - sg->y0) * sg->dy_norm;
+        float dt = sg->dx_norm;
         for (int32_t x = x0; x <= x1; ++x, t += dt) {
             if (cm && !cm[x]) continue;
             float tc = apply_grad_spread(t, sg->spread);
-            uint32_t rgba = sg->lut[(uint32_t)(tc * 255.0f + 0.5f)];
-            uint32_t sa = rgba & 0xFFu;
-            uint32_t eff = (cov8 == 255u) ? sa : div255_exact(sa * (uint32_t)cov8 + 127u);
-            if (mm) eff = div255_exact(eff * (uint32_t)mm[x] + 127u);
-            uint8_t eff_a = (uint8_t)eff;
-            if (eff_a == 255u) {
-                row[x] = pack_rgba_to_rgb565(rgba, swap);
-            } else if (eff_a > 0u) {
-                row[x] = blend_pixel(row[x], (rgba & 0xFFFFFF00u) | (uint32_t)eff_a, swap);
-            }
+            uint32_t idx = (uint32_t)(tc * 255.0f + 0.5f);
+            write_grad_idx_pixel(row, x, idx, cov8, sg, swap, mm);
         }
     } else {
+        if (sg->degenerate) {
+            uint32_t idx = 255u;
+            for (int32_t x = x0; x <= x1; ++x) {
+                if (cm && !cm[x]) continue;
+                write_grad_idx_pixel(row, x, idx, cov8, sg, swap, mm);
+            }
+            return;
+        }
         float px = (float)x0 + 0.5f - sg->x0;
         float py = (float)y  + 0.5f - sg->y0;
         float u = sg->im00 * px + sg->im01 * py;
         float v = sg->im10 * px + sg->im11 * py;
         float du_step = sg->im00;
         float dv_step = sg->im10;
-        for (int32_t x = x0; x <= x1; ++x, u += du_step, v += dv_step) {
-            if (cm && !cm[x]) continue;
-            float t;
-            if (sg->degenerate) {
-                t = 1.0f;
-            } else {
-                float du = u - sg->fu;
-                float dv = v - sg->fv;
-                float a = du * du + dv * dv;
-                float b = sg->fu * du + sg->fv * dv;
-                float disc = b * b + a * sg->neg_c;
-                if (disc < 0.0f) disc = 0.0f;
-                t = (b + sqrtf(disc)) * sg->inv_neg_c;
+        /* Issue #55: radialGradient は 8px 区間線形補間 + 中心近傍のみ厳密 sqrtf */
+        for (int32_t x = x0; x <= x1; ) {
+            int32_t seg_end = x + 7;
+            if (seg_end > x1) seg_end = x1;
+            int32_t seg_len = seg_end - x;
+            if (seg_len >= 3) {
+                float u_end = u + du_step * (float)seg_len;
+                float v_end = v + dv_step * (float)seg_len;
+                float t0 = eval_radial_t(sg, u, v);
+                float t1 = eval_radial_t(sg, u_end, v_end);
+                bool can_interp = false;
+                if (sg->spread == IR_GRAD_SPREAD_PAD && t0 >= 1.0f && t1 >= 1.0f) {
+                    can_interp = true;
+                } else if (t0 > 0.15f && t1 > 0.15f && fabsf(t1 - t0) < 0.25f) {
+                    if (sg->spread == IR_GRAD_SPREAD_PAD || floorf(t0) == floorf(t1)) {
+                        can_interp = true;
+                    }
+                }
+                if (can_interp) {
+                    int64_t t_q = (int64_t)llroundf(t0 * 16777216.0f);
+                    int64_t dt_q = (int64_t)llroundf(((t1 - t0) / (float)seg_len) * 16777216.0f);
+                    if (sg->all_opaque && cov8 == 255u && !mm) {
+                        const uint16_t *lut565 = sg->lut565;
+                        uint8_t spread = sg->spread;
+                        for (int32_t sx = x; sx <= seg_end; ++sx, t_q += dt_q) {
+                            if (!cm || cm[sx]) row[sx] = lut565[grad_lut_idx_q24(t_q, spread)];
+                        }
+                    } else {
+                        for (int32_t sx = x; sx <= seg_end; ++sx, t_q += dt_q) {
+                            if (cm && !cm[sx]) continue;
+                            write_grad_idx_pixel(row, sx, grad_lut_idx_q24(t_q, sg->spread), cov8, sg, swap, mm);
+                        }
+                    }
+                    u = u_end + du_step;
+                    v = v_end + dv_step;
+                    x = seg_end + 1;
+                    continue;
+                }
             }
-            float tc = apply_grad_spread(t, sg->spread);
-            uint32_t rgba = sg->lut[(uint32_t)(tc * 255.0f + 0.5f)];
-            uint32_t sa = rgba & 0xFFu;
-            uint32_t eff = (cov8 == 255u) ? sa : div255_exact(sa * (uint32_t)cov8 + 127u);
-            if (mm) eff = div255_exact(eff * (uint32_t)mm[x] + 127u);
-            uint8_t eff_a = (uint8_t)eff;
-            if (eff_a == 255u) {
-                row[x] = pack_rgba_to_rgb565(rgba, swap);
-            } else if (eff_a > 0u) {
-                row[x] = blend_pixel(row[x], (rgba & 0xFFFFFF00u) | (uint32_t)eff_a, swap);
+            for (int32_t sx = x; sx <= seg_end; ++sx, u += du_step, v += dv_step) {
+                if (cm && !cm[sx]) continue;
+                float t = eval_radial_t(sg, u, v);
+                float tc = apply_grad_spread(t, sg->spread);
+                uint32_t idx = (uint32_t)(tc * 255.0f + 0.5f);
+                write_grad_idx_pixel(row, sx, idx, cov8, sg, swap, mm);
             }
+            x = seg_end + 1;
         }
     }
 }
@@ -2471,7 +2614,7 @@ static bool render_ir_rect_core(
 
                 if (use_grad) {
                     screen_grad_t sg;
-                    build_screen_grad(ctx, &fill_grad, active_xform, &vp, (uint8_t)eff_op, &sg);
+                    build_screen_grad(ctx, &fill_grad, active_xform, &vp, (uint8_t)eff_op, rt.swap, &sg);
                     rasterize_fill(&pb, &rt, eff_fill, fill_rule, &sg);
                 } else {
                     rasterize_fill(&pb, &rt, eff_fill, fill_rule, NULL);
