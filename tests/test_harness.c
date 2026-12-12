@@ -2967,6 +2967,68 @@ static void test_issue_50_use_symbol_viewbox(void) {
     printf("[PASS] 28. Issue #50 (<use> with <symbol> viewBox & width/height xMidYMid meet) verified.\n");
 }
 
+
+/* =========================================================================
+ * Test 29: Issue #51 (<marker> 矢印: marker-start/mid/end, orient=auto/auto-start-reverse)
+ * ========================================================================= */
+static void test_issue_51_svg_marker(void) {
+    static uint8_t ir[16384];
+    static uint16_t fb[400 * 240];
+
+    /* 1. Issue #51 代表例: marker-end="url(#m)" orient="auto" markerUnits="strokeWidth" */
+    {
+        const char *svg =
+            "<svg viewBox='0 0 400 240'>"
+            "<defs>"
+            "  <marker id='m' markerWidth='6' markerHeight='6' refX='5' refY='3' orient='auto'>"
+            "    <path d='M0 0 L6 3 L0 6 Z' fill='#00FF00'/>"
+            "  </marker>"
+            "</defs>"
+            "<path d='M40 120 H300' stroke='#FFCC33' stroke-width='10' fill='none' marker-end='url(#m)'/>"
+            "</svg>";
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir, sizeof(ir));
+        assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+        svg_renderer_init(&g_rend, fb, 400, 240);
+        g_forbid_heap = true;
+        assert(svg_renderer_render_ir(&g_rend, ir, ic.out_len, 0x0000u));
+        g_forbid_heap = false;
+
+        /* 先端 (300 + 1*10 = 310, 120) 手前 (304, 120) が緑、根元 (260, 100) 付近も緑 */
+        assert(fb[120u * 400u + 305u] == 0x07E0u);
+        assert(fb[102u * 400u + 260u] == 0x07E0u);
+        assert(fb[138u * 400u + 260u] == 0x07E0u);
+        /* 矢印先端より右 (315, 120) は黒 */
+        assert(fb[120u * 400u + 315u] == 0x0000u);
+    }
+
+    /* 2. auto-start-reverse: 上向き縦線 (200,180)->(200,60) の両端が逆向き矢印 */
+    {
+        const char *svg =
+            "<svg viewBox='0 0 400 240'>"
+            "<defs>"
+            "  <marker id='arr' viewBox='0 0 10 10' refX='5' refY='5' "
+            "          markerWidth='4' markerHeight='4' orient='auto-start-reverse'>"
+            "    <path d='M0 0 L10 5 L0 10 Z' fill='#FF0000'/>"
+            "  </marker>"
+            "</defs>"
+            "<line x1='200' y1='180' x2='200' y2='60' stroke='#FFFFFF' stroke-width='6' "
+            "      marker-start='url(#arr)' marker-end='url(#arr)'/>"
+            "</svg>";
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir, sizeof(ir));
+        assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+        svg_renderer_init(&g_rend, fb, 400, 240);
+        assert(svg_renderer_render_ir(&g_rend, ir, ic.out_len, 0x0000u));
+
+        /* 上端 (200, 60) より上 (200, 52) が赤、下端 (200, 180) より下 (200, 188) も赤 */
+        assert(fb[52u * 400u + 200u] == 0xF800u);
+        assert(fb[188u * 400u + 200u] == 0xF800u);
+    }
+
+    printf("[PASS] 29. Issue #51 (<marker> start/end, orient=auto/auto-start-reverse, viewBox & refX/refY) verified.\n");
+}
+
 int main(void) {
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
@@ -2997,6 +3059,7 @@ int main(void) {
     test_animated_mask_and_clip_path();
     test_issue_49_obbox_diagonal_linear_gradient();
     test_issue_50_use_symbol_viewbox();
+    test_issue_51_svg_marker();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }

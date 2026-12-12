@@ -3842,6 +3842,498 @@ static bool extract_url_ref_id(const char *v, size_t len, const char **out_id, s
     return true;
 }
 
+
+/* =========================================================================
+ * Issue #51: <marker> (marker-start / marker-mid / marker-end) 展開
+ * ========================================================================= */
+#define SVG_MAX_MARKER_MIDS 30u
+
+typedef struct {
+    float x, y;
+    float in_ang;
+    float out_ang;
+    bool  has_in;
+    bool  has_out;
+} svg_marker_vtx_t;
+
+typedef struct {
+    svg_marker_vtx_t start;
+    svg_marker_vtx_t end;
+    svg_marker_vtx_t mids[SVG_MAX_MARKER_MIDS];
+    uint16_t         mid_count;
+    uint16_t         vtx_count;
+} svg_marker_geom_t;
+
+static float marker_bisect_angle(float a_in, float a_out) {
+    float vx = cosf(a_in) + cosf(a_out);
+    float vy = sinf(a_in) + sinf(a_out);
+    if (vx * vx + vy * vy < 1e-10f) return a_in + (float)(M_PI * 0.5);
+    return atan2f(vy, vx);
+}
+
+static void marker_geom_add_seg(
+    svg_marker_geom_t *mg,
+    float x0, float y0, float x1, float y1,
+    float in_ang, float out_ang, bool has_dir
+) {
+    if (mg->vtx_count == 0u) {
+        mg->start.x = x0; mg->start.y = y0;
+        mg->start.has_in = false;
+        mg->start.has_out = has_dir;
+        mg->start.out_ang = in_ang;
+        mg->end.x = x1; mg->end.y = y1;
+        mg->end.has_in = has_dir;
+        mg->end.in_ang = out_ang;
+        mg->end.has_out = false;
+        mg->vtx_count = 2u;
+        return;
+    }
+    if (mg->mid_count < SVG_MAX_MARKER_MIDS) {
+        svg_marker_vtx_t mid = mg->end;
+        mid.has_out = has_dir;
+        mid.out_ang = in_ang;
+        mg->mids[mg->mid_count++] = mid;
+    }
+    mg->end.x = x1; mg->end.y = y1;
+    mg->end.has_in = has_dir;
+    mg->end.in_ang = out_ang;
+    mg->end.has_out = false;
+    mg->vtx_count++;
+}
+
+static void collect_path_marker_geom(const char *d, size_t d_len, svg_marker_geom_t *mg) {
+    memset(mg, 0, sizeof(*mg));
+    if (!d || d_len == 0u) return;
+    const char *p = d;
+    const char *end = d + d_len;
+    char cmd = 0, prev_cmd = 0;
+    float cx = 0.0f, cy = 0.0f, sx = 0.0f, sy = 0.0f;
+    float last_cp_x = 0.0f, last_cp_y = 0.0f;
+
+    while (p < end) {
+        skip_ws_comma(&p, end);
+        if (p >= end) break;
+        if (cc_is_alpha(*p)) cmd = *p++;
+        else if (cmd == 0) break;
+
+        switch (cmd) {
+            case 'M': case 'm': {
+                float x, y;
+                if (!parse_float_token(&p, end, &x) || !parse_float_token(&p, end, &y)) return;
+                if (cmd == 'm') { x += cx; y += cy; }
+                cx = sx = x; cy = sy = y;
+                if (mg->vtx_count == 0u) {
+                    mg->start.x = cx; mg->start.y = cy;
+                    mg->end.x = cx; mg->end.y = cy;
+                    mg->vtx_count = 1u;
+                }
+                prev_cmd = cmd;
+                cmd = (cmd == 'M') ? 'L' : 'l';
+                break;
+            }
+            case 'L': case 'l': case 'H': case 'h': case 'V': case 'v': {
+                float nx = cx, ny = cy;
+                if (cmd == 'H' || cmd == 'h') {
+                    float x; if (!parse_float_token(&p, end, &x)) return;
+                    nx = (cmd == 'h') ? (cx + x) : x;
+                } else if (cmd == 'V' || cmd == 'v') {
+                    float y; if (!parse_float_token(&p, end, &y)) return;
+                    ny = (cmd == 'v') ? (cy + y) : y;
+                } else {
+                    float x, y;
+                    if (!parse_float_token(&p, end, &x) || !parse_float_token(&p, end, &y)) return;
+                    if (cmd == 'l') { x += cx; y += cy; }
+                    nx = x; ny = y;
+                }
+                float dx = nx - cx, dy = ny - cy;
+                bool hd = (dx * dx + dy * dy > 1e-10f);
+                float ang = hd ? atan2f(dy, dx) : 0.0f;
+                marker_geom_add_seg(mg, cx, cy, nx, ny, ang, ang, hd);
+                cx = nx; cy = ny;
+                prev_cmd = cmd;
+                break;
+            }
+            case 'C': case 'c': case 'S': case 's': {
+                float x1, y1, x2, y2, x, y;
+                if (cmd == 'C' || cmd == 'c') {
+                    if (!parse_float_token(&p, end, &x1) || !parse_float_token(&p, end, &y1) ||
+                        !parse_float_token(&p, end, &x2) || !parse_float_token(&p, end, &y2) ||
+                        !parse_float_token(&p, end, &x)  || !parse_float_token(&p, end, &y)) return;
+                    if (cmd == 'c') { x1 += cx; y1 += cy; x2 += cx; y2 += cy; x += cx; y += cy; }
+                } else {
+                    if (!parse_float_token(&p, end, &x2) || !parse_float_token(&p, end, &y2) ||
+                        !parse_float_token(&p, end, &x)  || !parse_float_token(&p, end, &y)) return;
+                    x1 = cx; y1 = cy;
+                    if (prev_cmd == 'C' || prev_cmd == 'c' || prev_cmd == 'S' || prev_cmd == 's') {
+                        x1 = 2.0f * cx - last_cp_x;
+                        y1 = 2.0f * cy - last_cp_y;
+                    }
+                    if (cmd == 's') { x2 += cx; y2 += cy; x += cx; y += cy; }
+                }
+                float dx0 = x1 - cx, dy0 = y1 - cy;
+                if (dx0 * dx0 + dy0 * dy0 <= 1e-10f) { dx0 = x2 - cx; dy0 = y2 - cy; }
+                if (dx0 * dx0 + dy0 * dy0 <= 1e-10f) { dx0 = x - cx; dy0 = y - cy; }
+                float dx1 = x - x2, dy1 = y - y2;
+                if (dx1 * dx1 + dy1 * dy1 <= 1e-10f) { dx1 = x - x1; dy1 = y - y1; }
+                if (dx1 * dx1 + dy1 * dy1 <= 1e-10f) { dx1 = x - cx; dy1 = y - cy; }
+                bool hd = (dx0 * dx0 + dy0 * dy0 > 1e-10f) || (dx1 * dx1 + dy1 * dy1 > 1e-10f);
+                marker_geom_add_seg(mg, cx, cy, x, y, atan2f(dy0, dx0), atan2f(dy1, dx1), hd);
+                last_cp_x = x2; last_cp_y = y2;
+                cx = x; cy = y;
+                prev_cmd = cmd;
+                break;
+            }
+            case 'Q': case 'q': case 'T': case 't': {
+                float qx, qy, x, y;
+                if (cmd == 'Q' || cmd == 'q') {
+                    if (!parse_float_token(&p, end, &qx) || !parse_float_token(&p, end, &qy) ||
+                        !parse_float_token(&p, end, &x)  || !parse_float_token(&p, end, &y)) return;
+                    if (cmd == 'q') { qx += cx; qy += cy; x += cx; y += cy; }
+                } else {
+                    if (!parse_float_token(&p, end, &x) || !parse_float_token(&p, end, &y)) return;
+                    qx = cx; qy = cy;
+                    if (prev_cmd == 'Q' || prev_cmd == 'q' || prev_cmd == 'T' || prev_cmd == 't') {
+                        qx = 2.0f * cx - last_cp_x;
+                        qy = 2.0f * cy - last_cp_y;
+                    }
+                    if (cmd == 't') { x += cx; y += cy; }
+                }
+                float dx0 = qx - cx, dy0 = qy - cy;
+                if (dx0 * dx0 + dy0 * dy0 <= 1e-10f) { dx0 = x - cx; dy0 = y - cy; }
+                float dx1 = x - qx, dy1 = y - qy;
+                if (dx1 * dx1 + dy1 * dy1 <= 1e-10f) { dx1 = x - cx; dy1 = y - cy; }
+                bool hd = (dx0 * dx0 + dy0 * dy0 > 1e-10f);
+                marker_geom_add_seg(mg, cx, cy, x, y, atan2f(dy0, dx0), atan2f(dy1, dx1), hd);
+                last_cp_x = qx; last_cp_y = qy;
+                cx = x; cy = y;
+                prev_cmd = cmd;
+                break;
+            }
+            case 'A': case 'a': {
+                float rx, ry, rot, x, y;
+                int la = 0, sw = 0;
+                if (!parse_float_token(&p, end, &rx) || !parse_float_token(&p, end, &ry) ||
+                    !parse_float_token(&p, end, &rot) ||
+                    !parse_arc_flag(&p, end, &la) || !parse_arc_flag(&p, end, &sw) ||
+                    !parse_float_token(&p, end, &x) || !parse_float_token(&p, end, &y)) return;
+                if (cmd == 'a') { x += cx; y += cy; }
+                float dx = x - cx, dy = y - cy;
+                bool hd = (dx * dx + dy * dy > 1e-10f);
+                float ang = hd ? atan2f(dy, dx) : 0.0f;
+                marker_geom_add_seg(mg, cx, cy, x, y, ang, ang, hd);
+                cx = x; cy = y;
+                prev_cmd = cmd;
+                break;
+            }
+            case 'Z': case 'z': {
+                float dx = sx - cx, dy = sy - cy;
+                bool hd = (dx * dx + dy * dy > 1e-10f);
+                float ang = hd ? atan2f(dy, dx) : 0.0f;
+                marker_geom_add_seg(mg, cx, cy, sx, sy, ang, ang, hd);
+                cx = sx; cy = sy;
+                prev_cmd = cmd;
+                cmd = 0;
+                break;
+            }
+            default:
+                return;
+        }
+    }
+}
+
+static void collect_points_marker_geom(
+    const char *pts, size_t pts_len, bool is_polygon, svg_marker_geom_t *mg
+) {
+    memset(mg, 0, sizeof(*mg));
+    if (!pts || pts_len == 0u) return;
+    const char *p = pts;
+    const char *end = pts + pts_len;
+    float x0 = 0.0f, y0 = 0.0f, px = 0.0f, py = 0.0f;
+    bool first = true;
+    while (parse_float_token(&p, end, &px) && parse_float_token(&p, end, &py)) {
+        if (first) {
+            x0 = px; y0 = py;
+            mg->start.x = px; mg->start.y = py;
+            mg->end.x = px; mg->end.y = py;
+            mg->vtx_count = 1u;
+            first = false;
+        } else {
+            float dx = px - mg->end.x, dy = py - mg->end.y;
+            bool hd = (dx * dx + dy * dy > 1e-10f);
+            float ang = hd ? atan2f(dy, dx) : 0.0f;
+            marker_geom_add_seg(mg, mg->end.x, mg->end.y, px, py, ang, ang, hd);
+        }
+    }
+    if (is_polygon && mg->vtx_count >= 2u) {
+        float dx = x0 - mg->end.x, dy = y0 - mg->end.y;
+        bool hd = (dx * dx + dy * dy > 1e-10f);
+        float ang = hd ? atan2f(dy, dx) : 0.0f;
+        marker_geom_add_seg(mg, mg->end.x, mg->end.y, x0, y0, ang, ang, hd);
+    }
+}
+
+static bool find_attr_or_style_url(
+    const xml_attr_t *attrs, size_t attr_count, const char *prop_name,
+    const char **out_id, size_t *out_len
+) {
+    const xml_attr_t *a = find_attr(attrs, attr_count, prop_name);
+    const char *val = a ? a->val : NULL;
+    size_t vlen = a ? a->val_len : 0u;
+    if (!val) {
+        const xml_attr_t *st_attr = find_attr(attrs, attr_count, "style");
+        if (st_attr && st_attr->val_len > 0) {
+            const char *sp_p = st_attr->val;
+            const char *sp_e = st_attr->val + st_attr->val_len;
+            while (sp_p < sp_e) {
+                const char *semi = (const char *)memchr(sp_p, ';', (size_t)(sp_e - sp_p));
+                const char *seg_e = semi ? semi : sp_e;
+                const char *colon = (const char *)memchr(sp_p, ':', (size_t)(seg_e - sp_p));
+                if (colon) {
+                    const char *ks = sp_p, *ke = colon;
+                    while (ks < ke && isspace((unsigned char)*ks)) ks++;
+                    while (ke > ks && isspace((unsigned char)ke[-1])) ke--;
+                    if (streq_ci(ks, (size_t)(ke - ks), prop_name)) {
+                        val = colon + 1;
+                        vlen = (size_t)(seg_e - val);
+                        break;
+                    }
+                }
+                sp_p = semi ? (semi + 1) : sp_e;
+            }
+        }
+    }
+    return val && extract_url_ref_id(val, vlen, out_id, out_len);
+}
+
+static bool compile_xml_fragment(
+    svg_interpreter_ctx_t *ctx,
+    const svg_grad_table_t *grads,
+    const svg_def_table_t *defs,
+    const char *root_xml,
+    size_t root_xml_len,
+    const char *xml,
+    size_t xml_len,
+    svg_state_t *stack,
+    size_t base_sp,
+    float *io_vb_w,
+    float *io_vb_h,
+    float *io_vb_diag,
+    uint8_t use_depth,
+    const char **active_use_ids,
+    uint8_t active_use_count
+);
+
+static SVG_NOINLINE bool emit_marker_at_vertex(
+    svg_interpreter_ctx_t *ctx,
+    const svg_grad_table_t *grads,
+    const svg_def_table_t *defs,
+    const char *root_xml,
+    size_t root_xml_len,
+    const svg_state_t *parent_st,
+    svg_state_t *stack,
+    size_t base_sp,
+    const svg_def_elem_t *mk_def,
+    float px, float py, float path_ang_rad, bool is_start,
+    float vb_w, float vb_h, float vb_diag,
+    uint8_t use_depth, const char **active_use_ids, uint8_t active_use_count
+) {
+    if (!mk_def || !mk_def->elem_start || mk_def->elem_len < 8u) return true;
+    if (use_depth >= SVG_MAX_USE_DEPTH || base_sp + 1 >= IR_MAX_PATH_DEPTH) return true;
+
+    const char *p = mk_def->elem_start + 1;
+    const char *end = mk_def->elem_start + mk_def->elem_len;
+    while (p < end && !cc_is_tag_end(*p)) p++;
+    xml_attr_t mk_attrs[MAX_TAG_ATTRS];
+    bool sc = false;
+    size_t ac = parse_tag_attrs(&p, end, mk_attrs, &sc);
+
+    float mw = attr_length(mk_attrs, ac, "markerWidth", vb_w, 3.0f);
+    float mh = attr_length(mk_attrs, ac, "markerHeight", vb_h, 3.0f);
+    if (mw <= 0.0f || mh <= 0.0f) return true;
+
+    float ref_x = attr_length(mk_attrs, ac, "refX", mw, 0.0f);
+    float ref_y = attr_length(mk_attrs, ac, "refY", mh, 0.0f);
+
+    float unit_scale = parent_st->stroke_width;
+    const xml_attr_t *a_mu = find_attr(mk_attrs, ac, "markerUnits");
+    if (a_mu && STREQ_CI_LIT(a_mu->val, a_mu->val_len, "userSpaceOnUse")) {
+        unit_scale = 1.0f;
+    }
+    if (unit_scale <= 0.0f) return true;
+
+    float vx = 0.0f, vy = 0.0f, vw = mw, vh = mh;
+    const xml_attr_t *a_vb = find_attr(mk_attrs, ac, "viewBox");
+    if (a_vb) {
+        const char *vp = a_vb->val, *ve = a_vb->val + a_vb->val_len;
+        float tvx, tvy, tvw, tvh;
+        if (parse_float_token(&vp, ve, &tvx) && parse_float_token(&vp, ve, &tvy) &&
+            parse_float_token(&vp, ve, &tvw) && parse_float_token(&vp, ve, &tvh) &&
+            tvw > 0.0f && tvh > 0.0f) {
+            vx = tvx; vy = tvy; vw = tvw; vh = tvh;
+        }
+    }
+
+    float sx = mw / vw, sy = mh / vh;
+    const xml_attr_t *a_par = find_attr(mk_attrs, ac, "preserveAspectRatio");
+    float s_x = sx, s_y = sy;
+    if (!a_par || !STREQ_CI_LIT(a_par->val, a_par->val_len, "none")) {
+        float s = (sx < sy) ? sx : sy;
+        s_x = s; s_y = s;
+    }
+
+    float ang = 0.0f;
+    const xml_attr_t *a_or = find_attr(mk_attrs, ac, "orient");
+    if (a_or) {
+        if (STREQ_CI_LIT(a_or->val, a_or->val_len, "auto")) {
+            ang = path_ang_rad;
+        } else if (STREQ_CI_LIT(a_or->val, a_or->val_len, "auto-start-reverse")) {
+            ang = is_start ? (path_ang_rad + (float)M_PI) : path_ang_rad;
+        } else {
+            const char *op = a_or->val;
+            float deg = 0.0f;
+            if (parse_float_token(&op, a_or->val + a_or->val_len, &deg)) {
+                ang = deg * (float)(M_PI / 180.0);
+            }
+        }
+    }
+
+    float ca = cosf(ang), sa = sinf(ang);
+    float gs_x = unit_scale * s_x;
+    float gs_y = unit_scale * s_y;
+    fmat2d_t mk_m;
+    mk_m.a = ca * gs_x;
+    mk_m.b = sa * gs_x;
+    mk_m.c = -sa * gs_y;
+    mk_m.d = ca * gs_y;
+    mk_m.tx = px - (mk_m.a * ref_x + mk_m.c * ref_y);
+    mk_m.ty = py - (mk_m.b * ref_x + mk_m.d * ref_y);
+    (void)vx; (void)vy;
+
+    svg_state_t mst;
+    memset(&mst, 0, sizeof(mst));
+    mst.xform = fmat_mul(parent_st->xform, mk_m);
+    mst.fill_rgba = 0x000000FFu;
+    mst.has_fill = true;
+    mst.fill_grad_idx = -1;
+    mst.stroke_width = 1.0f;
+    mst.opacity = parent_st->opacity;
+    mst.fill_opacity = 1.0f;
+    mst.stroke_opacity = 1.0f;
+    mst.stroke_miterlimit = 4.0f;
+    mst.anim_node_idx = -1;
+    stack[base_sp + 1] = mst;
+
+    float sub_w = vw, sub_h = vh, sub_diag = sqrtf((vw * vw + vh * vh) * 0.5f);
+    if (sub_diag <= 0.0f) sub_diag = vb_diag;
+    return compile_xml_fragment(ctx, grads, defs, root_xml, root_xml_len,
+                                mk_def->elem_start, mk_def->elem_len,
+                                stack, base_sp + 1,
+                                &sub_w, &sub_h, &sub_diag,
+                                (uint8_t)(use_depth + 1u),
+                                active_use_ids, active_use_count);
+}
+
+static bool emit_shape_markers_geom(
+    svg_interpreter_ctx_t *ctx,
+    const svg_grad_table_t *grads,
+    const svg_def_table_t *defs,
+    const char *root_xml,
+    size_t root_xml_len,
+    const svg_state_t *st,
+    svg_state_t *stack,
+    size_t base_sp,
+    const xml_attr_t *attrs,
+    size_t attr_count,
+    const svg_marker_geom_t *mg,
+    float vb_w, float vb_h, float vb_diag,
+    uint8_t use_depth, const char **active_use_ids, uint8_t active_use_count
+) {
+    if (!mg || mg->vtx_count < 2u || st->clip_geom_only) return true;
+    const char *id_s = NULL, *id_m = NULL, *id_e = NULL;
+    size_t len_s = 0u, len_m = 0u, len_e = 0u;
+    bool has_s = find_attr_or_style_url(attrs, attr_count, "marker-start", &id_s, &len_s);
+    bool has_m = find_attr_or_style_url(attrs, attr_count, "marker-mid", &id_m, &len_m);
+    bool has_e = find_attr_or_style_url(attrs, attr_count, "marker-end", &id_e, &len_e);
+    if (!has_s && !has_m && !has_e) return true;
+
+    if (has_s) {
+        const svg_def_elem_t *def = find_def_elem(defs, id_s, len_s);
+        if (def && !emit_marker_at_vertex(ctx, grads, defs, root_xml, root_xml_len,
+                                         st, stack, base_sp, def,
+                                         mg->start.x, mg->start.y, mg->start.out_ang, true,
+                                         vb_w, vb_h, vb_diag, use_depth, active_use_ids, active_use_count)) {
+            return false;
+        }
+    }
+    if (has_m) {
+        const svg_def_elem_t *def = find_def_elem(defs, id_m, len_m);
+        if (def) {
+            for (uint16_t i = 0u; i < mg->mid_count; ++i) {
+                float ang = marker_bisect_angle(mg->mids[i].in_ang, mg->mids[i].out_ang);
+                if (!emit_marker_at_vertex(ctx, grads, defs, root_xml, root_xml_len,
+                                          st, stack, base_sp, def,
+                                          mg->mids[i].x, mg->mids[i].y, ang, false,
+                                          vb_w, vb_h, vb_diag, use_depth, active_use_ids, active_use_count)) {
+                    return false;
+                }
+            }
+        }
+    }
+    if (has_e) {
+        const svg_def_elem_t *def = find_def_elem(defs, id_e, len_e);
+        if (def && !emit_marker_at_vertex(ctx, grads, defs, root_xml, root_xml_len,
+                                         st, stack, base_sp, def,
+                                         mg->end.x, mg->end.y, mg->end.in_ang, false,
+                                         vb_w, vb_h, vb_diag, use_depth, active_use_ids, active_use_count)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static SVG_NOINLINE bool emit_markers_for_line(
+    svg_interpreter_ctx_t *ctx, const svg_grad_table_t *grads, const svg_def_table_t *defs,
+    const char *root_xml, size_t root_xml_len, const svg_state_t *st, svg_state_t *stack, size_t base_sp,
+    const xml_attr_t *attrs, size_t attr_count, float x1, float y1, float x2, float y2,
+    float vb_w, float vb_h, float vb_diag, uint8_t use_depth, const char **active_use_ids, uint8_t active_use_count
+) {
+    svg_marker_geom_t mg;
+    memset(&mg, 0, sizeof(mg));
+    float dx = x2 - x1, dy = y2 - y1;
+    bool hd = (dx * dx + dy * dy > 1e-10f);
+    float ang = hd ? atan2f(dy, dx) : 0.0f;
+    marker_geom_add_seg(&mg, x1, y1, x2, y2, ang, ang, hd);
+    return emit_shape_markers_geom(ctx, grads, defs, root_xml, root_xml_len, st, stack, base_sp,
+                                   attrs, attr_count, &mg, vb_w, vb_h, vb_diag,
+                                   use_depth, active_use_ids, active_use_count);
+}
+
+static SVG_NOINLINE bool emit_markers_for_points(
+    svg_interpreter_ctx_t *ctx, const svg_grad_table_t *grads, const svg_def_table_t *defs,
+    const char *root_xml, size_t root_xml_len, const svg_state_t *st, svg_state_t *stack, size_t base_sp,
+    const xml_attr_t *attrs, size_t attr_count, const char *pts, size_t pts_len, bool is_poly,
+    float vb_w, float vb_h, float vb_diag, uint8_t use_depth, const char **active_use_ids, uint8_t active_use_count
+) {
+    svg_marker_geom_t mg;
+    collect_points_marker_geom(pts, pts_len, is_poly, &mg);
+    return emit_shape_markers_geom(ctx, grads, defs, root_xml, root_xml_len, st, stack, base_sp,
+                                   attrs, attr_count, &mg, vb_w, vb_h, vb_diag,
+                                   use_depth, active_use_ids, active_use_count);
+}
+
+static SVG_NOINLINE bool emit_markers_for_path(
+    svg_interpreter_ctx_t *ctx, const svg_grad_table_t *grads, const svg_def_table_t *defs,
+    const char *root_xml, size_t root_xml_len, const svg_state_t *st, svg_state_t *stack, size_t base_sp,
+    const xml_attr_t *attrs, size_t attr_count, const char *d, size_t d_len,
+    float vb_w, float vb_h, float vb_diag, uint8_t use_depth, const char **active_use_ids, uint8_t active_use_count
+) {
+    svg_marker_geom_t mg;
+    collect_path_marker_geom(d, d_len, &mg);
+    return emit_shape_markers_geom(ctx, grads, defs, root_xml, root_xml_len, st, stack, base_sp,
+                                   attrs, attr_count, &mg, vb_w, vb_h, vb_diag,
+                                   use_depth, active_use_ids, active_use_count);
+}
+
 static bool compile_xml_fragment(
     svg_interpreter_ctx_t *ctx,
     const svg_grad_table_t *grads,
@@ -3928,6 +4420,7 @@ static bool compile_xml_fragment(
 
         if (is_non_rendering_container(tag_start, tag_len) &&
             !(was_use_root && STREQ_CI_LIT(tag_start, tag_len, "symbol")) &&
+            !(was_use_root && STREQ_CI_LIT(tag_start, tag_len, "marker")) &&
             !(cur.clip_geom_only && STREQ_CI_LIT(tag_start, tag_len, "clipPath")) &&
             !(cur.in_mask_def && STREQ_CI_LIT(tag_start, tag_len, "mask"))) {
             cur.skip_render = true;
@@ -4353,6 +4846,7 @@ static bool compile_xml_fragment(
         }
 
         if (STREQ_CI_LIT(tag_start, tag_len, "g") ||
+            (was_use_root && STREQ_CI_LIT(tag_start, tag_len, "marker")) ||
             (was_use_root && STREQ_CI_LIT(tag_start, tag_len, "symbol"))) {
             if (was_use_root && STREQ_CI_LIT(tag_start, tag_len, "symbol")) {
                 const xml_attr_t *svb = find_attr(attrs, attr_count, "viewBox");
@@ -4526,6 +5020,10 @@ static bool compile_xml_fragment(
             size_t geom_start = ctx->out_len;
             if (!emit_move_to(ctx, m, x1, y1) || !emit_line_to(ctx, m, x2, y2)) return false;
             if (!cur.clip_geom_only && !finalize_shape_path(ctx, grads, &cur, stroke_scale, paint_start, geom_start)) return false;
+            if (!cur.clip_geom_only && sp + 1 < IR_MAX_PATH_DEPTH &&
+                !emit_markers_for_line(ctx, grads, defs, root_xml, root_xml_len, &cur, stack, sp,
+                                       attrs, attr_count, x1, y1, x2, y2,
+                                       vb_w, vb_h, vb_diag, use_depth, active_use_ids, active_use_count)) return false;
         } else if (!cur.hidden && (STREQ_CI_LIT(tag_start, tag_len, "polygon") || STREQ_CI_LIT(tag_start, tag_len, "polyline"))) {
             is_shape = true;
             bool close_it = STREQ_CI_LIT(tag_start, tag_len, "polygon");
@@ -4549,6 +5047,10 @@ static bool compile_xml_fragment(
                 if (!first) {
                     if (close_it && !emit_u8(ctx, IR_OP_CLOSE_PATH)) return false;
                     if (!cur.clip_geom_only && !finalize_shape_path(ctx, grads, &cur, stroke_scale, paint_start, geom_start)) return false;
+                    if (!cur.clip_geom_only && sp + 1 < IR_MAX_PATH_DEPTH &&
+                        !emit_markers_for_points(ctx, grads, defs, root_xml, root_xml_len, &cur, stack, sp,
+                                                 attrs, attr_count, pts->val, pts->val_len, close_it,
+                                                 vb_w, vb_h, vb_diag, use_depth, active_use_ids, active_use_count)) return false;
                 }
             }
         } else if (!cur.hidden && STREQ_CI_LIT(tag_start, tag_len, "path")) {
@@ -4560,6 +5062,10 @@ static bool compile_xml_fragment(
                 size_t geom_start = ctx->out_len;
                 if (!compile_path_d(ctx, m, d_attr->val, d_attr->val_len)) return false;
                 if (!cur.clip_geom_only && !finalize_shape_path(ctx, grads, &cur, stroke_scale, paint_start, geom_start)) return false;
+                if (!cur.clip_geom_only && sp + 1 < IR_MAX_PATH_DEPTH &&
+                    !emit_markers_for_path(ctx, grads, defs, root_xml, root_xml_len, &cur, stack, sp,
+                                           attrs, attr_count, d_attr->val, d_attr->val_len,
+                                           vb_w, vb_h, vb_diag, use_depth, active_use_ids, active_use_count)) return false;
             }
         }
 
