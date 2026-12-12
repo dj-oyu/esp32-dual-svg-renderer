@@ -312,7 +312,30 @@ static bool parse_float_token(const char **p, const char *end, float *out) {
     return true;
 }
 
-static bool parse_length_token(const char **p, const char *end, float ref_size, float *out) {
+#define SVG_DEFAULT_FONT_SIZE 16.0f
+
+/* 長さの単位を読み進めて px への倍率を返す。単位がなければ 1 (何も読まない) */
+static float take_length_unit(const char **p, const char *end, float em_size) {
+    static const struct { char name[4]; float px; } k_units[] = {
+        { "rem", 16.0f }, { "px", 1.0f }, { "pt", 4.0f / 3.0f }, { "pc", 16.0f },
+        { "mm", 96.0f / 25.4f }, { "cm", 96.0f / 2.54f }, { "in", 96.0f }
+    };
+    const char *s = *p;
+    size_t len = 0u;
+    while (s + len < end && cc_is_alpha(s[len])) len++;
+    if (len == 0u) return 1.0f;
+    float scale = 0.0f;
+    if (STREQ_CI_LIT(s, len, "em"))      scale = em_size;
+    else if (STREQ_CI_LIT(s, len, "ex")) scale = em_size * 0.5f;
+    for (size_t i = 0; scale == 0.0f && i < sizeof(k_units) / sizeof(k_units[0]); ++i) {
+        if (streq_ci(s, len, k_units[i].name)) scale = k_units[i].px;
+    }
+    if (scale == 0.0f) return 1.0f;
+    *p = s + len;
+    return scale;
+}
+
+static bool parse_length_em(const char **p, const char *end, float ref_size, float em_size, float *out) {
     float v = 0.0f;
     if (!parse_float_token(p, end, &v)) return false;
     if (*p < end && **p == '%') {
@@ -320,9 +343,15 @@ static bool parse_length_token(const char **p, const char *end, float ref_size, 
         if (ref_size > 0.0f) {
             v = v * 0.01f * ref_size;
         }
+    } else {
+        v *= take_length_unit(p, end, em_size);
     }
     *out = v;
     return true;
+}
+
+static bool parse_length_token(const char **p, const char *end, float ref_size, float *out) {
+    return parse_length_em(p, end, ref_size, SVG_DEFAULT_FONT_SIZE, out);
 }
 
 static bool parse_arc_flag(const char **p, const char *end, int *out) {
@@ -348,40 +377,156 @@ typedef struct {
     uint32_t    rgba;
 } named_color_t;
 
+/* CSS Color Module の名前付きの色 148 個すべて */
 static const named_color_t k_named_colors[] = {
-    { "black",         0x000000FFu },
-    { "white",         0xFFFFFFFFu },
-    { "red",           0xFF0000FFu },
-    { "green",         0x008000FFu },
-    { "lime",          0x00FF00FFu },
-    { "blue",          0x0000FFFFu },
-    { "yellow",        0xFFFF00FFu },
-    { "cyan",          0x00FFFFFFu },
-    { "aqua",          0x00FFFFFFu },
-    { "magenta",       0xFF00FFFFu },
-    { "fuchsia",       0xFF00FFFFu },
-    { "orange",        0xFFA500FFu },
-    { "purple",        0x800080FFu },
-    { "pink",          0xFFC0CBFFu },
-    { "gray",          0x808080FFu },
-    { "grey",          0x808080FFu },
-    { "silver",        0xC0C0C0FFu },
-    { "lightgray",     0xD3D3D3FFu },
-    { "darkgray",      0xA9A9A9FFu },
-    { "darkslategray", 0x2F4F4FFFu },
-    { "slategray",     0x708090FFu },
-    { "navy",          0x000080FFu },
-    { "teal",          0x008080FFu },
-    { "olive",         0x808000FFu },
-    { "maroon",        0x800000FFu },
-    { "gold",          0xFFD700FFu },
-    { "coral",         0xFF7F50FFu },
-    { "crimson",       0xDC143CFFu },
-    { "tomato",        0xFF6347FFu },
-    { "skyblue",       0x87CEEBFFu },
-    { "dodgerblue",    0x1E90FFFFu },
-    { "limegreen",     0x32CD32FFu },
-    { "indigo",        0x4B0082FFu }
+    { "aliceblue",            0xF0F8FFFFu },
+    { "antiquewhite",         0xFAEBD7FFu },
+    { "aqua",                 0x00FFFFFFu },
+    { "aquamarine",           0x7FFFD4FFu },
+    { "azure",                0xF0FFFFFFu },
+    { "beige",                0xF5F5DCFFu },
+    { "bisque",               0xFFE4C4FFu },
+    { "black",                0x000000FFu },
+    { "blanchedalmond",       0xFFEBCDFFu },
+    { "blue",                 0x0000FFFFu },
+    { "blueviolet",           0x8A2BE2FFu },
+    { "brown",                0xA52A2AFFu },
+    { "burlywood",            0xDEB887FFu },
+    { "cadetblue",            0x5F9EA0FFu },
+    { "chartreuse",           0x7FFF00FFu },
+    { "chocolate",            0xD2691EFFu },
+    { "coral",                0xFF7F50FFu },
+    { "cornflowerblue",       0x6495EDFFu },
+    { "cornsilk",             0xFFF8DCFFu },
+    { "crimson",              0xDC143CFFu },
+    { "cyan",                 0x00FFFFFFu },
+    { "darkblue",             0x00008BFFu },
+    { "darkcyan",             0x008B8BFFu },
+    { "darkgoldenrod",        0xB8860BFFu },
+    { "darkgray",             0xA9A9A9FFu },
+    { "darkgreen",            0x006400FFu },
+    { "darkgrey",             0xA9A9A9FFu },
+    { "darkkhaki",            0xBDB76BFFu },
+    { "darkmagenta",          0x8B008BFFu },
+    { "darkolivegreen",       0x556B2FFFu },
+    { "darkorange",           0xFF8C00FFu },
+    { "darkorchid",           0x9932CCFFu },
+    { "darkred",              0x8B0000FFu },
+    { "darksalmon",           0xE9967AFFu },
+    { "darkseagreen",         0x8FBC8FFFu },
+    { "darkslateblue",        0x483D8BFFu },
+    { "darkslategray",        0x2F4F4FFFu },
+    { "darkslategrey",        0x2F4F4FFFu },
+    { "darkturquoise",        0x00CED1FFu },
+    { "darkviolet",           0x9400D3FFu },
+    { "deeppink",             0xFF1493FFu },
+    { "deepskyblue",          0x00BFFFFFu },
+    { "dimgray",              0x696969FFu },
+    { "dimgrey",              0x696969FFu },
+    { "dodgerblue",           0x1E90FFFFu },
+    { "firebrick",            0xB22222FFu },
+    { "floralwhite",          0xFFFAF0FFu },
+    { "forestgreen",          0x228B22FFu },
+    { "fuchsia",              0xFF00FFFFu },
+    { "gainsboro",            0xDCDCDCFFu },
+    { "ghostwhite",           0xF8F8FFFFu },
+    { "gold",                 0xFFD700FFu },
+    { "goldenrod",            0xDAA520FFu },
+    { "gray",                 0x808080FFu },
+    { "green",                0x008000FFu },
+    { "greenyellow",          0xADFF2FFFu },
+    { "grey",                 0x808080FFu },
+    { "honeydew",             0xF0FFF0FFu },
+    { "hotpink",              0xFF69B4FFu },
+    { "indianred",            0xCD5C5CFFu },
+    { "indigo",               0x4B0082FFu },
+    { "ivory",                0xFFFFF0FFu },
+    { "khaki",                0xF0E68CFFu },
+    { "lavender",             0xE6E6FAFFu },
+    { "lavenderblush",        0xFFF0F5FFu },
+    { "lawngreen",            0x7CFC00FFu },
+    { "lemonchiffon",         0xFFFACDFFu },
+    { "lightblue",            0xADD8E6FFu },
+    { "lightcoral",           0xF08080FFu },
+    { "lightcyan",            0xE0FFFFFFu },
+    { "lightgoldenrodyellow", 0xFAFAD2FFu },
+    { "lightgray",            0xD3D3D3FFu },
+    { "lightgreen",           0x90EE90FFu },
+    { "lightgrey",            0xD3D3D3FFu },
+    { "lightpink",            0xFFB6C1FFu },
+    { "lightsalmon",          0xFFA07AFFu },
+    { "lightseagreen",        0x20B2AAFFu },
+    { "lightskyblue",         0x87CEFAFFu },
+    { "lightslategray",       0x778899FFu },
+    { "lightslategrey",       0x778899FFu },
+    { "lightsteelblue",       0xB0C4DEFFu },
+    { "lightyellow",          0xFFFFE0FFu },
+    { "lime",                 0x00FF00FFu },
+    { "limegreen",            0x32CD32FFu },
+    { "linen",                0xFAF0E6FFu },
+    { "magenta",              0xFF00FFFFu },
+    { "maroon",               0x800000FFu },
+    { "mediumaquamarine",     0x66CDAAFFu },
+    { "mediumblue",           0x0000CDFFu },
+    { "mediumorchid",         0xBA55D3FFu },
+    { "mediumpurple",         0x9370DBFFu },
+    { "mediumseagreen",       0x3CB371FFu },
+    { "mediumslateblue",      0x7B68EEFFu },
+    { "mediumspringgreen",    0x00FA9AFFu },
+    { "mediumturquoise",      0x48D1CCFFu },
+    { "mediumvioletred",      0xC71585FFu },
+    { "midnightblue",         0x191970FFu },
+    { "mintcream",            0xF5FFFAFFu },
+    { "mistyrose",            0xFFE4E1FFu },
+    { "moccasin",             0xFFE4B5FFu },
+    { "navajowhite",          0xFFDEADFFu },
+    { "navy",                 0x000080FFu },
+    { "oldlace",              0xFDF5E6FFu },
+    { "olive",                0x808000FFu },
+    { "olivedrab",            0x6B8E23FFu },
+    { "orange",               0xFFA500FFu },
+    { "orangered",            0xFF4500FFu },
+    { "orchid",               0xDA70D6FFu },
+    { "palegoldenrod",        0xEEE8AAFFu },
+    { "palegreen",            0x98FB98FFu },
+    { "paleturquoise",        0xAFEEEEFFu },
+    { "palevioletred",        0xDB7093FFu },
+    { "papayawhip",           0xFFEFD5FFu },
+    { "peachpuff",            0xFFDAB9FFu },
+    { "peru",                 0xCD853FFFu },
+    { "pink",                 0xFFC0CBFFu },
+    { "plum",                 0xDDA0DDFFu },
+    { "powderblue",           0xB0E0E6FFu },
+    { "purple",               0x800080FFu },
+    { "rebeccapurple",        0x663399FFu },
+    { "red",                  0xFF0000FFu },
+    { "rosybrown",            0xBC8F8FFFu },
+    { "royalblue",            0x4169E1FFu },
+    { "saddlebrown",          0x8B4513FFu },
+    { "salmon",               0xFA8072FFu },
+    { "sandybrown",           0xF4A460FFu },
+    { "seagreen",             0x2E8B57FFu },
+    { "seashell",             0xFFF5EEFFu },
+    { "sienna",               0xA0522DFFu },
+    { "silver",               0xC0C0C0FFu },
+    { "skyblue",              0x87CEEBFFu },
+    { "slateblue",            0x6A5ACDFFu },
+    { "slategray",            0x708090FFu },
+    { "slategrey",            0x708090FFu },
+    { "snow",                 0xFFFAFAFFu },
+    { "springgreen",          0x00FF7FFFu },
+    { "steelblue",            0x4682B4FFu },
+    { "tan",                  0xD2B48CFFu },
+    { "teal",                 0x008080FFu },
+    { "thistle",              0xD8BFD8FFu },
+    { "tomato",               0xFF6347FFu },
+    { "turquoise",            0x40E0D0FFu },
+    { "violet",               0xEE82EEFFu },
+    { "wheat",                0xF5DEB3FFu },
+    { "white",                0xFFFFFFFFu },
+    { "whitesmoke",           0xF5F5F5FFu },
+    { "yellow",               0xFFFF00FFu },
+    { "yellowgreen",          0x9ACD32FFu }
 };
 
 /* Issue #3: グラデーション定義テーブル (事前走査で収集し url(#id) を代表色へ解決)
@@ -641,7 +786,14 @@ static fmat2d_t parse_transform(const char *s, size_t len) {
         float v[6] = {0};
         int n = 0;
         const char *ap = p;
+        /* CSS の書き方 (px・deg・rad・turn) も受け取る */
         while (n < 6 && parse_float_token(&ap, arg_end, &v[n])) {
+            const char *us = ap;
+            while (ap < arg_end && cc_is_alpha(*ap)) ap++;
+            size_t ulen = (size_t)(ap - us);
+            if (STREQ_CI_LIT(us, ulen, "rad"))       v[n] *= (float)(180.0 / M_PI);
+            else if (STREQ_CI_LIT(us, ulen, "turn")) v[n] *= 360.0f;
+            else if (STREQ_CI_LIT(us, ulen, "grad")) v[n] *= 0.9f;
             n++;
         }
 
@@ -649,6 +801,14 @@ static fmat2d_t parse_transform(const char *s, size_t len) {
         if (streq_ci(fn_start, fn_len, "translate") && n >= 1) {
             t.tx = v[0];
             t.ty = (n >= 2) ? v[1] : 0.0f;
+        } else if (streq_ci(fn_start, fn_len, "translateX") && n >= 1) {
+            t.tx = v[0];
+        } else if (streq_ci(fn_start, fn_len, "translateY") && n >= 1) {
+            t.ty = v[0];
+        } else if (streq_ci(fn_start, fn_len, "scaleX") && n >= 1) {
+            t.a = v[0];
+        } else if (streq_ci(fn_start, fn_len, "scaleY") && n >= 1) {
+            t.d = v[0];
         } else if (streq_ci(fn_start, fn_len, "scale") && n >= 1) {
             t.a = v[0];
             t.d = (n >= 2) ? v[1] : v[0];
@@ -1034,10 +1194,213 @@ typedef struct {
     uint16_t    id_len;
 } svg_def_elem_t;
 
+#define SVG_MAX_STYLE_BLOCKS 4u
+
 typedef struct {
-    svg_def_elem_t items[SVG_MAX_DEF_ELEMENTS];
-    uint16_t       count;
+    const char *css;
+    uint32_t    len;
+} svg_css_block_t;
+
+typedef struct {
+    svg_def_elem_t  items[SVG_MAX_DEF_ELEMENTS];
+    uint16_t        count;
+    svg_css_block_t css[SVG_MAX_STYLE_BLOCKS]; /* <style> の中身 (入力 XML への参照) */
+    uint8_t         css_count;
 } svg_def_table_t;
+
+/* <style> の中身の終わり (</style の手前) を返す */
+static const char *scan_style_end(const char *p, const char *end) {
+    while (p < end) {
+        p = scan_char(p, end, '<');
+        if (end - p >= 7 && p[1] == '/' && STREQ_CI_LIT(p + 2, 5, "style")) return p;
+        if (p < end) p++;
+    }
+    return end;
+}
+
+/* =========================================================================
+ * <style> の CSS 規則。セレクタは * / 要素名 / .class / #id と、それらをつないだもの (rect.a.b) を
+ * カンマ区切りで受け取る。子孫 (空白) や疑似クラスを含むものは当てはめない
+ * ========================================================================= */
+typedef struct {
+    const char *tag;
+    size_t      tag_len;
+    const char *cls;
+    size_t      cls_len;
+    const char *id;
+    size_t      id_len;
+} css_subject_t;
+
+static bool css_has_class(const css_subject_t *su, const char *name, size_t len) {
+    const char *p = su->cls;
+    const char *end = su->cls ? su->cls + su->cls_len : NULL;
+    while (p < end) {
+        while (p < end && cc_is_ws(*p)) p++;
+        const char *s = p;
+        while (p < end && !cc_is_ws(*p)) p++;
+        if ((size_t)(p - s) == len && len > 0u && memcmp(s, name, len) == 0) return true;
+    }
+    return false;
+}
+
+/* 当てはまれば詳細度 (id=100, class=10, 要素=1) + 1、当てはまらなければ 0 */
+static int css_match(const char *s, const char *e, const css_subject_t *su) {
+    while (s < e && cc_is_ws(*s)) s++;
+    while (e > s && cc_is_ws(e[-1])) e--;
+    if (s >= e) return 0;
+    int spec = 1;
+    while (s < e) {
+        char kind = *s;
+        if (kind == '.' || kind == '#' || kind == '*') s++;
+        const char *n = s;
+        while (s < e && *s != '.' && *s != '#') {
+            if (cc_is_ws(*s) || *s == '>' || *s == '+' || *s == '~' || *s == ':' || *s == '[' || *s == '*') return 0;
+            s++;
+        }
+        size_t len = (size_t)(s - n);
+        if (kind == '.') {
+            if (!css_has_class(su, n, len)) return 0;
+            spec += 10;
+        } else if (kind == '#') {
+            if (len != su->id_len || len == 0u || memcmp(n, su->id, len) != 0) return 0;
+            spec += 100;
+        } else if (kind != '*') {
+            if (!streq_ci_n(n, len, su->tag, su->tag_len)) return 0;
+            spec += 1;
+        }
+    }
+    return spec;
+}
+
+static const char *css_skip_ws(const char *p, const char *end) {
+    for (;;) {
+        while (p < end && cc_is_ws(*p)) p++;
+        if (end - p >= 2 && p[0] == '/' && p[1] == '*') {
+            p += 2;
+            while (p < end && !(end - p >= 2 && p[0] == '*' && p[1] == '/')) p++;
+            p = (end - p >= 2) ? p + 2 : end;
+        } else if (end - p >= 9 && memcmp(p, "<![CDATA[", 9) == 0) {
+            p += 9;
+        } else if (end - p >= 3 && memcmp(p, "]]>", 3) == 0) {
+            p += 3;
+        } else {
+            return p;
+        }
+    }
+}
+
+typedef struct {
+    const svg_def_table_t *defs;
+    css_subject_t          su;
+    uint8_t                block;
+    const char            *p;
+} css_iter_t;
+
+static css_iter_t css_iter(const svg_def_table_t *defs, const char *tag, size_t tag_len,
+                           const xml_attr_t *attrs, size_t attr_count) {
+    css_iter_t it;
+    memset(&it, 0, sizeof(it));
+    it.defs = defs;
+    if (!defs || defs->css_count == 0u) return it;
+    const xml_attr_t *cls = find_attr(attrs, attr_count, "class");
+    const xml_attr_t *id = find_attr(attrs, attr_count, "id");
+    it.su.tag = tag;
+    it.su.tag_len = tag_len;
+    if (cls) { it.su.cls = cls->val; it.su.cls_len = cls->val_len; }
+    if (id)  { it.su.id = id->val;   it.su.id_len = id->val_len; }
+    return it;
+}
+
+/* 当てはまる規則を出てくる順に返す。*out_spec は詳細度 */
+static bool css_next_rule(css_iter_t *it, const char **out_body, size_t *out_len, int *out_spec) {
+    while (it->defs && it->block < it->defs->css_count) {
+        const svg_css_block_t *b = &it->defs->css[it->block];
+        const char *end = b->css + b->len;
+        const char *p = css_skip_ws(it->p ? it->p : b->css, end);
+        if (p >= end) {
+            it->block++;
+            it->p = NULL;
+            continue;
+        }
+        const char *sel = p;
+        while (p < end && *p != '{' && *p != ';') p++;
+        if (p >= end || *p == ';') { /* @import …; など */
+            it->p = (p < end) ? p + 1 : end;
+            continue;
+        }
+        const char *sel_end = p;
+        const char *body = ++p;
+        int depth = 1;
+        while (p < end) {
+            if (*p == '{') depth++;
+            else if (*p == '}' && --depth == 0) break;
+            p++;
+        }
+        const char *body_end = p;
+        it->p = (p < end) ? p + 1 : end;
+        if (*sel == '@') continue; /* @keyframes・@media は中身ごと飛ばす */
+
+        int best = 0;
+        while (sel < sel_end) {
+            const char *c = scan_char(sel, sel_end, ',');
+            int m = css_match(sel, c, &it->su);
+            if (m > best) best = m;
+            sel = (c < sel_end) ? c + 1 : sel_end;
+        }
+        if (best > 0) {
+            *out_body = body;
+            *out_len = (size_t)(body_end - body);
+            *out_spec = best;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* 宣言の並び (style 属性・CSS 規則の中身) から 1 つの性質を探す */
+static bool find_decl(const char *s, size_t len, const char *prop, const char **out_val, size_t *out_len) {
+    const char *end = s + len;
+    bool found = false;
+    while (s < end) {
+        const char *semi = scan_char(s, end, ';');
+        const char *colon = scan_char(s, semi, ':');
+        if (colon < semi) {
+            const char *ks = css_skip_ws(s, colon), *ke = colon;
+            while (ke > ks && cc_is_ws(ke[-1])) ke--;
+            if (streq_ci(ks, (size_t)(ke - ks), prop)) {
+                const char *vs = colon + 1, *ve = semi;
+                while (vs < ve && cc_is_ws(*vs)) vs++;
+                while (ve > vs && cc_is_ws(ve[-1])) ve--;
+                *out_val = vs;
+                *out_len = (size_t)(ve - vs);
+                found = true; /* 同じ性質が 2 度あれば後のもの */
+            }
+        }
+        s = (semi < end) ? semi + 1 : end;
+    }
+    return found;
+}
+
+/* 性質の値を、CSS の優先順 (style 属性 > <style> の規則 > 属性) で探す */
+static SVG_NOINLINE bool find_prop(const svg_def_table_t *defs, const char *tag, size_t tag_len,
+                      const xml_attr_t *attrs, size_t attr_count, const char *prop,
+                      const char **out_val, size_t *out_len) {
+    const xml_attr_t *st = find_attr(attrs, attr_count, "style");
+    if (st && find_decl(st->val, st->val_len, prop, out_val, out_len)) return true;
+    css_iter_t it = css_iter(defs, tag, tag_len, attrs, attr_count);
+    const char *body = NULL;
+    size_t blen = 0u;
+    int spec = 0, best = 0;
+    while (css_next_rule(&it, &body, &blen, &spec)) {
+        if (spec >= best && find_decl(body, blen, prop, out_val, out_len)) best = spec;
+    }
+    if (best > 0) return true;
+    const xml_attr_t *a = find_attr(attrs, attr_count, prop);
+    if (!a) return false;
+    *out_val = a->val;
+    *out_len = a->val_len;
+    return true;
+}
 
 static const svg_def_elem_t *find_def_elem(const svg_def_table_t *defs, const char *id, size_t len) {
     if (!defs || !id || len == 0) return NULL;
@@ -1051,6 +1414,7 @@ static const svg_def_elem_t *find_def_elem(const svg_def_table_t *defs, const ch
 
 static SVG_NOINLINE void prescan_def_elements(const char *svg_xml, size_t svg_len, svg_def_table_t *out) {
     out->count = 0;
+    out->css_count = 0;
     const char *p = svg_xml;
     const char *end = svg_xml + svg_len;
 
@@ -1106,6 +1470,16 @@ static SVG_NOINLINE void prescan_def_elements(const char *svg_xml, size_t svg_le
         xml_attr_t attrs[MAX_TAG_ATTRS];
         bool self_closing = false;
         size_t attr_count = parse_tag_attrs(&p, end, attrs, &self_closing);
+
+        if (!self_closing && STREQ_CI_LIT(tag_start, tag_len, "style")) {
+            const char *css_end = scan_style_end(p, end);
+            if (css_end > p && out->css_count < SVG_MAX_STYLE_BLOCKS) {
+                out->css[out->css_count].css = p;
+                out->css[out->css_count].len = (uint32_t)(css_end - p);
+                out->css_count++;
+            }
+            p = css_end; /* CSS の中の < や > をタグとして読まない */
+        }
 
         int def_idx = -1;
         const xml_attr_t *id_attr = find_attr(attrs, attr_count, "id");
@@ -1714,6 +2088,8 @@ typedef struct {
     float    fill_opacity;
     float    stroke_opacity;
     float    font_size;
+    float    letter_spacing;
+    float    baseline_shift;   /* baseline-shift による上げ幅 (px) */
     float    text_x;
     float    text_y;
     float    text_origin_x;
@@ -1729,20 +2105,22 @@ typedef struct {
     uint8_t  stroke_linejoin;
     uint8_t  dash_count;
     uint8_t  text_anchor;
+    int8_t   baseline_pct;     /* dominant-baseline による下げ幅 (font-size の %) */
     uint8_t  clip_rule;
-    bool     has_fill;
-    bool     has_stroke;
-    bool     in_text;
-    bool     emitted_begin_node;
-    bool     emitted_push_clip;
-    bool     emitted_push_mask;
-    bool     clip_geom_only;
-    bool     in_mask_def;
-    bool     skip_render;
-    bool     in_use_body;
-    bool     hidden;
-    bool     fill_explicit;
-    bool     stroke_explicit;
+    bool     has_fill : 1;
+    bool     has_stroke : 1;
+    bool     in_text : 1;
+    bool     text_space : 1;    /* 直前が空白か (続く空白を 1 つにまとめる) */
+    bool     emitted_begin_node : 1;
+    bool     emitted_push_clip : 1;
+    bool     emitted_push_mask : 1;
+    bool     clip_geom_only : 1;
+    bool     in_mask_def : 1;
+    bool     skip_render : 1;
+    bool     in_use_body : 1;
+    bool     hidden : 1;
+    bool     fill_explicit : 1;
+    bool     stroke_explicit : 1;
 } svg_state_t;
 
 static bool is_non_rendering_container(const char *tag, size_t len) {
@@ -1761,6 +2139,7 @@ static bool is_non_rendering_container(const char *tag, size_t len) {
 
 static void apply_style_kv(
     svg_state_t *st,
+    const svg_state_t *parent, /* 継承元。opacity と em・% の基準 */
     const svg_grad_table_t *grads,
     const char *k, size_t k_len,
     const char *v, size_t v_len
@@ -1805,7 +2184,7 @@ static void apply_style_kv(
     } else if (STREQ_CI_LIT(k, k_len, "stroke-width")) {
         const char *p = v;
         float w = 1.0f;
-        if (parse_float_token(&p, v + v_len, &w) && w >= 0.0f) {
+        if (parse_length_em(&p, v + v_len, 0.0f, st->font_size, &w) && w >= 0.0f) {
             st->stroke_width = w;
         }
     } else if (STREQ_CI_LIT(k, k_len, "stroke-linecap")) {
@@ -1863,7 +2242,12 @@ static void apply_style_kv(
     } else if (STREQ_CI_LIT(k, k_len, "opacity")) {
         const char *p = v;
         float o = 1.0f;
-        if (parse_float_token(&p, v + v_len, &o)) st->opacity *= o;
+        if (parse_float_token(&p, v + v_len, &o)) {
+            if (p < v + v_len && *p == '%') o *= 0.01f;
+            if (o < 0.0f) o = 0.0f;
+            if (o > 1.0f) o = 1.0f;
+            st->opacity = parent->opacity * o;
+        }
     } else if (STREQ_CI_LIT(k, k_len, "fill-opacity")) {
         const char *p = v;
         float o = 1.0f;
@@ -1874,14 +2258,36 @@ static void apply_style_kv(
         if (parse_float_token(&p, v + v_len, &o)) st->stroke_opacity = o;
     } else if (STREQ_CI_LIT(k, k_len, "font-size")) {
         const char *p = v;
-        float fs = 16.0f;
-        if (parse_float_token(&p, v + v_len, &fs) && fs > 0.0f) {
+        float fs = SVG_DEFAULT_FONT_SIZE;
+        if (parse_length_em(&p, v + v_len, parent->font_size, parent->font_size, &fs) && fs > 0.0f) {
             st->font_size = fs;
         }
     } else if (STREQ_CI_LIT(k, k_len, "text-anchor")) {
         if (STREQ_CI_LIT(v, v_len, "middle")) st->text_anchor = SVG_ANCHOR_MIDDLE;
         else if (STREQ_CI_LIT(v, v_len, "end")) st->text_anchor = SVG_ANCHOR_END;
         else st->text_anchor = SVG_ANCHOR_START;
+    } else if (STREQ_CI_LIT(k, k_len, "letter-spacing")) {
+        const char *p = v;
+        float ls = 0.0f;
+        if (STREQ_CI_LIT(v, v_len, "normal")) st->letter_spacing = 0.0f;
+        else if (parse_length_em(&p, v + v_len, 0.0f, st->font_size, &ls)) st->letter_spacing = ls;
+    } else if (STREQ_CI_LIT(k, k_len, "dominant-baseline") || STREQ_CI_LIT(k, k_len, "alignment-baseline")) {
+        /* 字形の寸法は glyph provider から得られないので、一般的な書体の比率で揃える */
+        if (STREQ_CI_LIT(v, v_len, "central"))      st->baseline_pct = 35;
+        else if (STREQ_CI_LIT(v, v_len, "middle"))  st->baseline_pct = 27;
+        else if (STREQ_CI_LIT(v, v_len, "hanging")) st->baseline_pct = 78;
+        else if (STREQ_CI_LIT(v, v_len, "text-before-edge") || STREQ_CI_LIT(v, v_len, "text-top") ||
+                 STREQ_CI_LIT(v, v_len, "before-edge")) st->baseline_pct = 88;
+        else if (STREQ_CI_LIT(v, v_len, "text-after-edge") || STREQ_CI_LIT(v, v_len, "text-bottom") ||
+                 STREQ_CI_LIT(v, v_len, "after-edge") || STREQ_CI_LIT(v, v_len, "ideographic")) st->baseline_pct = -12;
+        else st->baseline_pct = 0;
+    } else if (STREQ_CI_LIT(k, k_len, "baseline-shift")) {
+        const char *p = v;
+        float bs = 0.0f;
+        if (STREQ_CI_LIT(v, v_len, "super"))         st->baseline_shift = parent->font_size * 0.33f;
+        else if (STREQ_CI_LIT(v, v_len, "sub"))      st->baseline_shift = parent->font_size * -0.2f;
+        else if (STREQ_CI_LIT(v, v_len, "baseline")) st->baseline_shift = 0.0f;
+        else if (parse_length_em(&p, v + v_len, parent->font_size, st->font_size, &bs)) st->baseline_shift = bs;
     } else if (STREQ_CI_LIT(k, k_len, "inline-size")) {
         const char *p = v;
         float isz = 0.0f;
@@ -1907,7 +2313,7 @@ static void apply_style_kv(
     }
 }
 
-static void parse_inline_style(svg_state_t *st, const svg_grad_table_t *grads, const char *s, size_t len) {
+static void parse_inline_style(svg_state_t *st, const svg_state_t *parent, const svg_grad_table_t *grads, const char *s, size_t len) {
     const char *p = s;
     const char *end = s + len;
     while (p < end) {
@@ -1926,17 +2332,21 @@ static void parse_inline_style(svg_state_t *st, const svg_grad_table_t *grads, c
         while (p < end && *p != ';') p++;
         const char *v_end = p;
         while (v_end > v && isspace((unsigned char)v_end[-1])) v_end--;
-        apply_style_kv(st, grads, k, (size_t)(k_end - k), v, (size_t)(v_end - v));
+        apply_style_kv(st, parent, grads, k, (size_t)(k_end - k), v, (size_t)(v_end - v));
     }
 }
 
-static float attr_length(const xml_attr_t *attrs, size_t n, const char *name, float ref_size, float def_val) {
+static float attr_length_em(const xml_attr_t *attrs, size_t n, const char *name, float ref_size, float em_size, float def_val) {
     const xml_attr_t *a = find_attr(attrs, n, name);
     if (!a) return def_val;
     const char *p = a->val;
     float v = def_val;
-    parse_length_token(&p, a->val + a->val_len, ref_size, &v);
+    parse_length_em(&p, a->val + a->val_len, ref_size, em_size, &v);
     return v;
+}
+
+static float attr_length(const xml_attr_t *attrs, size_t n, const char *name, float ref_size, float def_val) {
+    return attr_length_em(attrs, n, name, ref_size, SVG_DEFAULT_FONT_SIZE, def_val);
 }
 
 static uint16_t register_node_id(svg_interpreter_ctx_t *ctx, const char *id_val, size_t id_len) {
@@ -2586,7 +2996,7 @@ static bool emit_text_slice(
             if (cp == '\n' || cp == '\r') continue;
             float adv = 0.0f;
             if (ctx->glyph_provider(cp, st->font_size, NULL, NULL, &adv, ctx->glyph_user_arg)) {
-                total_adv += adv;
+                total_adv += adv + st->letter_spacing;
             }
         }
     }
@@ -2596,7 +3006,7 @@ static bool emit_text_slice(
         if (st->text_anchor == SVG_ANCHOR_MIDDLE) pen_x -= total_adv * 0.5f;
         else if (st->text_anchor == SVG_ANCHOR_END) pen_x -= total_adv;
     }
-    float pen_y = start_y;
+    float pen_y = start_y + (float)st->baseline_pct * 0.01f * st->font_size - st->baseline_shift;
 
     float stroke_scale = fmat_avg_scale(&st->xform);
     if (stroke_scale < 1e-4f) stroke_scale = 1.0f;
@@ -2613,8 +3023,17 @@ static bool emit_text_slice(
 
     const char *p = txt;
     uint32_t cp = 0;
+    const bool collapse = st->text_inline_size <= 0.0f;
     while (decode_next_xml_codepoint(&p, end, &cp)) {
-        if (cp == '\n' || cp == '\r') continue;
+        if (collapse) {
+            /* 続く空白・改行は 1 つの空白にまとめる (タグをまたいでも) */
+            bool ws = cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r';
+            if (ws && st->text_space) continue;
+            st->text_space = ws;
+            if (ws) cp = ' ';
+        } else if (cp == '\n' || cp == '\r') {
+            continue;
+        }
         float base_x = st->xform.a * pen_x + st->xform.c * pen_y + st->xform.tx;
         float base_y = st->xform.b * pen_x + st->xform.d * pen_y + st->xform.ty;
         q16_16_t qbase_x = clamp_f_to_q16(base_x);
@@ -2644,7 +3063,7 @@ static bool emit_text_slice(
                 return false;
             }
             run_emitted_any = true;
-            pen_x += ctx->glyph_cache[hit].advance;
+            pen_x += ctx->glyph_cache[hit].advance + st->letter_spacing;
             continue;
         }
 
@@ -2683,7 +3102,7 @@ static bool emit_text_slice(
                 ctx->glyph_cache[idx].advance = adv;
             }
         }
-        if (ok) pen_x += adv;
+        if (ok) pen_x += adv + st->letter_spacing;
     }
 
     if (!run_emitted_any) {
@@ -2748,6 +3167,7 @@ static SVG_NOINLINE bool emit_wrapped_text_run(
 
         float adv = 0.0f;
         (void)ctx->glyph_provider(cp, st->font_size, NULL, NULL, &adv, ctx->glyph_user_arg);
+        adv += st->letter_spacing;
 
         if (cur_w + adv > max_w + 1e-4f && char_s > line_s) {
             const char *emit_end = char_s;
@@ -2798,17 +3218,15 @@ static SVG_NOINLINE bool emit_text_run(
 ) {
     if (!ctx->glyph_provider || st->skip_render || st->hidden || txt_len == 0) return true;
 
-    while (txt_len > 0 && isspace((unsigned char)*txt)) { txt++; txt_len--; }
-    while (txt_len > 0 && isspace((unsigned char)txt[txt_len - 1])) { txt_len--; }
-    if (txt_len == 0) return true;
-
-    const char *end = txt + txt_len;
     if (st->text_inline_size > 0.0f) {
-        return emit_wrapped_text_run(ctx, st, txt, end);
+        while (txt_len > 0 && isspace((unsigned char)*txt)) { txt++; txt_len--; }
+        while (txt_len > 0 && isspace((unsigned char)txt[txt_len - 1])) { txt_len--; }
+        return txt_len == 0 || emit_wrapped_text_run(ctx, st, txt, txt + txt_len);
     }
 
+    const char *end = txt + txt_len;
     float pen_x = st->text_x;
-    if (!emit_text_slice(ctx, st, txt, end, st->text_x, st->text_y, true, &pen_x)) return false;
+    if (!emit_text_slice(ctx, st, txt, end, st->text_x, st->text_y, false, &pen_x)) return false;
     st->text_x = pen_x;
     return true;
 }
@@ -4775,37 +5193,15 @@ static void collect_points_marker_geom(
     }
 }
 
-static bool find_attr_or_style_url(
+static SVG_NOINLINE bool find_prop_url(
+    const svg_def_table_t *defs, const char *tag, size_t tag_len,
     const xml_attr_t *attrs, size_t attr_count, const char *prop_name,
     const char **out_id, size_t *out_len
 ) {
-    const xml_attr_t *a = find_attr(attrs, attr_count, prop_name);
-    const char *val = a ? a->val : NULL;
-    size_t vlen = a ? a->val_len : 0u;
-    if (!val) {
-        const xml_attr_t *st_attr = find_attr(attrs, attr_count, "style");
-        if (st_attr && st_attr->val_len > 0) {
-            const char *sp_p = st_attr->val;
-            const char *sp_e = st_attr->val + st_attr->val_len;
-            while (sp_p < sp_e) {
-                const char *semi = (const char *)memchr(sp_p, ';', (size_t)(sp_e - sp_p));
-                const char *seg_e = semi ? semi : sp_e;
-                const char *colon = (const char *)memchr(sp_p, ':', (size_t)(seg_e - sp_p));
-                if (colon) {
-                    const char *ks = sp_p, *ke = colon;
-                    while (ks < ke && isspace((unsigned char)*ks)) ks++;
-                    while (ke > ks && isspace((unsigned char)ke[-1])) ke--;
-                    if (streq_ci(ks, (size_t)(ke - ks), prop_name)) {
-                        val = colon + 1;
-                        vlen = (size_t)(seg_e - val);
-                        break;
-                    }
-                }
-                sp_p = semi ? (semi + 1) : sp_e;
-            }
-        }
-    }
-    return val && extract_url_ref_id(val, vlen, out_id, out_len);
+    const char *val = NULL;
+    size_t vlen = 0u;
+    return find_prop(defs, tag, tag_len, attrs, attr_count, prop_name, &val, &vlen) &&
+           extract_url_ref_id(val, vlen, out_id, out_len);
 }
 
 static bool compile_xml_fragment(
@@ -4954,9 +5350,9 @@ static bool emit_shape_markers_geom(
     if (!mg || mg->vtx_count < 2u || st->clip_geom_only) return true;
     const char *id_s = NULL, *id_m = NULL, *id_e = NULL;
     size_t len_s = 0u, len_m = 0u, len_e = 0u;
-    bool has_s = find_attr_or_style_url(attrs, attr_count, "marker-start", &id_s, &len_s);
-    bool has_m = find_attr_or_style_url(attrs, attr_count, "marker-mid", &id_m, &len_m);
-    bool has_e = find_attr_or_style_url(attrs, attr_count, "marker-end", &id_e, &len_e);
+    bool has_s = find_prop_url(defs, NULL, 0u, attrs, attr_count, "marker-start", &id_s, &len_s);
+    bool has_m = find_prop_url(defs, NULL, 0u, attrs, attr_count, "marker-mid", &id_m, &len_m);
+    bool has_e = find_prop_url(defs, NULL, 0u, attrs, attr_count, "marker-end", &id_e, &len_e);
     if (!has_s && !has_m && !has_e) return true;
 
     if (has_s) {
@@ -5038,6 +5434,279 @@ static SVG_NOINLINE bool emit_markers_for_path(
 }
 
 
+/* 属性 → <style> の規則 (詳細度の低い順、同じなら後のもの) → style 属性 の順に重ねる */
+static SVG_NOINLINE void apply_element_style(
+    svg_state_t *st, const svg_state_t *parent, const svg_grad_table_t *grads, const svg_def_table_t *defs,
+    const char *tag, size_t tag_len, const xml_attr_t *attrs, size_t attr_count
+) {
+    /* em の基準になる font-size は先に決める */
+    const char *fv = NULL;
+    size_t fv_len = 0u;
+    bool has_fs = find_prop(defs, tag, tag_len, attrs, attr_count, "font-size", &fv, &fv_len);
+    if (has_fs) apply_style_kv(st, parent, grads, "font-size", 9u, fv, fv_len);
+
+    const xml_attr_t *style = NULL;
+    for (size_t i = 0; i < attr_count; ++i) {
+        if (streq_ci(attrs[i].name, attrs[i].name_len, "style")) style = &attrs[i];
+        else apply_style_kv(st, parent, grads, attrs[i].name, attrs[i].name_len, attrs[i].val, attrs[i].val_len);
+    }
+    int done = 0;
+    for (;;) {
+        css_iter_t it = css_iter(defs, tag, tag_len, attrs, attr_count);
+        const char *body = NULL;
+        size_t blen = 0u;
+        int spec = 0, next = 0;
+        while (css_next_rule(&it, &body, &blen, &spec)) {
+            if (spec > done && (next == 0 || spec < next)) next = spec;
+        }
+        if (next == 0) break;
+        it = css_iter(defs, tag, tag_len, attrs, attr_count);
+        while (css_next_rule(&it, &body, &blen, &spec)) {
+            if (spec == next) parse_inline_style(st, parent, grads, body, blen);
+        }
+        done = next;
+    }
+    if (style) parse_inline_style(st, parent, grads, style->val, style->val_len);
+    if (has_fs) apply_style_kv(st, parent, grads, "font-size", 9u, fv, fv_len);
+}
+
+/* transform-origin: "x y" / center / left top / 50% 50%。viewBox を基準にする (transform-box の既定値) */
+static SVG_NOINLINE void parse_transform_origin(const char *s, size_t len, float vb_x, float vb_y, float vb_w, float vb_h,
+                                   float em, float *ox, float *oy) {
+    const char *p = s, *end = s + len;
+    float v[2] = { vb_x + vb_w * 0.5f, vb_y + vb_h * 0.5f };
+    int axis = 0;
+    while (p < end && axis < 2) {
+        while (p < end && cc_is_ws_comma(*p)) p++;
+        const char *w = p;
+        while (w < end && !cc_is_ws_comma(*w)) w++;
+        size_t wl = (size_t)(w - p);
+        if (wl == 0u) break;
+        if (STREQ_CI_LIT(p, wl, "left"))        v[0] = vb_x;
+        else if (STREQ_CI_LIT(p, wl, "right"))  v[0] = vb_x + vb_w;
+        else if (STREQ_CI_LIT(p, wl, "top"))    v[1] = vb_y;
+        else if (STREQ_CI_LIT(p, wl, "bottom")) v[1] = vb_y + vb_h;
+        else if (!STREQ_CI_LIT(p, wl, "center")) {
+            const char *q = p;
+            float n = 0.0f;
+            if (!parse_length_em(&q, w, axis == 0 ? vb_w : vb_h, em, &n)) break;
+            if (w[-1] == '%') n += (axis == 0) ? vb_x : vb_y;
+            v[axis] = n;
+        }
+        axis++;
+        p = w;
+    }
+    *ox = v[0];
+    *oy = v[1];
+}
+
+static SVG_NOINLINE bool read_viewbox(const xml_attr_t *attrs, size_t n, float *vx, float *vy, float *vw, float *vh) {
+    const xml_attr_t *vb = find_attr(attrs, n, "viewBox");
+    if (!vb) return false;
+    const char *p = vb->val, *e = vb->val + vb->val_len;
+    return parse_float_token(&p, e, vx) && parse_float_token(&p, e, vy) &&
+           parse_float_token(&p, e, vw) && parse_float_token(&p, e, vh) && *vw > 0.0f && *vh > 0.0f;
+}
+
+/* viewBox を持つ <symbol>・入れ子の <svg> の座標変換を *m に掛ける。viewBox がなければ何もせず false。
+ * 大きさは forced_w/h (<use> の width/height)、要素の width/height、viewBox の大きさの順に決める */
+static SVG_NOINLINE bool enter_viewport(const xml_attr_t *attrs, size_t n, float ref_w, float ref_h,
+                                        float forced_w, float forced_h, fmat2d_t *m, float *out_vw, float *out_vh) {
+    float vx = 0.0f, vy = 0.0f, vw = 0.0f, vh = 0.0f;
+    if (!read_viewbox(attrs, n, &vx, &vy, &vw, &vh)) return false;
+    *out_vw = vw;
+    *out_vh = vh;
+    float dw = (forced_w > 0.0f) ? forced_w : attr_length(attrs, n, "width", ref_w, vw);
+    float dh = (forced_h > 0.0f) ? forced_h : attr_length(attrs, n, "height", ref_h, vh);
+    if (dw <= 0.0f || dh <= 0.0f) return true;
+    float sx = dw / vw, sy = dh / vh;
+    float ax = 0.5f, ay = 0.5f; /* 余りの振り分け (xMidYMid) */
+    const xml_attr_t *par = find_attr(attrs, n, "preserveAspectRatio");
+    if (!par || !STREQ_CI_LIT(par->val, par->val_len, "none")) {
+        bool slice = false;
+        if (par && par->val_len >= 8u) {
+            if (streq_ci(par->val, 4u, "xMin")) ax = 0.0f;
+            if (streq_ci(par->val, 4u, "xMax")) ax = 1.0f;
+            if (streq_ci(par->val + 4, 4u, "YMin")) ay = 0.0f;
+            if (streq_ci(par->val + 4, 4u, "YMax")) ay = 1.0f;
+            slice = par->val_len >= 5u && streq_ci(par->val + par->val_len - 5u, 5u, "slice");
+        }
+        float u = ((sx < sy) != slice) ? sx : sy;
+        sx = sy = u;
+    }
+    fmat2d_t v = { sx, 0.0f, 0.0f, sy, (dw - vw * sx) * ax - vx * sx, (dh - vh * sy) * ay - vy * sy };
+    *m = fmat_mul(*m, v);
+    return true;
+}
+
+/* m ← m · T(x, y) */
+static SVG_NOINLINE void fmat_shift(fmat2d_t *m, float x, float y) {
+    float tx, ty;
+    fmat_apply(m, x, y, &tx, &ty);
+    m->tx = tx;
+    m->ty = ty;
+}
+
+static SVG_NOINLINE bool open_svg(svg_interpreter_ctx_t *ctx, const xml_attr_t *attrs, size_t n, bool nested,
+                                  fmat2d_t *m, float *io_vb_w, float *io_vb_h, float *io_vb_diag) {
+    float vx = 0.0f, vy = 0.0f, vw = 0.0f, vh = 0.0f;
+    if (nested) {
+        /* 入れ子の <svg>: x/y/width/height の場所に viewBox を合わせる (はみ出しは切らない) */
+        fmat_shift(m, attr_length(attrs, n, "x", *io_vb_w, 0.0f), attr_length(attrs, n, "y", *io_vb_h, 0.0f));
+        (void)enter_viewport(attrs, n, *io_vb_w, *io_vb_h, 0.0f, 0.0f, m, &vw, &vh);
+        return true;
+    }
+    if (!read_viewbox(attrs, n, &vx, &vy, &vw, &vh)) {
+        vx = vy = 0.0f;
+        vw = attr_length(attrs, n, "width", 0.0f, 0.0f);
+        vh = attr_length(attrs, n, "height", 0.0f, 0.0f);
+        if (vw <= 0.0f || vh <= 0.0f) return true;
+    }
+    ctx->vb_x = vx;
+    ctx->vb_y = vy;
+    *io_vb_w = vw;
+    *io_vb_h = vh;
+    *io_vb_diag = sqrtf((vw * vw + vh * vh) * 0.5f);
+    return emit_u8(ctx, IR_OP_SET_VIEWBOX) && emit_q16(ctx, clamp_f_to_q16(vx)) && emit_q16(ctx, clamp_f_to_q16(vy)) &&
+           emit_q16(ctx, clamp_f_to_q16(vw)) && emit_q16(ctx, clamp_f_to_q16(vh));
+}
+
+static SVG_NOINLINE bool emit_rect_geom(svg_interpreter_ctx_t *ctx, const fmat2d_t *m,
+                                        float x, float y, float w, float h, float rx, float ry) {
+    if (rx > 0.0f && ry > 0.0f) {
+        const float k = 0.5522847498f;
+        float kx = rx * k, ky = ry * k;
+        if (!emit_move_to(ctx, m, x + rx, y)) return false;
+        if (!emit_line_to(ctx, m, x + w - rx, y)) return false;
+        if (!emit_cubic_to(ctx, m, x + w - rx + kx, y, x + w, y + ry - ky, x + w, y + ry)) return false;
+        if (!emit_line_to(ctx, m, x + w, y + h - ry)) return false;
+        if (!emit_cubic_to(ctx, m, x + w, y + h - ry + ky, x + w - rx + kx, y + h, x + w - rx, y + h)) return false;
+        if (!emit_line_to(ctx, m, x + rx, y + h)) return false;
+        if (!emit_cubic_to(ctx, m, x + rx - kx, y + h, x, y + h - ry + ky, x, y + h - ry)) return false;
+        if (!emit_line_to(ctx, m, x, y + ry)) return false;
+        if (!emit_cubic_to(ctx, m, x, y + ry - ky, x + rx - kx, y, x + rx, y)) return false;
+    } else {
+        if (!emit_move_to(ctx, m, x, y)) return false;
+        if (!emit_line_to(ctx, m, x + w, y)) return false;
+        if (!emit_line_to(ctx, m, x + w, y + h)) return false;
+        if (!emit_line_to(ctx, m, x, y + h)) return false;
+    }
+    return emit_u8(ctx, IR_OP_CLOSE_PATH);
+}
+
+static SVG_NOINLINE void resolve_transform(
+    const svg_interpreter_ctx_t *ctx, const svg_def_table_t *defs, const char *tag, size_t tag_len,
+    const xml_attr_t *attrs, size_t attr_count, float vb_w, float vb_h, float em,
+    fmat2d_t *out_m, float *out_ox, float *out_oy
+) {
+    const char *v = NULL;
+    size_t len = 0u;
+    *out_m = find_prop(defs, tag, tag_len, attrs, attr_count, "transform", &v, &len)
+             ? parse_transform(v, len) : fmat_identity();
+    if (find_prop(defs, tag, tag_len, attrs, attr_count, "transform-origin", &v, &len)) {
+        parse_transform_origin(v, len, ctx->vb_x, ctx->vb_y, vb_w, vb_h, em, out_ox, out_oy);
+    }
+}
+
+/* text-anchor の単位 (次に x か y を持つ <tspan> か </text> まで) の幅を測る。前後の空白は数えない */
+static SVG_NOINLINE float measure_text_chunk(const svg_interpreter_ctx_t *ctx, const svg_state_t *st,
+                                             const svg_def_table_t *defs, const char *p, const char *end) {
+    struct { float fs, ls; } lv[8];
+    size_t depth = 0u;
+    float w = 0.0f, pending = 0.0f;
+    bool any = false, space = true;
+    lv[0].fs = st->font_size;
+    lv[0].ls = st->letter_spacing;
+    while (p < end) {
+        const char *lt = scan_char(p, end, '<');
+        uint32_t cp = 0u;
+        while (p < lt && decode_next_xml_codepoint(&p, lt, &cp)) {
+            bool ws = cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r';
+            if (ws && space) continue;
+            space = ws;
+            float adv = 0.0f;
+            if (!ctx->glyph_provider(ws ? ' ' : cp, lv[depth].fs, NULL, NULL, &adv, ctx->glyph_user_arg)) continue;
+            adv += lv[depth].ls;
+            if (ws) { pending += adv; continue; }
+            w += adv + pending;
+            pending = 0.0f;
+            any = true;
+        }
+        if (lt >= end) break;
+        p = lt + 1;
+        if (p < end && *p == '!') {
+            p = (end - p >= 3 && p[1] == '-' && p[2] == '-') ? scan_comment_end(p + 3, end) : skip_tag_body(p, end);
+            continue;
+        }
+        if (p < end && *p == '/') {
+            if (depth == 0u) break;
+            depth--;
+            p = skip_tag_body(p, end);
+            continue;
+        }
+        const char *tag = p;
+        while (p < end && !cc_is_tag_end(*p)) p++;
+        size_t tag_len = (size_t)(p - tag);
+        xml_attr_t attrs[MAX_TAG_ATTRS];
+        bool self_closing = false;
+        size_t n = parse_tag_attrs(&p, end, attrs, &self_closing);
+        if (find_attr(attrs, n, "x") || find_attr(attrs, n, "y")) break;
+        const char *dx = NULL;
+        size_t dx_len = 0u;
+        if (STREQ_CI_LIT(tag, tag_len, "tspan") && find_prop(NULL, tag, tag_len, attrs, n, "dx", &dx, &dx_len)) {
+            float d = 0.0f;
+            if (parse_length_em(&dx, dx + dx_len, 0.0f, lv[depth].fs, &d)) pending += d;
+        }
+        if (self_closing) continue;
+        if (depth + 1u >= sizeof(lv) / sizeof(lv[0])) break;
+        lv[depth + 1u] = lv[depth];
+        depth++;
+        const char *v = NULL;
+        size_t vl = 0u;
+        if (find_prop(defs, tag, tag_len, attrs, n, "font-size", &v, &vl)) {
+            float fs = 0.0f;
+            if (parse_length_em(&v, v + vl, lv[depth].fs, lv[depth].fs, &fs) && fs > 0.0f) lv[depth].fs = fs;
+        }
+        if (find_prop(defs, tag, tag_len, attrs, n, "letter-spacing", &v, &vl)) {
+            float ls = 0.0f;
+            if (parse_length_em(&v, v + vl, 0.0f, lv[depth].fs, &ls)) lv[depth].ls = ls;
+        }
+    }
+    return any ? w : 0.0f;
+}
+
+static SVG_NOINLINE void begin_text(const svg_interpreter_ctx_t *ctx, svg_state_t *cur, const svg_def_table_t *defs,
+                                    bool is_root, const xml_attr_t *attrs, size_t n, float vb_w, float vb_h,
+                                    const char *body, const char *end) {
+    const bool new_chunk = is_root || find_attr(attrs, n, "x") || find_attr(attrs, n, "y");
+    cur->in_text = true;
+    cur->text_x = attr_length_em(attrs, n, "x", vb_w, cur->font_size, is_root ? 0.0f : cur->text_x);
+    cur->text_y = attr_length_em(attrs, n, "y", vb_h, cur->font_size, is_root ? 0.0f : cur->text_y);
+    if (is_root) {
+        cur->text_origin_x = cur->text_x;
+    }
+    cur->text_x += attr_length_em(attrs, n, "dx", vb_w, cur->font_size, 0.0f);
+    cur->text_y += attr_length_em(attrs, n, "dy", vb_h, cur->font_size, 0.0f);
+    if (!new_chunk) return;
+    cur->text_space = true;
+    if (cur->text_anchor != SVG_ANCHOR_START && cur->text_inline_size <= 0.0f && ctx->glyph_provider) {
+        float w = measure_text_chunk(ctx, cur, defs, body, end);
+        cur->text_x -= (cur->text_anchor == SVG_ANCHOR_MIDDLE) ? w * 0.5f : w;
+    }
+}
+
+/* m ← T(x, y) · m · T(-x, -y) · T(inner の平行移動) */
+static SVG_NOINLINE void fmat_around(fmat2d_t *m, float x, float y, const fmat2d_t *shift) {
+    fmat_shift(m, shift->tx - x, shift->ty - y);
+    m->tx += x;
+    m->ty += y;
+}
+
+/* out ← a · b */
+static SVG_NOINLINE void fmat_mul_to(fmat2d_t *out, const fmat2d_t *a, const fmat2d_t *b) {
+    *out = fmat_mul(*a, *b);
+}
+
 static bool compile_xml_fragment(
     svg_interpreter_ctx_t *ctx,
     const svg_grad_table_t *grads,
@@ -5089,6 +5758,7 @@ static bool compile_xml_fragment(
                 float child_tx = stack[sp].text_x;
                 float child_ty = stack[sp].text_y;
                 bool was_in_text = stack[sp].in_text;
+                bool child_space = stack[sp].text_space;
                 if (stack[sp].emitted_push_mask) {
                     if (!emit_u8(ctx, IR_OP_POP_MASK)) return false;
                 }
@@ -5102,6 +5772,7 @@ static bool compile_xml_fragment(
                 if (was_in_text && stack[sp].in_text) {
                     stack[sp].text_x = child_tx;
                     stack[sp].text_y = child_ty;
+                    stack[sp].text_space = child_space;
                 }
             }
             continue;
@@ -5128,6 +5799,7 @@ static bool compile_xml_fragment(
             !(cur.clip_geom_only && STREQ_CI_LIT(tag_start, tag_len, "clipPath")) &&
             !(cur.in_mask_def && STREQ_CI_LIT(tag_start, tag_len, "mask"))) {
             cur.skip_render = true;
+            if (!self_closing && STREQ_CI_LIT(tag_start, tag_len, "style")) p = scan_style_end(p, end);
             if (!self_closing && sp + 1 < IR_MAX_PATH_DEPTH) {
                 stack[++sp] = cur;
             }
@@ -5169,13 +5841,7 @@ static bool compile_xml_fragment(
                               : false;
         float parent_opacity = cur.opacity;
 
-        for (size_t i = 0; i < attr_count; ++i) {
-            if (streq_ci(attrs[i].name, attrs[i].name_len, "style")) {
-                parse_inline_style(&cur, grads, attrs[i].val, attrs[i].val_len);
-            } else {
-                apply_style_kv(&cur, grads, attrs[i].name, attrs[i].name_len, attrs[i].val, attrs[i].val_len);
-            }
-        }
+        apply_element_style(&cur, &stack[sp], grads, defs, tag_start, tag_len, attrs, attr_count);
 
         bool anim_initially_hidden = false;
         if (cur.skip_render || cur.hidden) {
@@ -5195,8 +5861,11 @@ static bool compile_xml_fragment(
         float vb_h = *io_vb_h;
         float vb_diag = *io_vb_diag;
 
-        const xml_attr_t *xf_attr = find_attr(attrs, attr_count, "transform");
-        fmat2d_t local_xf = xf_attr ? parse_transform(xf_attr->val, xf_attr->val_len) : fmat_identity();
+        /* transform-origin: 静的な transform には T(o)·M·T(-o) を、動く要素には親と内側に分けて掛ける */
+        fmat2d_t local_xf;
+        float org_x = 0.0f, org_y = 0.0f;
+        resolve_transform(ctx, defs, tag_start, tag_len, attrs, attr_count, vb_w, vb_h, cur.font_size,
+                          &local_xf, &org_x, &org_y);
         bool opened_anim_node = false;        /* この要素自身がアニメーションの対象か (親は含めない) */
         fmat2d_t use_shift = fmat_identity(); /* <use x y>。transform の内側に掛かる */
         if (STREQ_CI_LIT(tag_start, tag_len, "use")) {
@@ -5212,35 +5881,8 @@ static bool compile_xml_fragment(
         const xml_attr_t *id_attr = (allow_anim && !is_clip_or_mask_root) ? find_attr(attrs, attr_count, "id") : NULL;
 
         if (STREQ_CI_LIT(tag_start, tag_len, "svg")) {
-            const xml_attr_t *vb = find_attr(attrs, attr_count, "viewBox");
-            float vx = 0, vy = 0, vw = 0, vh = 0;
-            bool has_vb = false;
-            if (vb) {
-                const char *vp = vb->val;
-                const char *ve = vb->val + vb->val_len;
-                if (parse_float_token(&vp, ve, &vx) && parse_float_token(&vp, ve, &vy) &&
-                    parse_float_token(&vp, ve, &vw) && parse_float_token(&vp, ve, &vh) &&
-                    vw > 0.0f && vh > 0.0f) {
-                    has_vb = true;
-                }
-            }
-            if (!has_vb) {
-                vw = attr_length(attrs, attr_count, "width", 0.0f, 0.0f);
-                vh = attr_length(attrs, attr_count, "height", 0.0f, 0.0f);
-                if (vw > 0.0f && vh > 0.0f) has_vb = true;
-            }
-            if (has_vb && use_depth == 0) {
-                *io_vb_w = vw;
-                *io_vb_h = vh;
-                *io_vb_diag = sqrtf((vw * vw + vh * vh) * 0.5f);
-                if (!emit_u8(ctx, IR_OP_SET_VIEWBOX) ||
-                    !emit_q16(ctx, clamp_f_to_q16(vx)) ||
-                    !emit_q16(ctx, clamp_f_to_q16(vy)) ||
-                    !emit_q16(ctx, clamp_f_to_q16(vw)) ||
-                    !emit_q16(ctx, clamp_f_to_q16(vh))) {
-                    return false;
-                }
-            }
+            if (!open_svg(ctx, attrs, attr_count, use_depth > 0 || sp > 0u, &cur.xform,
+                          io_vb_w, io_vb_h, io_vb_diag)) return false;
             if (!self_closing && sp + 1 < IR_MAX_PATH_DEPTH) {
                 stack[++sp] = cur;
             }
@@ -5275,12 +5917,17 @@ static bool compile_xml_fragment(
                       svg_has_anim_href_for_id(root_xml, root_xml_len, id_attr->val, id_attr->val_len, &href_has_op)));
                 /* Issue #69: animateTransform は transform を置き換えるので、<use> の x/y はノードの内側に残す。
                  * 動かさないノードの行列には従来どおり含める (外から NODE_XFORM で動かす利用者のため) */
-                fmat2d_t inner_xf = use_shift;
-                if (!is_anim_target) {
-                    local_xf = fmat_mul(local_xf, use_shift);
-                    inner_xf = fmat_identity();
+                if (is_anim_target) {
+                    fmat_shift(&cur.xform, org_x, org_y);
+                    anim_parent_xf = cur.xform;
+                    use_shift.tx -= org_x;
+                    use_shift.ty -= org_y;
+                } else {
+                    fmat_around(&local_xf, org_x, org_y, &use_shift);
+                    use_shift = fmat_identity();
                 }
-                fmat2d_t node_base = fmat_mul(cur.xform, local_xf);
+                fmat2d_t node_base;
+                fmat_mul_to(&node_base, &cur.xform, &local_xf);
                 ir_matrix2d_t ir_m = fmat_to_ir(node_base);
                 if (!emit_u8(ctx, IR_OP_BEGIN_NODE) ||
                     !emit_u16(ctx, nid) ||
@@ -5288,7 +5935,7 @@ static bool compile_xml_fragment(
                     return false;
                 }
                 cur.node_id = nid;
-                cur.xform = inner_xf;
+                cur.xform = use_shift;
                 cur.emitted_begin_node = true;
                 opened_dynamic_node = true;
                 opened_anim_node = is_anim_target;
@@ -5330,41 +5977,16 @@ static bool compile_xml_fragment(
                 }
             }
         } else {
-            cur.xform = fmat_mul(cur.xform, fmat_mul(local_xf, use_shift));
+            fmat_around(&local_xf, org_x, org_y, &use_shift);
+            fmat_mul_to(&cur.xform, &cur.xform, &local_xf);
         }
 
         /* Issue #19: clip-path="url(#id)" 解決 (属性または style 内) */
         bool opened_clip = false;
         if (!cur.clip_geom_only && use_depth < SVG_MAX_USE_DEPTH && sp + 1 < IR_MAX_PATH_DEPTH) {
-            const xml_attr_t *cp_attr = find_attr(attrs, attr_count, "clip-path");
-            const char *cp_val = cp_attr ? cp_attr->val : NULL;
-            size_t cp_vlen = cp_attr ? cp_attr->val_len : 0u;
-            if (!cp_val) {
-                const xml_attr_t *st_attr = find_attr(attrs, attr_count, "style");
-                if (st_attr && st_attr->val_len > 0) {
-                    const char *sp_p = st_attr->val;
-                    const char *sp_e = st_attr->val + st_attr->val_len;
-                    while (sp_p < sp_e) {
-                        const char *semi = (const char *)memchr(sp_p, ';', (size_t)(sp_e - sp_p));
-                        const char *seg_e = semi ? semi : sp_e;
-                        const char *colon = (const char *)memchr(sp_p, ':', (size_t)(seg_e - sp_p));
-                        if (colon) {
-                            const char *ks = sp_p, *ke = colon;
-                            while (ks < ke && isspace((unsigned char)*ks)) ks++;
-                            while (ke > ks && isspace((unsigned char)ke[-1])) ke--;
-                            if (STREQ_CI_LIT(ks, (size_t)(ke - ks), "clip-path")) {
-                                cp_val = colon + 1;
-                                cp_vlen = (size_t)(seg_e - cp_val);
-                                break;
-                            }
-                        }
-                        sp_p = semi ? (semi + 1) : sp_e;
-                    }
-                }
-            }
             const char *ref_id = NULL;
             size_t ref_len = 0;
-            if (cp_val && extract_url_ref_id(cp_val, cp_vlen, &ref_id, &ref_len)) {
+            if (find_prop_url(defs, tag_start, tag_len, attrs, attr_count, "clip-path", &ref_id, &ref_len)) {
                 const svg_def_elem_t *cp_def = find_def_elem(defs, ref_id, ref_len);
                 if (cp_def) {
                     stack[sp + 1] = cur;
@@ -5400,35 +6022,9 @@ static bool compile_xml_fragment(
         /* 任意図形マスク: mask="url(#id)" 解決 (属性または style 内) */
         bool opened_mask = false;
         if (!cur.clip_geom_only && use_depth < SVG_MAX_USE_DEPTH && sp + 1 < IR_MAX_PATH_DEPTH) {
-            const xml_attr_t *mk_attr = find_attr(attrs, attr_count, "mask");
-            const char *mk_val = mk_attr ? mk_attr->val : NULL;
-            size_t mk_vlen = mk_attr ? mk_attr->val_len : 0u;
-            if (!mk_val) {
-                const xml_attr_t *st_attr = find_attr(attrs, attr_count, "style");
-                if (st_attr && st_attr->val_len > 0) {
-                    const char *sp_p = st_attr->val;
-                    const char *sp_e = st_attr->val + st_attr->val_len;
-                    while (sp_p < sp_e) {
-                        const char *semi = (const char *)memchr(sp_p, ';', (size_t)(sp_e - sp_p));
-                        const char *seg_e = semi ? semi : sp_e;
-                        const char *colon = (const char *)memchr(sp_p, ':', (size_t)(seg_e - sp_p));
-                        if (colon) {
-                            const char *ks = sp_p, *ke = colon;
-                            while (ks < ke && isspace((unsigned char)*ks)) ks++;
-                            while (ke > ks && isspace((unsigned char)ke[-1])) ke--;
-                            if (STREQ_CI_LIT(ks, (size_t)(ke - ks), "mask")) {
-                                mk_val = colon + 1;
-                                mk_vlen = (size_t)(seg_e - mk_val);
-                                break;
-                            }
-                        }
-                        sp_p = semi ? (semi + 1) : sp_e;
-                    }
-                }
-            }
             const char *mref_id = NULL;
             size_t mref_len = 0;
-            if (mk_val && extract_url_ref_id(mk_val, mk_vlen, &mref_id, &mref_len)) {
+            if (find_prop_url(defs, tag_start, tag_len, attrs, attr_count, "mask", &mref_id, &mref_len)) {
                 const svg_def_elem_t *mk_def = find_def_elem(defs, mref_id, mref_len);
                 if (mk_def) {
                     size_t mask_hdr_off = ctx->out_len;
@@ -5562,40 +6158,8 @@ static bool compile_xml_fragment(
             (was_use_root && STREQ_CI_LIT(tag_start, tag_len, "marker")) ||
             (was_use_root && STREQ_CI_LIT(tag_start, tag_len, "symbol"))) {
             if (was_use_root && STREQ_CI_LIT(tag_start, tag_len, "symbol")) {
-                const xml_attr_t *svb = find_attr(attrs, attr_count, "viewBox");
-                float vx = 0.0f, vy = 0.0f, vw = 0.0f, vh = 0.0f;
-                bool has_svb = false;
-                if (svb) {
-                    const char *vp = svb->val;
-                    const char *ve = svb->val + svb->val_len;
-                    if (parse_float_token(&vp, ve, &vx) && parse_float_token(&vp, ve, &vy) &&
-                        parse_float_token(&vp, ve, &vw) && parse_float_token(&vp, ve, &vh) &&
-                        vw > 0.0f && vh > 0.0f) {
-                        has_svb = true;
-                    }
-                }
-                if (has_svb) {
-                    float dw = (cur.use_w > 0.0f) ? cur.use_w : attr_length(attrs, attr_count, "width", vb_w, vw);
-                    float dh = (cur.use_h > 0.0f) ? cur.use_h : attr_length(attrs, attr_count, "height", vb_h, vh);
-                    if (dw > 0.0f && dh > 0.0f) {
-                        float sx = dw / vw;
-                        float sy = dh / vh;
-                        const xml_attr_t *par = find_attr(attrs, attr_count, "preserveAspectRatio");
-                        fmat2d_t sym_m = fmat_identity();
-                        if (par && STREQ_CI_LIT(par->val, par->val_len, "none")) {
-                            sym_m.a = sx;
-                            sym_m.d = sy;
-                            sym_m.tx = -vx * sx;
-                            sym_m.ty = -vy * sy;
-                        } else {
-                            float s = (sx < sy) ? sx : sy;
-                            sym_m.a = s;
-                            sym_m.d = s;
-                            sym_m.tx = (dw - vw * s) * 0.5f - vx * s;
-                            sym_m.ty = (dh - vh * s) * 0.5f - vy * s;
-                        }
-                        cur.xform = fmat_mul(cur.xform, sym_m);
-                    }
+                float vw = 0.0f, vh = 0.0f;
+                if (enter_viewport(attrs, attr_count, vb_w, vb_h, cur.use_w, cur.use_h, &cur.xform, &vw, &vh)) {
                     *io_vb_w = vw;
                     *io_vb_h = vh;
                     *io_vb_diag = sqrtf((vw * vw + vh * vh) * 0.5f);
@@ -5614,18 +6178,7 @@ static bool compile_xml_fragment(
         }
 
         if (STREQ_CI_LIT(tag_start, tag_len, "text") || STREQ_CI_LIT(tag_start, tag_len, "tspan")) {
-            bool is_root_text = STREQ_CI_LIT(tag_start, tag_len, "text");
-            cur.in_text = true;
-            if (is_root_text) {
-                cur.text_x = attr_length(attrs, attr_count, "x", vb_w, 0.0f);
-                cur.text_y = attr_length(attrs, attr_count, "y", vb_h, 0.0f);
-                cur.text_origin_x = cur.text_x;
-            } else {
-                if (find_attr(attrs, attr_count, "x")) cur.text_x = attr_length(attrs, attr_count, "x", vb_w, cur.text_x);
-                if (find_attr(attrs, attr_count, "y")) cur.text_y = attr_length(attrs, attr_count, "y", vb_h, cur.text_y);
-            }
-            cur.text_x += attr_length(attrs, attr_count, "dx", vb_w, 0.0f);
-            cur.text_y += attr_length(attrs, attr_count, "dy", vb_h, 0.0f);
+            begin_text(ctx, &cur, defs, STREQ_CI_LIT(tag_start, tag_len, "text"), attrs, attr_count, vb_w, vb_h, p, end);
 
             if (self_closing) {
                 if (opened_mask && !emit_u8(ctx, IR_OP_POP_MASK)) return false;
@@ -5672,25 +6225,7 @@ static bool compile_xml_fragment(
                 size_t paint_start = ctx->out_len;
                 if (!cur.clip_geom_only && !emit_paint_state(ctx, grads, &cur, stroke_scale)) return false;
                 size_t geom_start = ctx->out_len;
-                if (rx > 0.0f && ry > 0.0f) {
-                    const float k = 0.5522847498f;
-                    float kx = rx * k, ky = ry * k;
-                    if (!emit_move_to(ctx, m, x + rx, y)) return false;
-                    if (!emit_line_to(ctx, m, x + w - rx, y)) return false;
-                    if (!emit_cubic_to(ctx, m, x + w - rx + kx, y, x + w, y + ry - ky, x + w, y + ry)) return false;
-                    if (!emit_line_to(ctx, m, x + w, y + h - ry)) return false;
-                    if (!emit_cubic_to(ctx, m, x + w, y + h - ry + ky, x + w - rx + kx, y + h, x + w - rx, y + h)) return false;
-                    if (!emit_line_to(ctx, m, x + rx, y + h)) return false;
-                    if (!emit_cubic_to(ctx, m, x + rx - kx, y + h, x, y + h - ry + ky, x, y + h - ry)) return false;
-                    if (!emit_line_to(ctx, m, x, y + ry)) return false;
-                    if (!emit_cubic_to(ctx, m, x, y + ry - ky, x + rx - kx, y, x + rx, y)) return false;
-                } else {
-                    if (!emit_move_to(ctx, m, x, y)) return false;
-                    if (!emit_line_to(ctx, m, x + w, y)) return false;
-                    if (!emit_line_to(ctx, m, x + w, y + h)) return false;
-                    if (!emit_line_to(ctx, m, x, y + h)) return false;
-                }
-                if (!emit_u8(ctx, IR_OP_CLOSE_PATH)) return false;
+                if (!emit_rect_geom(ctx, m, x, y, w, h, rx, ry)) return false;
                 if (!cur.clip_geom_only && !finalize_shape_path(ctx, grads, &cur, stroke_scale, paint_start, geom_start)) return false;
             }
         } else if (!cur.hidden && (STREQ_CI_LIT(tag_start, tag_len, "circle") || STREQ_CI_LIT(tag_start, tag_len, "ellipse"))) {
@@ -5845,6 +6380,8 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
     ctx->glyph_cache_count = 0;
     ctx->last_error = SVG_OK;
     ctx->arc_fixed_segs = false;
+    ctx->vb_x = 0.0f;
+    ctx->vb_y = 0.0f;
     if (ctx->anim_timeline) {
         svg_anim_timeline_reset(ctx->anim_timeline);
     }
@@ -5873,7 +6410,7 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
     stack[0].anim_node_idx = -1;
     stack[0].fill_opacity = 1.0f;
     stack[0].stroke_opacity = 1.0f;
-    stack[0].font_size = 16.0f;
+    stack[0].font_size = SVG_DEFAULT_FONT_SIZE;
     stack[0].text_anchor = SVG_ANCHOR_START;
 
     float vb_w = 0.0f, vb_h = 0.0f, vb_diag = 0.0f;

@@ -439,8 +439,11 @@ static void test_issues_2_3_4_regressions(void) {
     assert(svg_renderer_render_ir(&g_rend, g_ir_buf, interp.out_len, 0xFFFFu));
     g_forbid_heap = false;
     assert(count_non_bg(g_fb_320, 320u * 240u, 0xFFFFu) > 500u);
-    /* text-anchor="middle" at x=160: 中央付近 (160, 188) が青で描画される */
-    rgb565_to_rgb888(g_fb_320[188 * 320 + 160], &r, &g, &b);
+    /* text-anchor="middle" は <tspan> まで含めた 4 文字 (72px) の真ん中を x=160 に置く:
+     * 左から 3 文字目の箱は x=161.5..175、4 文字目は 179.5..193 */
+    rgb565_to_rgb888(g_fb_320[188 * 320 + 168], &r, &g, &b);
+    assert(b > 200 && r < 30);
+    rgb565_to_rgb888(g_fb_320[188 * 320 + 186], &r, &g, &b);
     assert(b > 200 && r < 30);
 
     /* svg_ttf_open の破損データ拒否とゼロヒープ性 */
@@ -3466,6 +3469,117 @@ static void test_dashoffset_pathlength_use_animation(void) {
     printf("[PASS] 33. Issues #68/#69/#70 (dashoffset, pathLength, animated <use>, rotated gradient) verified.\n");
 }
 
+/* ---------------------------------------------------------
+ * Test 34: <style> の規則・transform-origin・単位・文字の揃え・入れ子の svg・色の名前
+ * どれも「同じ絵になるはずの、以前から使えた書き方」と画素ごとに比べる
+ * --------------------------------------------------------- */
+static uint32_t std_svg_hash(const char *svg) {
+    static uint8_t ir[16384];
+    static uint16_t fb[320 * 240];
+    svg_interpreter_ctx_t ic;
+    svg_interpreter_init(&ic, ir, sizeof(ir));
+    svg_interpreter_set_glyph_provider(&ic, test_box_glyph_provider, NULL);
+    assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+    svg_renderer_init(&g_rend, fb, 320, 240);
+    assert(svg_renderer_render_ir(&g_rend, ir, ic.out_len, 0u));
+    assert(count_non_bg(fb, 320u * 240u, 0u) > 20u);
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < 320u * 240u; ++i) h = (h ^ fb[i]) * 16777619u;
+    return h;
+}
+
+static void test_standard_svg_coverage(void) {
+#define V "<svg viewBox='0 0 320 240'>"
+    static const struct { const char *name, *a, *b; } k[] = {
+        { "class rule",
+          V "<style>.hot{fill:#FF0000;stroke:#00FF00;stroke-width:4}</style><rect class='hot' x='20' y='20' width='90' height='60'/></svg>",
+          V "<rect fill='#FF0000' stroke='#00FF00' stroke-width='4' x='20' y='20' width='90' height='60'/></svg>" },
+        { "cascade: inline > id > class > tag > attribute, comments, lists, CDATA",
+          V "<style><![CDATA[/* x > y */ rect , circle { fill : blue } .a{fill:lime} #k{fill:red} rect.a.b{stroke:#FFFFFF}]]></style>"
+            "<rect fill='#123456' x='5' y='5' width='30' height='30'/><rect class='a' x='45' y='5' width='30' height='30'/>"
+            "<rect id='k' class='b a' x='85' y='5' width='30' height='30'/><rect id='j' class='a' style='fill:yellow' x='125' y='5' width='30' height='30'/></svg>",
+          V "<rect fill='#0000FF' x='5' y='5' width='30' height='30'/><rect fill='#00FF00' x='45' y='5' width='30' height='30'/>"
+            "<rect fill='#FF0000' stroke='#FFFFFF' x='85' y='5' width='30' height='30'/><rect fill='#FFFF00' x='125' y='5' width='30' height='30'/></svg>" },
+        { "descendant, pseudo and at-rules are skipped whole",
+          V "<style>@import url(x); @keyframes q{from{fill:red}to{fill:lime}} g rect{fill:red} rect:hover{fill:red} rect{fill:#00FFFF}</style><rect x='5' y='5' width='30' height='30'/></svg>",
+          V "<rect fill='#00FFFF' x='5' y='5' width='30' height='30'/></svg>" },
+        { "clip-path from a rule",
+          V "<style>.c{clip-path:url(#q)}</style><clipPath id='q'><circle cx='50' cy='50' r='30'/></clipPath><rect class='c' fill='red' width='99' height='99'/></svg>",
+          V "<clipPath id='q'><circle cx='50' cy='50' r='30'/></clipPath><rect clip-path='url(#q)' fill='red' width='99' height='99'/></svg>" },
+        { "opacity is replaced, not multiplied, by the rule",
+          V "<style>rect{opacity:.5}</style><rect opacity='.5' fill='red' width='99' height='99'/></svg>",
+          V "<rect opacity='.5' fill='red' width='99' height='99'/></svg>" },
+        { "transform-origin px",
+          V "<rect x='60' y='60' width='80' height='20' fill='red' transform='rotate(90)' transform-origin='100 70'/></svg>",
+          V "<rect x='60' y='60' width='80' height='20' fill='red' transform='rotate(90 100 70)'/></svg>" },
+        { "transform-origin words and % with CSS transform",
+          V "<rect x='60' y='60' width='80' height='20' fill='red' style='transform-origin:50% bottom;transform:scale(.5) rotate(.25turn)'/></svg>",
+          V "<rect x='60' y='60' width='80' height='20' fill='red' transform='translate(160 240) scale(.5) rotate(90) translate(-160 -240)'/></svg>" },
+        { "translateX/scaleY",
+          V "<rect width='80' height='20' fill='red' style='transform:translateX(30px) translateY(12px) scaleX(2) scaleY(3)'/></svg>",
+          V "<rect width='80' height='20' fill='red' transform='translate(30 12) scale(2 3)'/></svg>" },
+        { "units",
+          V "<rect x='1in' y='10mm' width='10pt' height='2em' fill='red'/></svg>",
+          V "<rect x='96' y='37.795276' width='13.333333' height='32' fill='red'/></svg>" },
+        { "em in text",
+          V "<text x='20' y='40' font-size='20' fill='red'>ab<tspan x='20' dy='1.5em' font-size='2em'>c</tspan></text></svg>",
+          V "<text x='20' y='40' font-size='20' fill='red'>ab<tspan x='20' dy='60' font-size='40'>c</tspan></text></svg>" },
+        { "anchor over several tspans",
+          V "<text x='160' y='90' font-size='20' text-anchor='middle' fill='red'>ab<tspan font-size='40' fill='lime'>c</tspan>d</text></svg>",
+          V "<text x='130' y='90' font-size='20' fill='red'>ab<tspan font-size='40' fill='lime'>c</tspan>d</text></svg>" },
+        { "anchor restarts at a tspan with x",
+          V "<text x='160' y='50' font-size='20' text-anchor='end' fill='red'>\n  ab\n  <tspan x='160' dy='30'>cde</tspan>\n</text></svg>",
+          V "<text x='136' y='50' font-size='20' fill='red'>ab</text><text x='124' y='80' font-size='20' fill='red'>cde</text></svg>" },
+        { "white space is collapsed, also across tags",
+          V "<text x='20' y='50' font-size='20' fill='red'>  a \n  b <tspan> c</tspan></text></svg>",
+          V "<text x='20' y='50' font-size='20' fill='red'>a</text><text x='44' y='50' font-size='20' fill='red'>b</text><text x='68' y='50' font-size='20' fill='red'>c</text></svg>" },
+        { "letter-spacing",
+          V "<text x='20' y='50' font-size='20' letter-spacing='.4em' fill='red'>ab</text></svg>",
+          V "<text x='20' y='50' font-size='20' fill='red'>a</text><text x='40' y='50' font-size='20' fill='red'>b</text></svg>" },
+        { "dominant-baseline and baseline-shift",
+          V "<text x='20' y='50' font-size='20' dominant-baseline='central' fill='red'>a<tspan baseline-shift='5'>b</tspan></text></svg>",
+          V "<text x='20' y='57' font-size='20' fill='red'>a<tspan dy='-5'>b</tspan></text></svg>" },
+        { "nested svg",
+          V "<svg x='40' y='20' width='100' height='50' viewBox='0 0 10 10'><rect width='10' height='10' fill='red'/></svg><rect width='9' height='9' fill='lime'/></svg>",
+          V "<rect x='65' y='20' width='50' height='50' fill='red'/><rect width='9' height='9' fill='lime'/></svg>" },
+        { "colour names",
+          V "<rect width='50' height='50' fill='rebeccapurple'/><rect x='60' width='50' height='50' fill='LightGoldenRodYellow'/><rect y='60' width='50' height='50' fill='midnightblue'/></svg>",
+          V "<rect width='50' height='50' fill='#663399'/><rect x='60' width='50' height='50' fill='#fafad2'/><rect y='60' width='50' height='50' fill='#191970'/></svg>" },
+    };
+#undef V
+    for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); ++i) {
+        if (std_svg_hash(k[i].a) != std_svg_hash(k[i].b)) {
+            printf("[FAIL] 34. %s\n", k[i].name);
+            assert(false);
+        }
+    }
+
+    /* 動く transform も transform-origin のまわりで動く。0.5 s 目の絵を rotate(45 cx cy) と比べる */
+    static uint8_t ir[2][4096];
+    static uint16_t fb[2][320 * 240];
+    static svg_anim_timeline_t tl[2];
+    static const char *const anim[2] = {
+        "<svg viewBox='0 0 320 240'><rect x='60' y='60' width='80' height='20' fill='red' transform-origin='100 70'>"
+        "<animateTransform attributeName='transform' type='rotate' from='0' to='90' dur='1s'/></rect></svg>",
+        "<svg viewBox='0 0 320 240'><rect x='60' y='60' width='80' height='20' fill='red'>"
+        "<animateTransform attributeName='transform' type='rotate' from='0 100 70' to='90 100 70' dur='1s'/></rect></svg>"
+    };
+    for (int i = 0; i < 2; ++i) {
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir[i], sizeof(ir[i]));
+        svg_interpreter_set_anim_timeline(&ic, &tl[i]);
+        assert(svg_interpreter_compile_svg(&ic, anim[i], strlen(anim[i])));
+        svg_renderer_init(&g_rend, fb[i], 320, 240);
+        uint8_t scratch[512];
+        dual_sink_ctx_t ds = { &g_rend, &g_rend };
+        svg_anim_step(&tl[i], 500.0f, true, true, scratch, sizeof(scratch), anim_dual_sink, &ds);
+        assert(svg_renderer_render_ir(&g_rend, ir[i], ic.out_len, 0u));
+        assert(count_non_bg(fb[i], 320u * 240u, 0u) > 1000u);
+    }
+    assert(memcmp(fb[0], fb[1], sizeof(fb[0])) == 0);
+    printf("[PASS] 34. Standard SVG coverage (<style>, transform-origin, units, text alignment, nested svg, colour names) verified.\n");
+}
+
 int main(void) {
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
@@ -3501,6 +3615,7 @@ int main(void) {
     test_issue_55_gradient_fastpath();
     test_path_shape_animation();
     test_dashoffset_pathlength_use_animation();
+    test_standard_svg_coverage();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }
