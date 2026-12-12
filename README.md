@@ -98,6 +98,7 @@ git submodule add https://github.com/dj-oyu/esp32-dual-svg-renderer.git componen
   - 差分の表の分だけ IR が増えます（1 つの形につき 1 点 4 バイト）。1 シーンの上限は `IR_MAX_BUFFER_BYTES` です。
 - **ストリーミング COBS 受信**: `ir_cobs_rx_feed()` に UART/SPI/USB-CDC の任意長チャンクを流し込むだけで、フレーム切り出しとオーバーフロー再同期をゼロヒープで行えます。
 - **ESP32-S3 PIE (128-bit SIMD) 高速化**: `CONFIG_IDF_TARGET_ESP32S3` ビルド時、背景クリア・不透明塗り (`svg_pie_fill_u16`)、定数アルファ合成 (`svg_pie_blend_const_rgb565`)、AA ピクセル別アルファ合成 (`svg_pie_blend_alpha_rgb565`) を 8 ピクセル並列の PIE アセンブリで自動実行します（スカラー版とビット単位完全一致、非 S3 環境は C99 フォールバック）。
+- **ESP32-P4 PIE (128-bit SIMD, v3 シリコンの xespv 2.2) 高速化**: ディザつきグラデーション・半透明の単色・不透明塗りを 8 ピクセルずつ混ぜます。実測で 1 ピクセルあたり、下地と混ぜるグラデーション 6.3 サイクル、不透明なグラデーション 3.9、単色 2.8（同じ計算の C は 92 / 72 / 25）。結果は C 版 (`svg_pie_mix_*_c`) とビット単位で同じです。ディザつきのグラデーションは、色の折れ目をまたがない所だけ、8 ピクセルを直線で結びます。
 
 ## スキル・ファミリー (`.claude/skills/`)
 

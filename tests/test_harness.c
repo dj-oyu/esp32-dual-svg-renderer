@@ -3818,6 +3818,80 @@ static void test_changes_by_rects(void) {
     printf("[PASS] 36. Changed regions as disjoint rects, two scratch areas, packets during a frame (Issue #33, #36) verified.\n");
 }
 
+/* 速い塗り方 (8 画素まとめて直線で結ぶ、範囲の外の辺を捨てる) でも、絵が変わらないこと */
+static void test_fast_paths_keep_the_picture(void) {
+    /* 混ぜる計算: 1 画素ずつ、同じ色の帯、両端が同じ色の直線は、同じ値になる */
+    uint32_t seed = 7u;
+    for (int round = 0; round < 64; ++round) {
+        uint16_t SVG_PIE_ALIGN16 from[16], line[16], flat[16];
+        for (int i = 0; i < 16; ++i) {
+            seed = seed * 1103515245u + 12345u;
+            from[i] = line[i] = flat[i] = (uint16_t)(seed >> 16);
+        }
+        const uint32_t w = (seed >> 8) % 129u;
+        const svg_mix_t mix = { (uint16_t)(128u - w), (uint16_t)((seed % 32u) * w * 16u),
+                                (uint16_t)(((seed >> 5) % 64u) * w / 4u), (uint16_t)(((seed >> 11) % 32u) * w) };
+        const uint16_t *ends[3] = { mix, mix, mix };
+        svg_mix_flat_t f;
+        svg_pie_mix_flat_set(&f, mix, (uint32_t)round, true);
+        svg_pie_mix_flat(flat, 0, 16, &f);
+        svg_pie_mix_line(line, 2u, ends, (uint32_t)round, false);
+        for (int i = 0; i < 16; ++i) {
+            const uint16_t want = svg_pie_mix_pixel(from[i], mix, (uint32_t)i, (uint32_t)round);
+            assert(flat[i] == want);
+            /* 直線は、掛け算の端数を 2 回捨てる分だけ、1 段まで小さくなってよい */
+            assert((want >> 11) - (line[i] >> 11) <= 1 && (want >> 11) >= (line[i] >> 11));
+            assert(((want >> 5) & 63) - ((line[i] >> 5) & 63) <= 1 && ((want >> 5) & 63) >= ((line[i] >> 5) & 63));
+            assert((want & 31) - (line[i] & 31) <= 1 && (want & 31) >= (line[i] & 31));
+        }
+    }
+
+    static const char *const svg[3] = {
+        /* 縁だけが明るい輪: 色の折れ目が 8 画素の途中に来る */
+        "<svg viewBox='0 0 320 240'><defs><radialGradient id='g'><stop stop-color='#205080'/><stop offset='.86' stop-color='#205080'/>"
+        "<stop offset='.93' stop-color='#FFE0A0'/><stop offset='1' stop-color='#205080'/></radialGradient></defs>"
+        "<rect width='320' height='240' fill='#205080'/><circle cx='160' cy='120' r='60' fill='url(#g)'/></svg>",
+        /* 横のグラデーションの中の細い線 */
+        "<svg viewBox='0 0 320 240'><defs><linearGradient id='g'><stop stop-color='#203040'/><stop offset='.5' stop-color='#203040'/>"
+        "<stop offset='.53' stop-color='#FFFFFF'/><stop offset='.56' stop-color='#203040'/></linearGradient></defs>"
+        "<rect width='320' height='240' fill='url(#g)'/></svg>",
+        /* 太くてとがった角、丸い角、閉じた線。半分は帯の外から先だけが入る */
+        "<svg viewBox='0 0 320 240' fill='none' stroke-width='18'><path d='M20 200 L60 60 L100 200' stroke='#F80' stroke-miterlimit='12'/>"
+        "<path d='M130 40 C150 260 190 260 210 40 Z' stroke='#0AF' stroke-linejoin='round'/>"
+        "<path d='M240 200 L270 30 L300 200' stroke='#5D5' stroke-linecap='square' stroke-linejoin='bevel'/></svg>"
+    };
+    static uint16_t full[320 * 240], other[320 * 240];
+    for (int v = 0; v < 3; ++v) {
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, g_ir_buf, sizeof(g_ir_buf));
+        assert(svg_interpreter_compile_svg(&ic, svg[v], strlen(svg[v])));
+        svg_renderer_init(&g_rend, full, 320, 240);
+        svg_renderer_set_antialias(&g_rend, true);
+        svg_renderer_set_dither(&g_rend, true);
+        assert(svg_renderer_render_ir(&g_rend, g_ir_buf, ic.out_len, 0u));
+        for (uint16_t y = 0; y < 240u; y = (uint16_t)(y + 8u)) {
+            assert(svg_renderer_render_ir_band(&g_rend, g_ir_buf, ic.out_len, other + (size_t)y * 320u, y, 8u, 320u, 0u));
+        }
+        assert(memcmp(full, other, sizeof(full)) == 0);
+        svg_renderer_init(&g_rend, other, 320, 240);
+        svg_renderer_set_antialias(&g_rend, true);
+        assert(svg_renderer_render_ir(&g_rend, g_ir_buf, ic.out_len, 0u));
+        int worst = 0;
+        for (size_t i = 0; i < 320u * 240u; ++i) {
+            const int r = abs((full[i] >> 11) - (other[i] >> 11)), g = abs(((full[i] >> 5) & 63) - ((other[i] >> 5) & 63));
+            const int b = abs((full[i] & 31) - (other[i] & 31));
+            if (r > worst) worst = r;
+            if (b > worst) worst = b;
+            if (g / 2 > worst) worst = g / 2;
+        }
+        if (worst > 3) {
+            printf("[FAIL] 37. picture %d differs by %d/31 from the plain one\n", v, worst);
+            assert(false);
+        }
+    }
+    printf("[PASS] 37. Fast gradient spans, off-band edges and round joins keep the picture verified.\n");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
@@ -3857,6 +3931,7 @@ int main(void) {
     test_standard_svg_coverage();
     test_stroke_text_gradient_and_dither();
     test_changes_by_rects();
+    test_fast_paths_keep_the_picture();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }
