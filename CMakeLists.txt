@@ -8,12 +8,14 @@ set(COMPONENT_SRCS
     "interpreter/svg_anim.c"
     "renderer/renderer.c"
     "renderer/renderer_pie.c"
+    "audio/svg_synth.c"
 )
 
 set(COMPONENT_INCLUDE_DIRS
     "protocol"
     "interpreter"
     "renderer"
+    "audio"
 )
 
 idf_component_register(
