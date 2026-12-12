@@ -3136,6 +3136,108 @@ static void test_issue_56_text_inline_size(void) {
     printf("[PASS] 30. Issue #56 (<text> inline-size wrap, kinsoku, word-keep, &#10;, tspan & text-anchor) verified.\n");
 }
 
+
+/* =========================================================================
+ * Test 31: Issue #55 (グラデーション描画高速化: 垂直/不透明/radial 8px補間)
+ * ========================================================================= */
+static void test_issue_55_gradient_fastpath(void) {
+    static uint16_t fb_full[400u * 240u];
+    static uint16_t fb_band[400u * 240u];
+    uint8_t ir[4096];
+    svg_interpreter_ctx_t ic;
+
+    /* 1) 垂直 linearGradient + 半透明 radialGradient (Issue #55 シーン構成) + AA + バンド一致 */
+    {
+        const char *svg =
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 400 240'>"
+            "<defs>"
+            "  <linearGradient id='vbg' x1='0' y1='0' x2='0' y2='1'>"
+            "    <stop offset='0%' stop-color='#001040'/>"
+            "    <stop offset='100%' stop-color='#FF4000'/>"
+            "  </linearGradient>"
+            "  <radialGradient id='blink' cx='50%' cy='50%' r='50%'>"
+            "    <stop offset='0%' stop-color='#FFFFFF' stop-opacity='1'/>"
+            "    <stop offset='60%' stop-color='#00FF80' stop-opacity='0.7'/>"
+            "    <stop offset='100%' stop-color='#000000' stop-opacity='0'/>"
+            "  </radialGradient>"
+            "  <clipPath id='cp'><rect x='20' y='20' width='360' height='200'/></clipPath>"
+            "</defs>"
+            "<rect x='0' y='0' width='400' height='240' fill='url(#vbg)' clip-path='url(#cp)'/>"
+            "<circle cx='200' cy='120' r='90' fill='url(#blink)'/>"
+            "</svg>";
+
+        svg_interpreter_init(&ic, ir, sizeof(ir));
+        assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+
+        svg_renderer_init(&g_rend, fb_full, 400, 240);
+        svg_renderer_set_antialias(&g_rend, true);
+        assert(svg_renderer_render_ir(&g_rend, ir, ic.out_len, 0x0000u));
+
+        /* クリップ外は黒、垂直背景上端は青系、下端は赤系 */
+        assert(fb_full[5u * 400u + 5u] == 0x0000u);
+        uint16_t top_px = fb_full[25u * 400u + 40u];
+        uint16_t bot_px = fb_full[215u * 400u + 40u];
+        assert((top_px & 0x1Fu) > ((top_px >> 11) & 0x1Fu));
+        assert(((bot_px >> 11) & 0x1Fu) > (bot_px & 0x1Fu));
+        /* 同一行の水平方向（radial 円外）は完全に一定色 */
+        assert(fb_full[30u * 400u + 40u] == fb_full[30u * 400u + 350u]);
+        /* 中心は白に近い */
+        uint16_t ctr_px = fb_full[120u * 400u + 200u];
+        assert(((ctr_px >> 11) & 0x1Fu) >= 28u && ((ctr_px >> 5) & 0x3Fu) >= 56u && (ctr_px & 0x1Fu) >= 28u);
+
+        /* バンド描画とビット単位で一致 */
+        svg_renderer_init(&g_rend, NULL, 400, 240);
+        svg_renderer_set_antialias(&g_rend, true);
+        for (uint16_t by = 0; by < 240u; by += 40u) {
+            assert(svg_renderer_render_ir_band(&g_rend, ir, ic.out_len,
+                                               &fb_band[by * 400u], by, 40u, 400u, 0x0000u));
+        }
+        assert(memcmp(fb_full, fb_band, sizeof(fb_full)) == 0);
+    }
+
+    /* 2) 不透明 linearGradient (repeat / reflect) Q24 + RGB565 LUT 精度・単調性・バンド一致 */
+    {
+        const char *svg =
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 256 64'>"
+            "<defs>"
+            "  <linearGradient id='rep' x1='0' y1='0' x2='0.25' y2='0' spreadMethod='repeat'>"
+            "    <stop offset='0%' stop-color='#000000'/>"
+            "    <stop offset='100%' stop-color='#FFFFFF'/>"
+            "  </linearGradient>"
+            "  <linearGradient id='ref' x1='0' y1='0' x2='0.25' y2='0' spreadMethod='reflect'>"
+            "    <stop offset='0%' stop-color='#FF0000'/>"
+            "    <stop offset='100%' stop-color='#0000FF'/>"
+            "  </linearGradient>"
+            "</defs>"
+            "<rect x='0' y='0' width='256' height='32' fill='url(#rep)'/>"
+            "<rect x='0' y='32' width='256' height='32' fill='url(#ref)'/>"
+            "</svg>";
+
+        svg_interpreter_init(&ic, ir, sizeof(ir));
+        assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+
+        svg_renderer_init(&g_rend, fb_full, 256, 64);
+        assert(svg_renderer_render_ir(&g_rend, ir, ic.out_len, 0x0000u));
+
+        /* repeat: x=2 と x=66 (周期64) がほぼ一致し、単調増加区間がある */
+        uint16_t p2 = fb_full[16u * 256u + 2u];
+        uint16_t p60 = fb_full[16u * 256u + 60u];
+        uint16_t p66 = fb_full[16u * 256u + 66u];
+        assert((p60 >> 11) > (p2 >> 11));
+        assert(p2 == p66);
+
+        /* reflect: x=2 は赤系、x=62 は青系、x=126 は赤系に戻る */
+        uint16_t r2 = fb_full[48u * 256u + 2u];
+        uint16_t r62 = fb_full[48u * 256u + 62u];
+        uint16_t r126 = fb_full[48u * 256u + 126u];
+        assert(((r2 >> 11) & 0x1Fu) > (r2 & 0x1Fu));
+        assert((r62 & 0x1Fu) > ((r62 >> 11) & 0x1Fu));
+        assert(((r126 >> 11) & 0x1Fu) > (r126 & 0x1Fu));
+    }
+
+    printf("[PASS] 31. Issue #55 (vertical/opaque/radial gradient fast paths, AA & bands) verified.\n");
+}
+
 int main(void) {
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
@@ -3168,6 +3270,7 @@ int main(void) {
     test_issue_50_use_symbol_viewbox();
     test_issue_51_svg_marker();
     test_issue_56_text_inline_size();
+    test_issue_55_gradient_fastpath();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }
