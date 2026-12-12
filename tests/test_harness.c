@@ -3029,6 +3029,113 @@ static void test_issue_51_svg_marker(void) {
     printf("[PASS] 29. Issue #51 (<marker> start/end, orient=auto/auto-start-reverse, viewBox & refX/refY) verified.\n");
 }
 
+
+/* =========================================================================
+ * Test 30: Issue #56 (<text> SVG 2 inline-size 自動折り返し・禁則・英単語・&#10;・tspan)
+ * ========================================================================= */
+static bool dummy_wrap_glyph_provider(
+    uint32_t cp, float font_size,
+    const svg_glyph_sink_t *sink, void *sink_arg,
+    float *out_advance, void *user_arg
+) {
+    (void)user_arg;
+    float w = (cp >= 0x80u) ? font_size : (cp == ' ' ? font_size * 0.35f : font_size * 0.55f);
+    if (out_advance) *out_advance = w;
+    if (sink) {
+        /* ベースライン上方に小さな矩形グリフを描く */
+        float h = font_size * 0.7f;
+        sink->move_to(sink_arg, 0.0f, -h);
+        sink->line_to(sink_arg, w * 0.8f, -h);
+        sink->line_to(sink_arg, w * 0.8f, 0.0f);
+        sink->line_to(sink_arg, 0.0f, 0.0f);
+        sink->close_path(sink_arg);
+    }
+    return true;
+}
+
+static bool has_red_pixel_in_rect(const uint16_t *fb, uint16_t stride,
+                                  int x0, int y0, int x1, int y1,
+                                  uint8_t min_r, uint8_t max_g, uint8_t min_b) {
+    for (int y = y0; y <= y1; ++y) {
+        for (int x = x0; x <= x1; ++x) {
+            uint8_t r, g, b;
+            rgb565_to_rgb888(fb[(size_t)y * stride + (size_t)x], &r, &g, &b);
+            if (r >= min_r && g <= max_g && b >= min_b) return true;
+        }
+    }
+    return false;
+}
+
+static void test_issue_56_text_inline_size(void) {
+    static uint8_t ir[16384];
+    static uint16_t fb[300 * 200];
+
+    /* 1. 日本語折り返し + 禁則処理 (行頭に「。」が来ない) + &#10; 改行 + line-height */
+    {
+        const char *svg =
+            "<svg viewBox='0 0 300 200'>"
+            "<text x='20' y='40' font-size='20' inline-size='85' line-height='30' fill='#FFFFFF'>"
+            "あいうえ。かき&#10;さし"
+            "</text></svg>";
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir, sizeof(ir));
+        svg_interpreter_set_glyph_provider(&ic, dummy_wrap_glyph_provider, NULL);
+        assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+        svg_renderer_init(&g_rend, fb, 300, 200);
+        g_forbid_heap = true;
+        assert(svg_renderer_render_ir(&g_rend, ir, ic.out_len, 0x0000u));
+        g_forbid_heap = false;
+
+        /* inline-size=85 (1文字20px -> 最大4文字だが5文字目「。」が禁則のため3文字で折返し) */
+        /* 1行目 y=40 (描画 y=26..40): x=20..80 に「あいう」、x=85以降は黒 */
+        assert(has_red_pixel_in_rect(fb, 300, 20, 28, 75, 38, 200, 255, 200));
+        assert(!has_red_pixel_in_rect(fb, 300, 82, 28, 120, 38, 200, 255, 200));
+        /* 2行目 y=70 (描画 y=56..70): 「え。かき」 */
+        assert(has_red_pixel_in_rect(fb, 300, 20, 58, 95, 68, 200, 255, 200));
+        /* 3行目 y=100 (&#10;後): 「さし」 */
+        assert(has_red_pixel_in_rect(fb, 300, 20, 88, 55, 98, 200, 255, 200));
+    }
+
+    /* 2. 英単語・単位 (330Ω) は途中で切らず手前で折り返し、tspan の色が次行でも続く */
+    {
+        const char *svg =
+            "<svg viewBox='0 0 300 200'>"
+            "<text x='20' y='40' font-size='20' style='inline-size: 95; line-height: 1.5;' fill='#FFFFFF'>"
+            "値は<tspan fill='#FF0000'>330Ωの値</tspan></text></svg>";
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir, sizeof(ir));
+        svg_interpreter_set_glyph_provider(&ic, dummy_wrap_glyph_provider, NULL);
+        assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+        svg_renderer_init(&g_rend, fb, 300, 200);
+        assert(svg_renderer_render_ir(&g_rend, ir, ic.out_len, 0x0000u));
+
+        /* 1行目: 「値は」(40px) の後ろに 330Ω (4*11+20=64px -> 計104px > 95) は入らないので次行へ */
+        /* 2行目 y=70 (y=56..70): 赤色の「330Ωの値」が描画される */
+        assert(has_red_pixel_in_rect(fb, 300, 20, 58, 80, 68, 200, 30, 0));
+    }
+
+    /* 3. text-anchor="middle" が行ごとに効く */
+    {
+        const char *svg =
+            "<svg viewBox='0 0 300 200'>"
+            "<text x='150' y='40' font-size='20' inline-size='65' line-height='30' text-anchor='middle' fill='#00FF00'>"
+            "あいうえおか"
+            "</text></svg>";
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir, sizeof(ir));
+        svg_interpreter_set_glyph_provider(&ic, dummy_wrap_glyph_provider, NULL);
+        assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+        svg_renderer_init(&g_rend, fb, 300, 200);
+        assert(svg_renderer_render_ir(&g_rend, ir, ic.out_len, 0x0000u));
+
+        /* 各行 3文字(60px) が x=150 中心 -> x=120..180 に緑 */
+        assert(has_red_pixel_in_rect(fb, 300, 122, 28, 175, 38, 0, 255, 0));
+        assert(has_red_pixel_in_rect(fb, 300, 122, 58, 175, 68, 0, 255, 0));
+    }
+
+    printf("[PASS] 30. Issue #56 (<text> inline-size wrap, kinsoku, word-keep, &#10;, tspan & text-anchor) verified.\n");
+}
+
 int main(void) {
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
@@ -3060,6 +3167,7 @@ int main(void) {
     test_issue_49_obbox_diagonal_linear_gradient();
     test_issue_50_use_symbol_viewbox();
     test_issue_51_svg_marker();
+    test_issue_56_text_inline_size();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }

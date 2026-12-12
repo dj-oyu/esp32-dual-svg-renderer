@@ -1696,6 +1696,9 @@ typedef struct {
     float    font_size;
     float    text_x;
     float    text_y;
+    float    text_origin_x;
+    float    text_inline_size;
+    float    text_line_height;
     float    use_w;
     float    use_h;
     uint16_t node_id;
@@ -1859,6 +1862,23 @@ static void apply_style_kv(
         if (STREQ_CI_LIT(v, v_len, "middle")) st->text_anchor = SVG_ANCHOR_MIDDLE;
         else if (STREQ_CI_LIT(v, v_len, "end")) st->text_anchor = SVG_ANCHOR_END;
         else st->text_anchor = SVG_ANCHOR_START;
+    } else if (STREQ_CI_LIT(k, k_len, "inline-size")) {
+        const char *p = v;
+        float isz = 0.0f;
+        if (parse_float_token(&p, v + v_len, &isz) && isz > 0.0f) {
+            st->text_inline_size = isz;
+        }
+    } else if (STREQ_CI_LIT(k, k_len, "line-height")) {
+        const char *p = v;
+        float lh = 0.0f;
+        if (parse_float_token(&p, v + v_len, &lh) && lh > 0.0f) {
+            while (p < v + v_len && isspace((unsigned char)*p)) p++;
+            if (p == v + v_len && lh <= 5.0f) {
+                st->text_line_height = st->font_size * lh;
+            } else {
+                st->text_line_height = lh;
+            }
+        }
     } else if (STREQ_CI_LIT(k, k_len, "display")) {
         if (STREQ_CI_LIT(v, v_len, "none")) st->skip_render = true;
     } else if (STREQ_CI_LIT(k, k_len, "visibility")) {
@@ -2363,27 +2383,69 @@ static bool finalize_shape_path(
     return true;
 }
 
-static bool emit_text_run(
+static bool is_kinsoku_head(uint32_t cp) {
+    switch (cp) {
+        case 0x3001u: /* 、 */
+        case 0x3002u: /* 。 */
+        case 0xFF0Cu: /* ， */
+        case 0xFF0Eu: /* ． */
+        case 0xFF01u: /* ！ */
+        case 0xFF1Fu: /* ？ */
+        case 0xFF1Au: /* ： */
+        case 0xFF1Bu: /* ； */
+        case 0x30FBu: /* ・ */
+        case 0x30FCu: /* ー */
+        case 0x300Du: /* 」 */
+        case 0x300Fu: /* 』 */
+        case 0xFF09u: /* ） */
+        case 0x3011u: /* 】 */
+        case 0x3015u: /* 〕 */
+        case 0x3009u: /* 〉 */
+        case 0x300Bu: /* 》 */
+        case 0x3041u: case 0x3043u: case 0x3045u: case 0x3047u: case 0x3049u: /* ぁぃぅぇぉ */
+        case 0x3063u: case 0x3083u: case 0x3085u: case 0x3087u: case 0x308Eu: /* っゃゅょゎ */
+        case 0x30A1u: case 0x30A3u: case 0x30A5u: case 0x30A7u: case 0x30A9u: /* ァィゥェォ */
+        case 0x30C3u: case 0x30E3u: case 0x30E5u: case 0x30E7u: case 0x30EEu: /* ッャュョヮ */
+        case 0x30F5u: case 0x30F6u: /* ヵヶ */
+        case '.': case ',': case '!': case '?': case ':': case ';':
+        case ')': case ']': case '}': case '%':
+        case 0x00B0u: case 0x2103u: /* ° ℃ */
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool is_word_token_cp(uint32_t cp) {
+    if (cp >= '0' && cp <= '9') return true;
+    if (cp >= 'A' && cp <= 'Z') return true;
+    if (cp >= 'a' && cp <= 'z') return true;
+    if (cp == '_' || cp == '-' || cp == '.' || cp == '%' ||
+        cp == 0x03A9u || cp == 0x2126u || cp == 0x00B5u || cp == 0x03BCu) return true; /* Ω µ μ */
+    return false;
+}
+
+static bool emit_text_slice(
     svg_interpreter_ctx_t *ctx,
     svg_state_t *st,
     const char *txt,
-    size_t txt_len
+    const char *end,
+    float start_x,
+    float start_y,
+    bool apply_anchor,
+    float *out_pen_x
 ) {
-    if (!ctx->glyph_provider || st->skip_render || st->hidden || txt_len == 0) return true;
+    if (!ctx->glyph_provider || txt >= end) {
+        if (out_pen_x) *out_pen_x = start_x;
+        return true;
+    }
 
-    /* 前後の余分な空白・改行をトリム */
-    while (txt_len > 0 && isspace((unsigned char)*txt)) { txt++; txt_len--; }
-    while (txt_len > 0 && isspace((unsigned char)txt[txt_len - 1])) { txt_len--; }
-    if (txt_len == 0) return true;
-
-    const char *end = txt + txt_len;
-
-    /* text-anchor="middle"/"end" のために事前幅計測パス (sink == NULL) を実行 */
     float total_adv = 0.0f;
-    if (st->text_anchor != SVG_ANCHOR_START) {
+    if (apply_anchor && st->text_anchor != SVG_ANCHOR_START) {
         const char *mp = txt;
         uint32_t cp = 0;
         while (decode_next_xml_codepoint(&mp, end, &cp)) {
+            if (cp == '\n' || cp == '\r') continue;
             float adv = 0.0f;
             if (ctx->glyph_provider(cp, st->font_size, NULL, NULL, &adv, ctx->glyph_user_arg)) {
                 total_adv += adv;
@@ -2391,15 +2453,16 @@ static bool emit_text_run(
         }
     }
 
-    float pen_x = st->text_x;
-    if (st->text_anchor == SVG_ANCHOR_MIDDLE) pen_x -= total_adv * 0.5f;
-    else if (st->text_anchor == SVG_ANCHOR_END) pen_x -= total_adv;
-    float pen_y = st->text_y;
+    float pen_x = start_x;
+    if (apply_anchor) {
+        if (st->text_anchor == SVG_ANCHOR_MIDDLE) pen_x -= total_adv * 0.5f;
+        else if (st->text_anchor == SVG_ANCHOR_END) pen_x -= total_adv;
+    }
+    float pen_y = start_y;
 
     float stroke_scale = fmat_avg_scale(&st->xform);
     if (stroke_scale < 1e-4f) stroke_scale = 1.0f;
 
-    /* Issue #14: テキストラン単位でペイント状態を 1 回だけ発行し、既出グリフは REPLAY_PATH で再利用 */
     size_t run_save_len = ctx->out_len;
     if (!emit_paint_state(ctx, NULL, st, stroke_scale)) return false;
     bool run_emitted_any = false;
@@ -2413,12 +2476,12 @@ static bool emit_text_run(
     const char *p = txt;
     uint32_t cp = 0;
     while (decode_next_xml_codepoint(&p, end, &cp)) {
+        if (cp == '\n' || cp == '\r') continue;
         float base_x = st->xform.a * pen_x + st->xform.c * pen_y + st->xform.tx;
         float base_y = st->xform.b * pen_x + st->xform.d * pen_y + st->xform.ty;
         q16_16_t qbase_x = clamp_f_to_q16(base_x);
         q16_16_t qbase_y = clamp_f_to_q16(base_y);
 
-        /* 同一グリフ（符号点・サイズ・線形変換一致）がキャッシュにあれば 13B の REPLAY_PATH で再利用 */
         int hit = -1;
         for (size_t ci = 0; ci < ctx->glyph_cache_count; ++ci) {
             if (ctx->glyph_cache[ci].codepoint == cp &&
@@ -2462,38 +2525,152 @@ static bool emit_text_run(
         float adv = 0.0f;
         bool ok = ctx->glyph_provider(cp, st->font_size, &k_glyph_sink, &gctx, &adv, ctx->glyph_user_arg);
         if (ctx->last_error == SVG_ERR_IR_OVERFLOW) return false;
-
         if (ok && gctx.emitted_any) {
-            size_t glyph_byte_len = ctx->out_len - glyph_start_off;
-            if (ctx->glyph_cache_count < SVG_MAX_GLYPH_CACHE &&
-                glyph_start_off <= 0xFFFFu &&
-                glyph_byte_len > 13u &&
-                glyph_byte_len <= 0xFFFFu) {
-                size_t ci = ctx->glyph_cache_count++;
-                ctx->glyph_cache[ci].codepoint = cp;
-                ctx->glyph_cache[ci].font_size_q16 = fs_q16;
-                ctx->glyph_cache[ci].a = ma_q16;
-                ctx->glyph_cache[ci].b = mb_q16;
-                ctx->glyph_cache[ci].c = mc_q16;
-                ctx->glyph_cache[ci].d = md_q16;
-                ctx->glyph_cache[ci].origin_x = qbase_x;
-                ctx->glyph_cache[ci].origin_y = qbase_y;
-                ctx->glyph_cache[ci].advance = adv;
-                ctx->glyph_cache[ci].start_off = (uint16_t)glyph_start_off;
-                ctx->glyph_cache[ci].byte_len = (uint16_t)glyph_byte_len;
-            }
             if (!emit_u8(ctx, IR_OP_DRAW_PATH)) return false;
             run_emitted_any = true;
-        } else {
-            ctx->out_len = glyph_start_off;
+            size_t glyph_byte_len = ctx->out_len - 1u - glyph_start_off;
+            if (glyph_byte_len > 0u && glyph_byte_len <= 0xFFFFu &&
+                ctx->glyph_cache_count < SVG_MAX_GLYPH_CACHE) {
+                size_t idx = ctx->glyph_cache_count++;
+                ctx->glyph_cache[idx].codepoint = cp;
+                ctx->glyph_cache[idx].font_size_q16 = fs_q16;
+                ctx->glyph_cache[idx].a = ma_q16;
+                ctx->glyph_cache[idx].b = mb_q16;
+                ctx->glyph_cache[idx].c = mc_q16;
+                ctx->glyph_cache[idx].d = md_q16;
+                ctx->glyph_cache[idx].origin_x = qbase_x;
+                ctx->glyph_cache[idx].origin_y = qbase_y;
+                ctx->glyph_cache[idx].start_off = (uint16_t)glyph_start_off;
+                ctx->glyph_cache[idx].byte_len = (uint16_t)glyph_byte_len;
+                ctx->glyph_cache[idx].advance = adv;
+            }
         }
-        pen_x += adv;
+        if (ok) pen_x += adv;
     }
 
     if (!run_emitted_any) {
         ctx->out_len = run_save_len;
     }
+    if (out_pen_x) *out_pen_x = pen_x;
+    return true;
+}
 
+static SVG_NOINLINE bool emit_wrapped_text_run(
+    svg_interpreter_ctx_t *ctx,
+    svg_state_t *st,
+    const char *txt,
+    const char *end
+) {
+    float line_h = (st->text_line_height > 0.0f) ? st->text_line_height : (st->font_size * 1.35f);
+    float origin_x = st->text_origin_x;
+    float max_w = st->text_inline_size;
+
+    float cur_x = st->text_x;
+    float cur_y = st->text_y;
+    float cur_w = (cur_x > origin_x) ? (cur_x - origin_x) : 0.0f;
+    bool line_has_anchor = (cur_w <= 1e-4f);
+
+    const char *line_s = txt;
+    const char *p = txt;
+    const char *last_brk_end = NULL;
+    const char *last_brk_next = NULL;
+    uint32_t prev_cp = 0u;
+    const char *prev_char_s = txt;
+
+    while (p < end) {
+        const char *char_s = p;
+        uint32_t cp = 0u;
+        if (!decode_next_xml_codepoint(&p, end, &cp)) break;
+        if (cp == '\r') continue;
+
+        if (cp == '\n') {
+            float dummy_px = cur_x;
+            if (!emit_text_slice(ctx, st, line_s, char_s, cur_x, cur_y, line_has_anchor, &dummy_px)) return false;
+            cur_x = origin_x;
+            cur_y += line_h;
+            cur_w = 0.0f;
+            line_has_anchor = true;
+            line_s = p;
+            last_brk_end = NULL;
+            last_brk_next = NULL;
+            prev_cp = 0u;
+            prev_char_s = p;
+            continue;
+        }
+
+        if (prev_cp != 0u && !is_kinsoku_head(cp)) {
+            if (prev_cp == ' ' || prev_cp == '\t') {
+                last_brk_end = prev_char_s;
+                last_brk_next = char_s;
+            } else if (!(is_word_token_cp(prev_cp) && is_word_token_cp(cp))) {
+                last_brk_end = char_s;
+                last_brk_next = char_s;
+            }
+        }
+
+        float adv = 0.0f;
+        (void)ctx->glyph_provider(cp, st->font_size, NULL, NULL, &adv, ctx->glyph_user_arg);
+
+        if (cur_w + adv > max_w + 1e-4f && char_s > line_s) {
+            const char *emit_end = char_s;
+            const char *next_start = char_s;
+            if (last_brk_next && last_brk_next > line_s) {
+                emit_end = last_brk_end;
+                next_start = last_brk_next;
+            }
+            while (emit_end > line_s && (emit_end[-1] == ' ' || emit_end[-1] == '\t')) emit_end--;
+            float dummy_px = cur_x;
+            if (!emit_text_slice(ctx, st, line_s, emit_end, cur_x, cur_y, line_has_anchor, &dummy_px)) return false;
+
+            cur_x = origin_x;
+            cur_y += line_h;
+            cur_w = 0.0f;
+            line_has_anchor = true;
+            while (next_start < end && (*next_start == ' ' || *next_start == '\t')) next_start++;
+            line_s = next_start;
+            p = next_start;
+            last_brk_end = NULL;
+            last_brk_next = NULL;
+            prev_cp = 0u;
+            prev_char_s = next_start;
+            continue;
+        }
+
+        cur_w += adv;
+        prev_cp = cp;
+        prev_char_s = char_s;
+    }
+
+    if (line_s < end) {
+        float out_px = cur_x;
+        if (!emit_text_slice(ctx, st, line_s, end, cur_x, cur_y, line_has_anchor, &out_px)) return false;
+        st->text_x = out_px;
+    } else {
+        st->text_x = cur_x;
+    }
+    st->text_y = cur_y;
+    return true;
+}
+
+static SVG_NOINLINE bool emit_text_run(
+    svg_interpreter_ctx_t *ctx,
+    svg_state_t *st,
+    const char *txt,
+    size_t txt_len
+) {
+    if (!ctx->glyph_provider || st->skip_render || st->hidden || txt_len == 0) return true;
+
+    while (txt_len > 0 && isspace((unsigned char)*txt)) { txt++; txt_len--; }
+    while (txt_len > 0 && isspace((unsigned char)txt[txt_len - 1])) { txt_len--; }
+    if (txt_len == 0) return true;
+
+    const char *end = txt + txt_len;
+    if (st->text_inline_size > 0.0f) {
+        return emit_wrapped_text_run(ctx, st, txt, end);
+    }
+
+    float pen_x = st->text_x;
+    if (!emit_text_slice(ctx, st, txt, end, st->text_x, st->text_y, true, &pen_x)) return false;
     st->text_x = pen_x;
     return true;
 }
@@ -4652,16 +4829,15 @@ static bool compile_xml_fragment(
             if (cp_val && extract_url_ref_id(cp_val, cp_vlen, &ref_id, &ref_len)) {
                 const svg_def_elem_t *cp_def = find_def_elem(defs, ref_id, ref_len);
                 if (cp_def) {
-                    svg_state_t clip_st = cur;
-                    clip_st.clip_geom_only = true;
-                    clip_st.clip_rule = IR_FILL_NONZERO;
-                    clip_st.anim_node_idx = -1;
-                    clip_st.emitted_begin_node = false;
-                    clip_st.emitted_push_clip = false;
-                    clip_st.emitted_push_mask = false;
-                    clip_st.skip_render = false;
-                    clip_st.hidden = false;
-                    stack[sp + 1] = clip_st;
+                    stack[sp + 1] = cur;
+                    stack[sp + 1].clip_geom_only = true;
+                    stack[sp + 1].clip_rule = IR_FILL_NONZERO;
+                    stack[sp + 1].anim_node_idx = -1;
+                    stack[sp + 1].emitted_begin_node = false;
+                    stack[sp + 1].emitted_push_clip = false;
+                    stack[sp + 1].emitted_push_mask = false;
+                    stack[sp + 1].skip_render = false;
+                    stack[sp + 1].hidden = false;
                     size_t before_clip_len = ctx->out_len;
                     if (!compile_xml_fragment(ctx, grads, defs, root_xml, root_xml_len,
                                               cp_def->elem_start, cp_def->elem_len,
@@ -4721,24 +4897,23 @@ static bool compile_xml_fragment(
                     if (!emit_u8(ctx, IR_OP_PUSH_MASK) || !emit_u16(ctx, 0u)) return false;
                     size_t mask_body_start = ctx->out_len;
 
-                    svg_state_t mask_st = cur;
-                    mask_st.fill_rgba = 0x000000FFu;
-                    mask_st.has_fill = true;
-                    mask_st.fill_grad_idx = -1;
-                    mask_st.stroke_rgba = 0u;
-                    mask_st.has_stroke = false;
-                    mask_st.opacity = 1.0f;
-                    mask_st.fill_opacity = 1.0f;
-                    mask_st.stroke_opacity = 1.0f;
-                    mask_st.anim_node_idx = -1;
-                    mask_st.emitted_begin_node = false;
-                    mask_st.emitted_push_clip = false;
-                    mask_st.emitted_push_mask = false;
-                    mask_st.clip_geom_only = false;
-                    mask_st.in_mask_def = true;
-                    mask_st.skip_render = false;
-                    mask_st.hidden = false;
-                    stack[sp + 1] = mask_st;
+                    stack[sp + 1] = cur;
+                    stack[sp + 1].fill_rgba = 0x000000FFu;
+                    stack[sp + 1].has_fill = true;
+                    stack[sp + 1].fill_grad_idx = -1;
+                    stack[sp + 1].stroke_rgba = 0u;
+                    stack[sp + 1].has_stroke = false;
+                    stack[sp + 1].opacity = 1.0f;
+                    stack[sp + 1].fill_opacity = 1.0f;
+                    stack[sp + 1].stroke_opacity = 1.0f;
+                    stack[sp + 1].anim_node_idx = -1;
+                    stack[sp + 1].emitted_begin_node = false;
+                    stack[sp + 1].emitted_push_clip = false;
+                    stack[sp + 1].emitted_push_mask = false;
+                    stack[sp + 1].clip_geom_only = false;
+                    stack[sp + 1].in_mask_def = true;
+                    stack[sp + 1].skip_render = false;
+                    stack[sp + 1].hidden = false;
 
                     uint8_t saved_cap = ctx->last_stroke_cap;
                     uint8_t saved_join = ctx->last_stroke_join;
@@ -4906,6 +5081,7 @@ static bool compile_xml_fragment(
             if (is_root_text) {
                 cur.text_x = attr_length(attrs, attr_count, "x", vb_w, 0.0f);
                 cur.text_y = attr_length(attrs, attr_count, "y", vb_h, 0.0f);
+                cur.text_origin_x = cur.text_x;
             } else {
                 if (find_attr(attrs, attr_count, "x")) cur.text_x = attr_length(attrs, attr_count, "x", vb_w, cur.text_x);
                 if (find_attr(attrs, attr_count, "y")) cur.text_y = attr_length(attrs, attr_count, "y", vb_h, cur.text_y);
