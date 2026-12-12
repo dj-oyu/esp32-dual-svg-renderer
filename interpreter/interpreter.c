@@ -4829,16 +4829,15 @@ static bool compile_xml_fragment(
             if (cp_val && extract_url_ref_id(cp_val, cp_vlen, &ref_id, &ref_len)) {
                 const svg_def_elem_t *cp_def = find_def_elem(defs, ref_id, ref_len);
                 if (cp_def) {
-                    svg_state_t clip_st = cur;
-                    clip_st.clip_geom_only = true;
-                    clip_st.clip_rule = IR_FILL_NONZERO;
-                    clip_st.anim_node_idx = -1;
-                    clip_st.emitted_begin_node = false;
-                    clip_st.emitted_push_clip = false;
-                    clip_st.emitted_push_mask = false;
-                    clip_st.skip_render = false;
-                    clip_st.hidden = false;
-                    stack[sp + 1] = clip_st;
+                    stack[sp + 1] = cur;
+                    stack[sp + 1].clip_geom_only = true;
+                    stack[sp + 1].clip_rule = IR_FILL_NONZERO;
+                    stack[sp + 1].anim_node_idx = -1;
+                    stack[sp + 1].emitted_begin_node = false;
+                    stack[sp + 1].emitted_push_clip = false;
+                    stack[sp + 1].emitted_push_mask = false;
+                    stack[sp + 1].skip_render = false;
+                    stack[sp + 1].hidden = false;
                     size_t before_clip_len = ctx->out_len;
                     if (!compile_xml_fragment(ctx, grads, defs, root_xml, root_xml_len,
                                               cp_def->elem_start, cp_def->elem_len,
@@ -4898,24 +4897,23 @@ static bool compile_xml_fragment(
                     if (!emit_u8(ctx, IR_OP_PUSH_MASK) || !emit_u16(ctx, 0u)) return false;
                     size_t mask_body_start = ctx->out_len;
 
-                    svg_state_t mask_st = cur;
-                    mask_st.fill_rgba = 0x000000FFu;
-                    mask_st.has_fill = true;
-                    mask_st.fill_grad_idx = -1;
-                    mask_st.stroke_rgba = 0u;
-                    mask_st.has_stroke = false;
-                    mask_st.opacity = 1.0f;
-                    mask_st.fill_opacity = 1.0f;
-                    mask_st.stroke_opacity = 1.0f;
-                    mask_st.anim_node_idx = -1;
-                    mask_st.emitted_begin_node = false;
-                    mask_st.emitted_push_clip = false;
-                    mask_st.emitted_push_mask = false;
-                    mask_st.clip_geom_only = false;
-                    mask_st.in_mask_def = true;
-                    mask_st.skip_render = false;
-                    mask_st.hidden = false;
-                    stack[sp + 1] = mask_st;
+                    stack[sp + 1] = cur;
+                    stack[sp + 1].fill_rgba = 0x000000FFu;
+                    stack[sp + 1].has_fill = true;
+                    stack[sp + 1].fill_grad_idx = -1;
+                    stack[sp + 1].stroke_rgba = 0u;
+                    stack[sp + 1].has_stroke = false;
+                    stack[sp + 1].opacity = 1.0f;
+                    stack[sp + 1].fill_opacity = 1.0f;
+                    stack[sp + 1].stroke_opacity = 1.0f;
+                    stack[sp + 1].anim_node_idx = -1;
+                    stack[sp + 1].emitted_begin_node = false;
+                    stack[sp + 1].emitted_push_clip = false;
+                    stack[sp + 1].emitted_push_mask = false;
+                    stack[sp + 1].clip_geom_only = false;
+                    stack[sp + 1].in_mask_def = true;
+                    stack[sp + 1].skip_render = false;
+                    stack[sp + 1].hidden = false;
 
                     uint8_t saved_cap = ctx->last_stroke_cap;
                     uint8_t saved_join = ctx->last_stroke_join;
