@@ -2709,8 +2709,18 @@ static void *pool_take(svg_render_scratch_t *ctx, size_t bytes) {
 /* =========================================================================
  * まとめて掛ける不透明度 (IR_OP_PUSH_GROUP)
  * ========================================================================= */
-/* 下地を控える。場所がなく、行を減らしてやり直せるなら false */
-static bool group_open(svg_render_scratch_t *ctx, const render_target_t *rt, const svg_path_box_t *box,
+#define SVG_RENDER_GROUP_MIN_ROWS 4u /* これより細くなるなら、外側から行を減らす */
+
+static void group_save(const render_target_t *rt, svg_render_group_t *g) {
+    for (uint32_t y = g->y0; y < g->y1; ++y) {
+        memcpy(g->back + (size_t)(y - g->y0) * g->stride,
+               rt->fb + (size_t)(y - rt->band_y) * (size_t)rt->stride_px + g->x0, (size_t)(g->x1 - g->x0) * 2u);
+    }
+}
+
+/* 下地を控える。場所がなく、行を減らしてやり直せるなら false。
+ * 控えが入りきらないときは行を分け、rt を最初の分だけに狭める (続きは group_close が始める) */
+static bool group_open(svg_render_scratch_t *ctx, render_target_t *rt, const svg_path_box_t *box,
                        uint32_t opacity, uint8_t *io_each, svg_render_group_t *g) {
     memset(g, 0, sizeof(*g));
     g->pool_mark = ctx->pool_used;
@@ -2728,16 +2738,28 @@ static bool group_open(svg_render_scratch_t *ctx, const render_target_t *rt, con
         g->skip = (uint8_t)(x0 & 7);
         x0 &= ~7; /* 8 画素ずつの命令が使えるように、画面と並びをそろえる */
         const uint32_t stride = (uint32_t)(x1 - x0 + 7) & ~7u;
-        uint16_t *back = (uint16_t *)pool_take(ctx, (size_t)stride * (size_t)(y1 - y0) * 2u);
-        if (back) {
+        uint32_t rows = (uint32_t)(y1 - y0);
+        const uint32_t room = SVG_RENDER_POOL_BYTES - ctx->pool_used;
+        if (rows * stride * 2u > room) {
+            /* 中身にもグループやマスクがあるかもしれないので、少し残す */
+            const uint32_t fit = room / 4u * 3u / (stride * 2u);
+            if (fit >= SVG_RENDER_GROUP_MIN_ROWS || (fit > 0u && !ctx->may_split)) rows = fit;
+        }
+        g->back = (uint16_t *)pool_take(ctx, (size_t)stride * rows * 2u);
+        if (g->back) {
             g->x0 = (uint16_t)x0; g->x1 = (uint16_t)x1;
-            g->y0 = (uint16_t)y0; g->y1 = (uint16_t)y1;
+            g->y0 = (uint16_t)y0; g->y1 = (uint16_t)((uint32_t)y0 + rows);
             g->stride = (uint16_t)stride;
-            for (int32_t y = y0; y < y1; ++y) {
-                memcpy(back + (size_t)(y - y0) * stride,
-                       rt->fb + (size_t)(y - (int32_t)rt->band_y) * (size_t)rt->stride_px + x0, (size_t)(x1 - x0) * 2u);
+            g->rows = (uint16_t)rows;
+            g->next_y = g->y1;
+            g->end_y = (uint16_t)y1;
+            g->clip_y0 = rt->clip_y0;
+            g->clip_y1 = rt->clip_y1;
+            if (g->next_y < g->end_y) {
+                rt->clip_y0 = g->y0;
+                rt->clip_y1 = g->y1;
             }
-            g->back = back;
+            group_save(rt, g);
             return true;
         }
         if (ctx->want_split) return false;
@@ -2746,7 +2768,8 @@ static bool group_open(svg_render_scratch_t *ctx, const render_target_t *rt, con
     return true;
 }
 
-static void group_close(svg_render_scratch_t *ctx, const render_target_t *rt, uint8_t *io_each, const svg_render_group_t *g) {
+/* 中身を描き終えた。行が残っていれば、次の分を控えて true を返す (中身をもう 1 度描く) */
+static bool group_close(svg_render_scratch_t *ctx, render_target_t *rt, uint8_t *io_each, svg_render_group_t *g) {
     if (g->back) {
         for (uint32_t y = g->y0; y < g->y1; ++y) {
             /* 範囲の外は、ほかのコアが描いているかもしれないので書かない */
@@ -2754,9 +2777,21 @@ static void group_close(svg_render_scratch_t *ctx, const render_target_t *rt, ui
                         g->back + (size_t)(y - g->y0) * g->stride + g->skip, (size_t)(g->x1 - g->x0) - g->skip, g->opacity,
                         (uint32_t)g->x0 + g->skip, y, ctx->dither, rt->swap);
         }
+        if (g->next_y < g->end_y) { /* 残りの行のために、中身をもう 1 度描く */
+            g->y0 = g->next_y;
+            g->y1 = (uint16_t)((g->end_y - g->y0 > g->rows) ? g->y0 + g->rows : g->end_y);
+            g->next_y = g->y1;
+            rt->clip_y0 = g->y0;
+            rt->clip_y1 = g->y1;
+            group_save(rt, g);
+            return true;
+        }
+        rt->clip_y0 = g->clip_y0;
+        rt->clip_y1 = g->clip_y1;
     }
     *io_each = g->outer;
     ctx->pool_used = g->pool_mark;
+    return false;
 }
 
 /* pos は命令の次。end は POP_GROUP の位置。taken: ノードの不透明度をここで使った */
@@ -3260,9 +3295,10 @@ static SVG_FX_NOINLINE bool draw_filter(svg_render_scratch_t *ctx, const svg_ren
             break;
         }
         sub.each = each;
-        ok = render_part(ctx, nt, ir_buf, f->end, rt.fb, rt.clip_x0, rt.clip_x1, rt.band_y,
-                         (uint16_t)(rt.band_end_y - rt.band_y), rt.stride_px, 0u, &moved, NULL, &sub);
-        group_close(ctx, &rt, &each, &g);
+        do {
+            ok = render_part(ctx, nt, ir_buf, f->end, rt.fb, rt.clip_x0, rt.clip_x1, rt.band_y,
+                             (uint16_t)(rt.band_end_y - rt.band_y), rt.stride_px, 0u, &moved, NULL, &sub);
+        } while (group_close(ctx, &rt, &each, &g) && ok);
     }
     ctx->clip_row_y = -1;
     return ok;
@@ -3489,11 +3525,19 @@ static bool render_part(
                 if (taken) node_stack[nsp].opacity_taken = true;
                 if (ctx->group_used >= IR_MAX_PATH_DEPTH ||
                     !group_open(ctx, &rt, cur_box, opacity, &each, &ctx->groups[ctx->group_used])) return false;
-                ctx->group_used++;
+                ctx->groups[ctx->group_used].body = (uint32_t)pos;
+                ctx->groups[ctx->group_used++].box = box;
                 break;
             }
             case IR_OP_POP_GROUP: {
-                if (ctx->group_used > group_base) group_close(ctx, &rt, &each, &ctx->groups[--ctx->group_used]);
+                if (ctx->group_used <= group_base) break;
+                svg_render_group_t *g = &ctx->groups[ctx->group_used - 1u];
+                if (group_close(ctx, &rt, &each, g)) { /* 残りの行を描きに戻る */
+                    pos = g->body;
+                    box = g->box;
+                } else {
+                    ctx->group_used--;
+                }
                 break;
             }
             case IR_OP_FILTER: {
@@ -3886,7 +3930,10 @@ static bool render_part(
         }
     }
 
-    while (ctx->group_used > group_base) group_close(ctx, &rt, &each, &ctx->groups[--ctx->group_used]);
+    while (ctx->group_used > group_base) {
+        while (group_close(ctx, &rt, &each, &ctx->groups[ctx->group_used - 1u])) {}
+        ctx->group_used--;
+    }
     if (mask_n > 0u) ctx->pool_used = masks[0].pool_mark;
     if (sub) {
         ctx->clip_depth = saved_clip_depth;

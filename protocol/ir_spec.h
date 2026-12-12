@@ -85,7 +85,8 @@ typedef enum {
     IR_OP_PUSH_MASK     = 0x14, /* byte_len (uint16_t) + マスク用 IR 列 (輝度 -> アルファ) */
     IR_OP_POP_MASK      = 0x15, /* マスクスタックを 1 段ポップ */
     /* 中身を不透明度 1 で重ねた結果に、まとめて不透明度を掛ける。
-     * opacity (u8), flags (u8), byte_len (u16: 中身の長さ), 中身, IR_OP_POP_GROUP */
+     * opacity (u8), flags (u8), byte_len (u16: 中身の長さ), 中身, IR_OP_POP_GROUP。
+     * 中身は、行を分けて何度か描くことがある。前の中身や外側の描画状態に頼らず、要る状態を中で指定する */
     IR_OP_PUSH_GROUP    = 0x16,
     IR_OP_POP_GROUP     = 0x17,
     /* ir_filter_head_t, 値 (q16_16_t) x param_count, ir_filter_layer_t x layer_count, 中身, IR_OP_END_FILTER。

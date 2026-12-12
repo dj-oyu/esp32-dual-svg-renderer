@@ -5890,6 +5890,7 @@ static SVG_NOINLINE bool open_group(svg_interpreter_ctx_t *ctx, svg_state_t *cur
     if (!emit_u8(ctx, IR_OP_PUSH_GROUP) || !emit_u8(ctx, (uint8_t)(opacity * 255.0f + 0.5f)) ||
         !emit_u8(ctx, moves ? IR_GROUP_NODE_OPACITY : 0u) || !emit_u16(ctx, 0u)) return false;
     ctx->effects[ctx->effect_count - 1u].group_body = (uint32_t)ctx->out_len;
+    ctx->last_stroke_cap = 0xFFu; /* 中身は何度か描かれることがあるので、線の端の形も中で指定し直す */
     cur->emitted_group = true;
     cur->opacity = 1.0f;
     return true;

@@ -52,7 +52,7 @@ typedef struct {
     uint8_t flags;
 } svg_render_seg_t;
 
-typedef struct {
+typedef struct svg_path_box {
     uint32_t start_off;      /* 最初の形の命令 */
     uint32_t end_off : 24;   /* DRAW_PATH の次 */
     uint32_t flags : 8;      /* SVG_PATH_BOX_* */
@@ -172,6 +172,11 @@ typedef struct {
     uint8_t   opacity;
     uint8_t   outer;     /* 外側の、1 つずつ掛ける不透明度 */
     uint8_t   skip;      /* x0 は 8 の倍数。そこから範囲の左端までの画素数 */
+    /* 下地の控えが pool に入りきらないときは、行を分けて中身を何度か描く */
+    uint16_t  next_y, rows, end_y;      /* 次に描く行、1 度に描く行数、終わりの行 */
+    uint16_t  clip_y0, clip_y1;         /* 外側の範囲 */
+    uint32_t  body;                     /* 中身の始まり */
+    const struct svg_path_box *box;     /* そこでの次の範囲 */
 } svg_render_group_t;
 
 /**
