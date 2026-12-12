@@ -17,7 +17,8 @@ extern "C" {
 
 #define IR_MAGIC            0x53564732u /* "SVG2" */
 /* v4: IR_PKT_NODE_STYLE に opacity_u8 / visible / 継承マスクを追加 (20B) */
-#define IR_PROTOCOL_VERSION 4u
+/* v5: IR_OP_PATH_MORPH / IR_OP_PATH_DASH と IR_PKT_NODE_PATH を追加 (線の形と破線位相のアニメーション) */
+#define IR_PROTOCOL_VERSION 5u
 
 /* ハードウェアメモリ予算の境界定数 */
 #define IR_MAX_BUFFER_BYTES (64u * 1024u)
@@ -67,7 +68,8 @@ typedef enum {
     IR_PKT_SCENE_FULL   = 0x01, /* シーン全体のバイナリIR転送 (A/Bバッファ切替) */
     IR_PKT_NODE_XFORM   = 0x02, /* 特定ノードの動的アフィン変換行列のみ更新 */
     IR_PKT_NODE_STYLE   = 0x03, /* 特定ノードの色・線幅のみ更新 */
-    IR_PKT_FRAME_COMMIT = 0x04  /* 描画トリガー / バッファフリップ指示 */
+    IR_PKT_FRAME_COMMIT = 0x04, /* 描画トリガー / バッファフリップ指示 */
+    IR_PKT_NODE_PATH    = 0x05  /* 特定ノードのパス形状の混合係数・破線位相のみ更新 */
 } ir_packet_type_t;
 
 /* 描画オペコード (Interpreterによりすべて直線と三次ベジェへ正規化済み) */
@@ -94,6 +96,9 @@ typedef enum {
     IR_OP_REL_QUAD_TO   = 0x37, /* dx1, dy1, dx, dy (int16_t Q10.6 x 4) */
     IR_OP_REL_CUBIC_TO  = 0x38, /* dx1, dy1, dx2, dy2, dx, dy (int16_t Q10.6 x 6) */
     IR_OP_REPLAY_PATH   = 0x39, /* start_off(u16), byte_len(u16), dx(q16), dy(q16) */
+    /* 次の IR_OP_DRAW_PATH / IR_OP_PUSH_CLIP までの 1 パスだけに効く修飾。ジオメトリ命令の直前に置く */
+    IR_OP_PATH_MORPH    = 0x3A, /* key_count(u8), shift(u8), pt_count(u16), [dx, dy (int16_t)] x pt_count x key_count */
+    IR_OP_PATH_DASH     = 0x3B, /* count(u8), offset(q16), len(q16) x count。長さはパス座標系 */
     IR_OP_DRAW_PATH     = 0x40  /* 現在のパスをFill/Strokeで確定描画 */
 } ir_opcode_t;
 
@@ -144,11 +149,30 @@ typedef struct __attribute__((packed)) {
     uint16_t reserved;
 } ir_node_style_payload_t;
 
+/* 動的パス形状パケットペイロード (28 bytes)
+ * 直後のパスの i 番目の点 = 元の点 + Σ_j weight[j] * (delta[key[j]][i] << shift)
+ *   key は 1 始まり (IR_OP_PATH_MORPH の並び順)。key = 0 の項は無視する。
+ * 2 つの形の補間 (d / points) は重み (1-f, f)、x1 や rx のように形が線形に変わる属性は
+ * 「1 増やしたときの差」に変化量を掛けて足す。どちらも同じ式で表せる。 */
+#define IR_MORPH_MAX_TERMS          4u
+#define IR_MAX_DASH_ENTRIES         16u
+#define IR_PATH_FLAG_DASH_OFFSET    (1u << 0) /* dash_offset で IR_OP_PATH_DASH の offset を置き換える */
+
+typedef struct __attribute__((packed)) {
+    uint16_t node_id;
+    uint8_t  term_count;
+    uint8_t  flags;
+    uint8_t  key[IR_MORPH_MAX_TERMS];
+    q16_16_t weight[IR_MORPH_MAX_TERMS];
+    q16_16_t dash_offset;
+} ir_node_path_payload_t;
+
 /* バイナリレイアウト不変条件 (コンパイル時強制) */
 IR_STATIC_ASSERT(sizeof(ir_matrix2d_t) == 24, matrix2d_size_24);
 IR_STATIC_ASSERT(sizeof(ir_packet_header_t) == 16, packet_header_size_16);
 IR_STATIC_ASSERT(sizeof(ir_node_xform_payload_t) == 28, node_xform_payload_size_28);
 IR_STATIC_ASSERT(sizeof(ir_node_style_payload_t) == 20, node_style_payload_size_20);
+IR_STATIC_ASSERT(sizeof(ir_node_path_payload_t) == 28, node_path_payload_size_28);
 
 #ifdef __cplusplus
 }

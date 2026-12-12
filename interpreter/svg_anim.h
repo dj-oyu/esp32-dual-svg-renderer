@@ -10,12 +10,18 @@
 extern "C" {
 #endif
 
+/* 1 シーンで動かせる量。メモリに余裕があれば、ビルド時に -D で増やせる */
+#ifndef SVG_ANIM_MAX_NODES
 #define SVG_ANIM_MAX_NODES        32u
+#endif
+#ifndef SVG_ANIM_MAX_TRACKS
 #define SVG_ANIM_MAX_TRACKS       48u
+#endif
 #define SVG_ANIM_MAX_KEYS         12u
 #define SVG_ANIM_MAX_BEGINS       4u
 #define SVG_ANIM_MAX_MOTION_PATHS 8u
 #define SVG_ANIM_MAX_MOTION_PTS   64u
+#define SVG_ANIM_MAX_MORPH_KEYS   24u /* 1 ノードの d / points に書ける値の合計 (全トラック) */
 
 typedef enum {
     SVG_ANIM_PROP_NONE = 0,
@@ -36,8 +42,18 @@ typedef enum {
     SVG_ANIM_ATTR_OPACITY,
     SVG_ANIM_ATTR_FILL_OPACITY,
     SVG_ANIM_ATTR_STROKE_OPACITY,
-    SVG_ANIM_ATTR_VISIBILITY
+    SVG_ANIM_ATTR_VISIBILITY,
+    SVG_ANIM_PATH_SHAPE,      /* <path d> / <polyline points> / <polygon points> */
+    SVG_ANIM_PATH_X1,         /* ここから SVG_ANIM_PATH_RY まで geom_key[] の並びと同じ */
+    SVG_ANIM_PATH_Y1,
+    SVG_ANIM_PATH_X2,
+    SVG_ANIM_PATH_Y2,
+    SVG_ANIM_PATH_RX,
+    SVG_ANIM_PATH_RY,
+    SVG_ANIM_PATH_DASHOFFSET
 } svg_anim_prop_t;
+
+#define SVG_ANIM_GEOM_ATTRS 6u
 
 typedef enum {
     SVG_ANIM_CALC_LINEAR = 0,
@@ -87,11 +103,23 @@ typedef struct {
     bool     base_visible;
     bool     has_xform_anim;
     bool     has_style_anim;
+    /* IR_OP_PATH_MORPH を伴うノードの対応表 (形の番号は 0 = 元の形, 1.. = 差分の並び順) */
+    bool     has_path_anim;
+    uint8_t  morph_map[SVG_ANIM_MAX_MORPH_KEYS]; /* 出現順の値 -> 形の番号 (0xFF = 使えない) */
+    uint16_t morph_src[SVG_ANIM_MAX_MORPH_KEYS]; /* 値の文字列の番地の下位 16 bit (コンパイル時の照合用) */
+    uint8_t  morph_count;                        /* morph_map の使用数 */
+    uint8_t  geom_key[SVG_ANIM_GEOM_ATTRS];      /* x1,y1,x2,y2,rx,ry を 1 増やす差分の番号 (0 = なし) */
+    float    base_geom[SVG_ANIM_GEOM_ATTRS];
+    float    base_dash_offset;
+    float    dash_scale;                         /* stroke-dashoffset の単位 -> パス座標系 */
+    bool     has_dash;
     /* 差分送出用キャッシュ */
     bool                    has_emitted_xform;
     bool                    has_emitted_style;
+    bool                    has_emitted_path;
     ir_matrix2d_t           last_xform;
     ir_node_style_payload_t last_style;
+    ir_node_path_payload_t  last_path;
 } svg_anim_node_t;
 
 typedef struct {
@@ -161,8 +189,19 @@ bool svg_anim_eval_node(
 );
 
 /**
+ * 指定時刻 t_ms における 1 ノード分のパス形状（混合係数・破線位相）を評価する。
+ * 形のアニメーションを持たないノードでは false を返す。
+ */
+bool svg_anim_eval_node_path(
+    const svg_anim_timeline_t *tl,
+    size_t node_idx,
+    float t_ms,
+    ir_node_path_payload_t *out_path
+);
+
+/**
  * 時刻 t_ms で全アニメ対象ノードを評価し、前回送出値から変化したノードのみ
- * IR_PKT_NODE_XFORM / IR_PKT_NODE_STYLE パケットを sink へ送出する。
+ * IR_PKT_NODE_XFORM / IR_PKT_NODE_STYLE / IR_PKT_NODE_PATH パケットを sink へ送出する。
  * send_commit が true かつ 1 件以上送出した場合、末尾に IR_PKT_FRAME_COMMIT も送出する。
  * 戻り値: 送出した総パケット数（引数不正・バッファ不足・sink 失敗時は -1）。
  */

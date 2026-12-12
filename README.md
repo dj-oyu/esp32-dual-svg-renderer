@@ -76,6 +76,12 @@ git submodule add https://github.com/dj-oyu/esp32-dual-svg-renderer.git componen
 - **`<text>` / `<tspan>`（TrueType 輪郭展開）**: `svg_interpreter_set_glyph_provider()` に任意のコールバックを登録可能。付属の `svg_ttf_provider.h`（`guition-jc4880p443c` の `mu_ttf` 設計にならったゼロヒープ TrueType リーダー）を使えば、フラッシュ上の `.ttf` をそのまま渡せます。
 - **アンチエイリアス（ON/OFF 切替）**: `svg_renderer_set_antialias(&ctx, true)` で 1 行静的スクラッチによる解析的面積被覆 AA（`font-rs` 方式）と 1px 距離フェザリング・ストローク AA を有効化できます（ゼロヒープ）。
 - **帯（バンド）描画 & バイトスワップ**: `svg_renderer_render_active_band()` で `320×10` などの帯バッファへフルフレームとビット一致で描画でき、`svg_renderer_set_byte_swap(&ctx, true)` で SPI LCD 向け Big-Endian RGB565 出力に対応します。
+- **アニメーション（`<animate>` / `<animateTransform>` / `<animateMotion>` / `<set>`）**: `svg_interpreter_set_anim_timeline()` を登録してコンパイルし、`svg_anim_step()` を呼ぶたびに変化したノードの小さなパケットだけが出ます（シーンの再送なし）。変形・色・不透明度・線幅・位置と大きさに加えて、次も動きます。
+  - **線の形**: `<path>` の `d`、`<polyline>` / `<polygon>` の `points`、`<line>` の `x1` `y1` `x2` `y2`、`<ellipse>` の `rx` `ry`、線のある `<circle>` の `r`（線の太さは変わりません）。SVG 1.1 のとおり、値どうしで命令の種類と数がそろっている必要があります（そろわない指定は捨てて `dropped_tracks` に数えます）。1 図形あたり値は合計 24 個まで。
+  - **破線**: `stroke-dashoffset`。`pathLength` も使えるので、`pathLength="1" stroke-dasharray="1"` で長さを測らずに「線が描かれていく」動きを書けます。
+  - 形が動いても、`objectBoundingBox` のグラデーションは元の形の範囲のままです。
+  - `<use>` で写した中の動きは、写しごとに動きます。
+  - 差分の表の分だけ IR が増えます（1 つの形につき 1 点 4 バイト）。1 シーンの上限は `IR_MAX_BUFFER_BYTES` です。
 - **ストリーミング COBS 受信**: `ir_cobs_rx_feed()` に UART/SPI/USB-CDC の任意長チャンクを流し込むだけで、フレーム切り出しとオーバーフロー再同期をゼロヒープで行えます。
 - **ESP32-S3 PIE (128-bit SIMD) 高速化**: `CONFIG_IDF_TARGET_ESP32S3` ビルド時、背景クリア・不透明塗り (`svg_pie_fill_u16`)、定数アルファ合成 (`svg_pie_blend_const_rgb565`)、AA ピクセル別アルファ合成 (`svg_pie_blend_alpha_rgb565`) を 8 ピクセル並列の PIE アセンブリで自動実行します（スカラー版とビット単位完全一致、非 S3 環境は C99 フォールバック）。
 
@@ -93,7 +99,7 @@ git submodule add https://github.com/dj-oyu/esp32-dual-svg-renderer.git componen
 
 本ライブラリはヒープ確保を一切行わない代わりに、`svg_interpreter_ctx_t`・`svg_anim_timeline_t`・`svg_renderer_ctx_t` は呼び出し側が静的領域または PSRAM に確保し、関数ローカルのスタック消費を最小限に抑えています。
 
-- **Interpreter (`svg_interpreter_compile_svg`)**: 1 回の呼び出しで約 **5.5 KB**（32-bit ESP32-S3 / `-O2` 換算、x86_64 `-O2` で 6,528 B）。`<use>` / `<clipPath>` / `<mask>` が 1 段ネストするごとに `compile_xml_fragment` が約 1.2〜1.7 KB 積み上がるため、呼び出しタスクのスタックは **16 KB 以上**（深い `<use>` 入れ子を扱う場合は 24 KB 以上）を推奨します。
+- **Interpreter (`svg_interpreter_compile_svg`)**: 1 回の呼び出しで約 **5.5 KB**（32-bit ESP32-S3 / `-O2` 換算、x86_64 `-O2` で 6,960 B）。`<use>` / `<clipPath>` / `<mask>` が 1 段ネストするごとに `compile_xml_fragment` が約 1.2〜1.7 KB 積み上がるため、呼び出しタスクのスタックは **16 KB 以上**（深い `<use>` 入れ子を扱う場合は 24 KB 以上）を推奨します。
 - **Renderer (`svg_renderer_render_active` / `render_ir_band`)**: 本体 `render_ir_rect_core` は約 **1.4 KB**、`compute_node_bboxes` は約 **0.9 KB** です。タスクスタック **8 KB 以上** で動作します。
 - **CI ガード**: `make stack-check`（`-fstack-usage`）により、`svg_interpreter_compile_svg` ≤ 7,168 B、`compile_xml_fragment` ≤ 2,048 B、`render_ir_rect_core` ≤ 2,048 B を毎 push / PR で自動検証します。
 
@@ -123,7 +129,7 @@ svg_renderer_set_lock(&g_rend, lk, ulk, s_mtx);
 ```
 
 ロックを保持するのはパケット適用中と、描画冒頭のスワップの間だけ。描画本体はロックなしで表スロットを読む（書き込みは裏スロットにしか来ないことを Quint で検証済み）。
-制限: 表示中シーンへの XFORM/STYLE が描画と同時に届くと、その1フレームだけ上書き値が混在しうる（メモリ安全性には影響しない）。
+制限: 表示中シーンへの XFORM/STYLE/PATH が描画と同時に届くと、その1フレームだけ上書き値が混在しうる（メモリ安全性には影響しない）。
 
 ## ライセンス
 

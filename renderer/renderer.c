@@ -129,8 +129,20 @@ static void transform_to_screen(
 /* =========================================================================
  * パスエッジ収集 & 適応的 De Casteljau 三次ベジェフラット化 (ゼロヒープ)
  * ========================================================================= */
+/* IR_OP_PATH_DASH の状態。長さは画面のピクセル。 */
+typedef struct {
+    float   pat[IR_MAX_DASH_ENTRIES];
+    float   total;
+    float   offset;
+    float   rem;
+    uint8_t count;   /* 0 = 実線 */
+    uint8_t idx;     /* 偶数 = 描く区間 */
+    bool    in_dash;
+} path_dash_t;
+
 typedef struct {
     svg_renderer_ctx_t *ctx;
+    path_dash_t dash;
     size_t edge_count;
     size_t seg_count;
     float  min_x;
@@ -153,18 +165,77 @@ static void pb_reset(path_builder_t *pb, svg_renderer_ctx_t *ctx) {
     pb->seg_min_y = 1e9f;
     pb->seg_max_y = -1e9f;
     pb->next_seg_subpath_start = true;
+    pb->dash.count = 0u;
+}
+
+static void pb_push_stroke_seg(path_builder_t *pb, float x0, float y0, float x1, float y1, bool subpath_start) {
+    if (pb->seg_count >= SVG_RENDER_MAX_SEGMENTS) return;
+    svg_render_seg_t *s = &pb->ctx->stroke_segs[pb->seg_count++];
+    s->x0 = x0; s->y0 = y0; s->x1 = x1; s->y1 = y1;
+    s->flags = subpath_start ? SVG_SEG_FLAG_SUBPATH_START : 0u;
+    float sy0 = (y0 < y1) ? y0 : y1;
+    float sy1 = (y0 > y1) ? y0 : y1;
+    if (sy0 < pb->seg_min_y) pb->seg_min_y = sy0;
+    if (sy1 > pb->seg_max_y) pb->seg_max_y = sy1;
+}
+
+static void dash_next_entry(path_dash_t *d) {
+    /* 長さ 0 の区間は飛ばす。total > 0 なので必ず止まる */
+    do {
+        d->idx = (uint8_t)((d->idx + 1u) % d->count);
+        if (d->idx & 1u) d->in_dash = false;
+        d->rem = d->pat[d->idx];
+    } while (d->rem <= 1e-5f);
+}
+
+static void dash_reset_subpath(path_dash_t *d) {
+    float off = fmodf(d->offset, d->total);
+    if (off < 0.0f) off += d->total;
+    d->idx = 0u;
+    d->in_dash = false;
+    d->rem = d->pat[0];
+    if (d->rem <= 1e-5f) dash_next_entry(d);
+    while (off >= d->rem) {
+        off -= d->rem;
+        dash_next_entry(d);
+    }
+    d->rem -= off;
+}
+
+static void pb_add_dashed_segment(path_builder_t *pb, float x0, float y0, float x1, float y1) {
+    path_dash_t *d = &pb->dash;
+    if (pb->next_seg_subpath_start) {
+        dash_reset_subpath(d);
+        pb->next_seg_subpath_start = false;
+    }
+    float dx = x1 - x0, dy = y1 - y0;
+    float len = sqrtf(dx * dx + dy * dy);
+    if (len < 1e-5f) return;
+    float walked = 0.0f, px = x0, py = y0;
+    /* 線の部分が長さ 0 で隙間だけが極端に短い指定でも必ず止まるよう、刻む回数にも上限を置く */
+    for (uint32_t guard = 0u; guard < 4u * SVG_RENDER_MAX_SEGMENTS &&
+                              walked < len - 1e-5f && pb->seg_count < SVG_RENDER_MAX_SEGMENTS; ++guard) {
+        float left = len - walked;
+        float step = (left < d->rem) ? left : d->rem;
+        walked += step;
+        float t = walked / len;
+        float nx = x0 + dx * t, ny = y0 + dy * t;
+        if ((d->idx & 1u) == 0u && step > 1e-5f) {
+            pb_push_stroke_seg(pb, px, py, nx, ny, !d->in_dash);
+            d->in_dash = true;
+        }
+        px = nx; py = ny;
+        d->rem -= step;
+        if (d->rem <= 1e-5f) dash_next_entry(d);
+    }
 }
 
 static void pb_add_segment(path_builder_t *pb, float x0, float y0, float x1, float y1, bool for_stroke) {
-    if (for_stroke && pb->seg_count < SVG_RENDER_MAX_SEGMENTS) {
-        svg_render_seg_t *s = &pb->ctx->stroke_segs[pb->seg_count++];
-        s->x0 = x0; s->y0 = y0; s->x1 = x1; s->y1 = y1;
-        s->flags = pb->next_seg_subpath_start ? SVG_SEG_FLAG_SUBPATH_START : 0u;
+    if (for_stroke && pb->dash.count > 0u) {
+        pb_add_dashed_segment(pb, x0, y0, x1, y1);
+    } else if (for_stroke && pb->seg_count < SVG_RENDER_MAX_SEGMENTS) {
+        pb_push_stroke_seg(pb, x0, y0, x1, y1, pb->next_seg_subpath_start);
         pb->next_seg_subpath_start = false;
-        float sy0 = (y0 < y1) ? y0 : y1;
-        float sy1 = (y0 > y1) ? y0 : y1;
-        if (sy0 < pb->seg_min_y) pb->seg_min_y = sy0;
-        if (sy1 > pb->seg_max_y) pb->seg_max_y = sy1;
     }
 
     /* 水平エッジはスキャンライン交差に寄与しないためスキップ */
@@ -1473,6 +1544,15 @@ static void node_table_reset(svg_render_node_table_t *t) {
         t->xform_override[i] = false;
         t->style_override[i] = false;
     }
+    t->path_count = 0u;
+}
+
+static const ir_node_path_payload_t *node_table_find_path(const svg_render_node_table_t *t, uint16_t node_id) {
+    if (node_id == 0u) return NULL;
+    for (uint16_t i = 0u; i < t->path_count; ++i) {
+        if (t->paths[i].node_id == node_id) return &t->paths[i];
+    }
+    return NULL;
 }
 
 static void ctx_lock(svg_renderer_ctx_t *ctx)   { if (ctx->lock)   ctx->lock(ctx->lock_arg); }
@@ -1578,6 +1658,20 @@ static bool apply_validated(svg_renderer_ctx_t *ctx, const ir_packet_header_t *h
             if (p.node_id >= IR_MAX_NODES) return false;
             latest->styles[p.node_id] = p;
             latest->style_override[p.node_id] = true;
+            ctx->node_dirty[ctx->pending_swap ? (1u - ctx->active_slot) : ctx->active_slot][p.node_id] = true;
+            ctx->scene_gen++;
+            return true;
+        }
+        case IR_PKT_NODE_PATH: {
+            if (hdr.payload_len != sizeof(ir_node_path_payload_t)) return false;
+            ir_node_path_payload_t p;
+            memcpy(&p, payload, sizeof(p));
+            if (p.node_id == 0u || p.node_id >= IR_MAX_NODES || p.term_count > IR_MORPH_MAX_TERMS) return false;
+            uint16_t at = 0u;
+            while (at < latest->path_count && latest->paths[at].node_id != p.node_id) at++;
+            if (at >= SVG_RENDER_MAX_PATH_NODES) return false;
+            latest->paths[at] = p;
+            if (at == latest->path_count) latest->path_count++;
             ctx->node_dirty[ctx->pending_swap ? (1u - ctx->active_slot) : ctx->active_slot][p.node_id] = true;
             ctx->scene_gen++;
             return true;
@@ -1801,6 +1895,98 @@ static inline q16_16_t q10_6_to_q16(int16_t v) {
     return (q16_16_t)((int32_t)v * 1024);
 }
 
+/* IR_OP_PATH_MORPH: 直後のパスの点に、重み付きの差分を足す */
+typedef struct {
+    const uint8_t *deltas;
+    uint16_t pt_count;
+    uint16_t next_pt;
+    uint8_t  shift;
+    uint8_t  n;                          /* 有効な項の数。0 = 何もしない */
+    uint8_t  key[IR_MORPH_MAX_TERMS];    /* 0 始まりに直した番号 */
+    q16_16_t weight[IR_MORPH_MAX_TERMS];
+} path_morph_t;
+
+static bool read_path_morph(const uint8_t *ir_buf, size_t ir_len, size_t *pos_io,
+                            const ir_node_path_payload_t *ov, path_morph_t *pm) {
+    size_t pos = *pos_io;
+    pm->n = 0u;
+    if (pos + 4u > ir_len) return false;
+    uint8_t key_count = ir_buf[pos];
+    uint8_t shift = ir_buf[pos + 1u];
+    uint16_t pts;
+    memcpy(&pts, ir_buf + pos + 2u, 2u);
+    pos += 4u;
+    size_t bytes = (size_t)key_count * (size_t)pts * 4u;
+    if (shift > 16u || bytes > ir_len - pos) return false;
+    pm->deltas = ir_buf + pos;
+    pm->pt_count = pts;
+    pm->next_pt = 0u;
+    pm->shift = shift;
+    if (ov) {
+        for (uint8_t i = 0u; i < ov->term_count && i < IR_MORPH_MAX_TERMS; ++i) {
+            if (ov->key[i] == 0u || ov->key[i] > key_count || ov->weight[i] == 0) continue;
+            pm->key[pm->n] = (uint8_t)(ov->key[i] - 1u);
+            pm->weight[pm->n++] = ov->weight[i];
+        }
+    }
+    *pos_io = pos + bytes;
+    return true;
+}
+
+/* 絶対座標のジオメトリ命令 1 つの座標を out[24] へ写し、差分を足す。対象外の命令なら 0 を返す。 */
+static size_t morph_geom_op(path_morph_t *pm, uint8_t op, const uint8_t *ir_buf, size_t ir_len, size_t pos, uint8_t out[24]) {
+    size_t npts = (op == IR_OP_MOVE_TO || op == IR_OP_LINE_TO) ? 1u
+                : (op == IR_OP_QUAD_TO) ? 2u : (op == IR_OP_CUBIC_TO) ? 3u : 0u;
+    if (npts == 0u || pos + npts * 8u > ir_len) return 0u;
+    for (size_t i = 0u; i < npts; ++i) {
+        q16_16_t q[2];
+        memcpy(q, ir_buf + pos + i * 8u, 8u);
+        if (pm->next_pt < pm->pt_count) {
+            int64_t sx = 0, sy = 0;
+            for (uint8_t t = 0u; t < pm->n; ++t) {
+                int16_t d[2];
+                memcpy(d, pm->deltas + ((size_t)pm->key[t] * pm->pt_count + pm->next_pt) * 4u, 4u);
+                sx += (int64_t)pm->weight[t] * d[0];
+                sy += (int64_t)pm->weight[t] * d[1];
+            }
+            /* 重み Q16.16 x 差分 (Q16.16 >> shift)。4 項でも 2^49 未満なので桁あふれしない */
+            int64_t div = (int64_t)1 << (16u - pm->shift);
+            sx = sx / div + q[0];
+            sy = sy / div + q[1];
+            q[0] = (sx > INT32_MAX) ? INT32_MAX : (sx < INT32_MIN) ? INT32_MIN : (q16_16_t)sx;
+            q[1] = (sy > INT32_MAX) ? INT32_MAX : (sy < INT32_MIN) ? INT32_MIN : (q16_16_t)sy;
+            pm->next_pt++;
+        }
+        memcpy(out + i * 8u, q, 8u);
+    }
+    return npts * 8u;
+}
+
+/* IR_OP_PATH_DASH を読む。dash が NULL なら読み飛ばすだけ。scale = パス座標 -> 画面 */
+static bool read_path_dash(const uint8_t *ir_buf, size_t ir_len, size_t *pos_io,
+                           const ir_node_path_payload_t *ov, float scale, path_dash_t *dash) {
+    size_t pos = *pos_io;
+    if (pos + 5u > ir_len) return false;
+    uint8_t count = ir_buf[pos++];
+    if (count > IR_MAX_DASH_ENTRIES || (count & 1u) || (size_t)count * 4u + 4u > ir_len - pos) return false;
+    if (dash) {
+        q16_16_t q;
+        memcpy(&q, ir_buf + pos, 4u);
+        if (ov && (ov->flags & IR_PATH_FLAG_DASH_OFFSET)) q = ov->dash_offset;
+        dash->offset = Q16_16_TO_FLOAT(q) * scale;
+        dash->total = 0.0f;
+        for (uint8_t i = 0u; i < count; ++i) {
+            memcpy(&q, ir_buf + pos + 4u + (size_t)i * 4u, 4u);
+            dash->pat[i] = (q > 0) ? Q16_16_TO_FLOAT(q) * scale : 0.0f;
+            dash->total += dash->pat[i];
+        }
+        /* 1 周期が画面で 0.05px 未満なら実線と区別がつかない */
+        dash->count = (dash->total > 0.05f) ? count : 0u;
+    }
+    *pos_io = pos + 4u + (size_t)count * 4u;
+    return true;
+}
+
 typedef struct {
     path_builder_t         *pb;
     const ir_matrix2d_t    *active_xform;
@@ -1945,7 +2131,7 @@ static bool exec_render_geom_op(
                 if (cy_max > gs->path_y_max) gs->path_y_max = cy_max;
 
                 bool skip_flatten = false;
-                if (gs->is_banded &&
+                if (gs->is_banded && gs->pb->dash.count == 0u && /* 破線は帯の外の長さも数える */
                     (cy_max <= (float)gs->band_y - gs->stroke_pad ||
                      cy_min >= (float)gs->band_end_y + gs->stroke_pad)) {
                     skip_flatten = true;
@@ -2022,7 +2208,7 @@ static bool exec_render_geom_op(
                 if (cy_max > gs->path_y_max) gs->path_y_max = cy_max;
 
                 bool skip_flatten = false;
-                if (gs->is_banded &&
+                if (gs->is_banded && gs->pb->dash.count == 0u && /* 破線は帯の外の長さも数える */
                     (cy_max <= (float)gs->band_y - gs->stroke_pad ||
                      cy_min >= (float)gs->band_end_y + gs->stroke_pad)) {
                     skip_flatten = true;
@@ -2043,7 +2229,7 @@ static bool exec_render_geom_op(
                 if (fabsf(gs->cur_x - gs->start_x) > 1e-4f || fabsf(gs->cur_y - gs->start_y) > 1e-4f) {
                     pb_add_segment(gs->pb, gs->cur_x, gs->cur_y, gs->start_x, gs->start_y, true);
                 }
-                if (gs->pb->seg_count > 0) {
+                if (gs->pb->seg_count > 0 && gs->pb->dash.count == 0u) {
                     gs->pb->ctx->stroke_segs[gs->pb->seg_count - 1u].flags |= SVG_SEG_FLAG_SUBPATH_CLOSE;
                 }
                 gs->ir_cur_x = gs->ir_start_x;
@@ -2169,6 +2355,9 @@ static bool render_ir_rect_core(
         ctx->band_cache_valid = false;
         ctx->band_cache_count = 0u;
     }
+
+    path_morph_t morph;
+    memset(&morph, 0, sizeof(morph));
 
     size_t geom_start_off = 0u;
     bool   geom_active = false;
@@ -2325,6 +2514,7 @@ static bool render_ir_rect_core(
                 }
                 ctx->clip_row_y = -1;
                 pb_reset(&pb, ctx);
+                morph.n = 0u;
                 gs.ir_cur_x = gs.ir_cur_y = 0;
                 gs.ir_start_x = gs.ir_start_y = 0;
                 gs.has_subpath = false;
@@ -2520,7 +2710,34 @@ static bool render_ir_rect_core(
                 } else {
                     gs.stroke_pad = 0.0f;
                 }
+                if (morph.n > 0u) {
+                    uint8_t mbuf[24];
+                    size_t mlen = morph_geom_op(&morph, op, ir_buf, ir_len, pos, mbuf);
+                    if (mlen > 0u) {
+                        size_t mpos = 0u;
+                        if (!exec_render_geom_op(op, mbuf, mlen, &mpos, 0, 0, &gs)) return false;
+                        pos += mlen;
+                        break;
+                    }
+                }
                 if (!exec_render_geom_op(op, ir_buf, ir_len, &pos, 0, 0, &gs)) return false;
+                break;
+            }
+            case IR_OP_PATH_MORPH:
+            case IR_OP_PATH_DASH: {
+                /* 修飾もパスの一部として帯キャッシュの範囲に含める（読み飛ばしたとき次のパスへ漏れない） */
+                if (!geom_active) {
+                    geom_start_off = op_off;
+                    geom_active = true;
+                    geom_clean = true;
+                }
+                const ir_node_path_payload_t *pov = node_table_find_path(nt, active_node);
+                if (op == IR_OP_PATH_MORPH) {
+                    if (!read_path_morph(ir_buf, ir_len, &pos, pov, &morph)) return false;
+                } else if (!read_path_dash(ir_buf, ir_len, &pos, pov,
+                                           matrix_avg_scale(active_xform) * vp.scale, &pb.dash)) {
+                    return false;
+                }
                 break;
             }
             case IR_OP_REPLAY_PATH: {
@@ -2643,6 +2860,7 @@ static bool render_ir_rect_core(
                 }
 
                 pb_reset(&pb, ctx);
+                morph.n = 0u;
                 gs.ir_cur_x = gs.ir_cur_y = 0;
                 gs.ir_start_x = gs.ir_start_y = 0;
                 gs.has_subpath = false;
@@ -2946,6 +3164,12 @@ static uint8_t collect_ir_node_ids(const uint8_t *ir, size_t len, uint16_t *out_
             case IR_OP_REL_QUAD_TO: pos += 8u; break;
             case IR_OP_REL_CUBIC_TO: pos += 12u; break;
             case IR_OP_REPLAY_PATH: pos += 12u; break;
+            case IR_OP_PATH_MORPH:
+                if (!read_path_morph(ir, len, &pos, NULL, &(path_morph_t){0})) return cnt;
+                break;
+            case IR_OP_PATH_DASH:
+                if (!read_path_dash(ir, len, &pos, NULL, 1.0f, NULL)) return cnt;
+                break;
             default: return cnt;
         }
         if (pos > len) break;
@@ -2979,6 +3203,8 @@ static bool compute_node_bboxes(
     memset(&bs, 0, sizeof(bs));
     bs.vp = &vp;
     bs.pmin_x = 1e9f; bs.pmax_x = -1e9f; bs.pmin_y = 1e9f; bs.pmax_y = -1e9f;
+    path_morph_t morph;
+    memset(&morph, 0, sizeof(morph));
 
     uint16_t pending_clip_nids[8];
     uint8_t  pending_clip_cnt = 0u;
@@ -3047,6 +3273,7 @@ static bool compute_node_bboxes(
                     clip_scope_sp++;
                 }
                 pending_clip_cnt = 0u;
+                morph.n = 0u;
                 bs.ir_cur_x = bs.ir_cur_y = 0;
                 bs.ir_start_x = bs.ir_start_y = 0;
                 bs.has_subpath = false;
@@ -3119,7 +3346,26 @@ static bool compute_node_bboxes(
             case IR_OP_REL_CUBIC_TO:
             case IR_OP_CLOSE_PATH: {
                 bs.active_xform = active_xform;
+                if (morph.n > 0u) {
+                    uint8_t mbuf[24];
+                    size_t mlen = morph_geom_op(&morph, op, ir_buf, ir_len, pos, mbuf);
+                    if (mlen > 0u) {
+                        size_t mpos = 0u;
+                        if (!exec_bbox_geom_op(op, mbuf, mlen, &mpos, 0, 0, &bs)) return false;
+                        pos += mlen;
+                        break;
+                    }
+                }
                 if (!exec_bbox_geom_op(op, ir_buf, ir_len, &pos, 0, 0, &bs)) return false;
+                break;
+            }
+            case IR_OP_PATH_MORPH: {
+                const ir_node_path_payload_t *pov = node_table_find_path(nt, node_stack[nsp].node_id);
+                if (!read_path_morph(ir_buf, ir_len, &pos, pov, &morph)) return false;
+                break;
+            }
+            case IR_OP_PATH_DASH: {
+                if (!read_path_dash(ir_buf, ir_len, &pos, NULL, 1.0f, NULL)) return false;
                 break;
             }
             case IR_OP_REPLAY_PATH: {
@@ -3200,6 +3446,7 @@ static bool compute_node_bboxes(
                     }
                 }
                 pending_clip_cnt = 0u;
+                morph.n = 0u;
                 bs.ir_cur_x = bs.ir_cur_y = 0;
                 bs.ir_start_x = bs.ir_start_y = 0;
                 bs.has_subpath = false;
