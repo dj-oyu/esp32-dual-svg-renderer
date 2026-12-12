@@ -4,6 +4,7 @@
 #include <assert.h>
 #include <math.h>
 #include <time.h>
+#include <pthread.h>
 
 #include "ir_spec.h"
 #include "ir_framing.h"
@@ -3238,6 +3239,186 @@ static void test_issue_55_gradient_fastpath(void) {
     printf("[PASS] 31. Issue #55 (vertical/opaque/radial gradient fast paths, AA & bands) verified.\n");
 }
 
+static size_t ir_point(size_t pos, uint8_t op, int x, int y) {
+    int32_t xy[] = {x * 65536, y * 65536};
+    g_ir_buf[pos++] = op;
+    memcpy(g_ir_buf + pos, xy, sizeof(xy));
+    return pos + sizeof(xy);
+}
+
+static void test_path_limits(void) {
+    svg_renderer_init(&g_rend, g_fb_800, 800, 480);
+    for (int rule = 0; rule <= 1; rule++) {
+        size_t n = 0;
+        g_ir_buf[n++] = IR_OP_SET_FILL;
+        memset(g_ir_buf+n, 255, 4);
+        n += 4;
+        g_ir_buf[n++] = rule;
+        for (int x = 0; x < 800; x += 4) {
+            n = ir_point(n, IR_OP_MOVE_TO, x, 0);
+            n = ir_point(n, IR_OP_LINE_TO, x+2, 0);
+            n = ir_point(n, IR_OP_LINE_TO, x+2, 20);
+            n = ir_point(n, IR_OP_LINE_TO, x, 20);
+            g_ir_buf[n++] = IR_OP_CLOSE_PATH;
+        }
+        g_ir_buf[n++] = IR_OP_DRAW_PATH;
+        for (int aa = 0; aa <= 1; ++aa) {
+            svg_renderer_set_antialias(&g_rend, aa);
+            assert(svg_renderer_render_ir(&g_rend, g_ir_buf, n, 0));
+            for (int x = 0; x < 800; ++x) assert(g_fb_800[800+x] == (x%4 < 2 ? 65535 : 0));
+        }
+    }
+    size_t n = 0;
+    g_ir_buf[n++] = IR_OP_SET_STROKE;
+    memset(g_ir_buf+n, 255, 4);
+    n += 4;
+    int32_t width = 65536;
+    memcpy(g_ir_buf+n, &width, 4);
+    n += 4;
+    for (int i = 0; i < 3000; ++i)
+        n = ir_point(n, i ? IR_OP_LINE_TO : IR_OP_MOVE_TO, i/4, i%2);
+    g_ir_buf[n++] = IR_OP_DRAW_PATH;
+    assert(!svg_renderer_render_ir(&g_rend, g_ir_buf, n, 0));
+    assert(g_rend.scratch.dropped_segments && g_rend.scratch.dropped_edges);
+    puts("[PASS] #31/#32 dense bars and explicit path overflow");
+}
+
+static void send_packet(uint8_t type, const void *payload, size_t len) {
+    size_t n = ir_packet_pack(g_pkt_buf, sizeof(g_pkt_buf), type, 1, payload, len);
+    assert(n && svg_renderer_apply_packet(&g_rend, g_pkt_buf, n));
+}
+
+/* With wrapping, the right edge at x=40000 would become negative. */
+static void test_saturated_transform(void) {
+    static svg_interpreter_ctx_t ic;
+    const char *svg = "<svg><rect id='wide' width='20000' height='40' fill='red'/></svg>";
+    svg_interpreter_init(&ic, g_ir_buf, sizeof(g_ir_buf));
+    assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+    svg_renderer_init(&g_rend, g_fb_128, 128, 128);
+    svg_renderer_attach_ir_buffers(&g_rend, g_slot_a, g_slot_b, sizeof(g_slot_a));
+    send_packet(IR_PKT_SCENE_FULL, g_ir_buf, ic.out_len);
+    ir_node_xform_payload_t xf = {.node_id=svg_interpreter_find_node_id(&ic, "wide"),
+                                  .transform={131072,0,0,65536,0,0}};
+    send_packet(IR_PKT_NODE_XFORM, &xf, sizeof(xf));
+    send_packet(IR_PKT_FRAME_COMMIT, NULL, 0);
+    assert(svg_renderer_render_active(&g_rend, 0));
+    assert(g_fb_128[127] == 0xf800);
+}
+
+static unsigned fills;
+static bool host_fill(uint16_t *fb, uint16_t stride, svg_rect_t r, uint32_t rgba, void *arg) {
+    fills++;
+    if (!arg) return false;
+    uint16_t color = ((rgba >> 16) & 0xf800) | ((rgba >> 13) & 0x7e0) | ((rgba >> 11) & 31);
+    for (unsigned y = r.y; y < r.y+r.h; ++y)
+        for (unsigned x = r.x; x < r.x+r.w; ++x) fb[y*stride+x] = color;
+    return true;
+}
+
+static uint16_t bands[128*128];
+static svg_render_scratch_t worker;
+static void *draw_half(void *arg) {
+    uint16_t y = *(uint16_t *)arg;
+    assert(svg_renderer_render_active_band_with(&g_rend, y ? &worker : &g_rend.scratch,
+                                                bands + y*128, y, 64, 128, 0));
+    return NULL;
+}
+
+static void test_render_workers(void) {
+    static uint8_t storage[16384];
+    const char *svg =
+        "<svg viewBox='0 0 64 64'><defs>"
+        "<linearGradient id='v' x2='0' y2='1'><stop stop-color='#1b1030'/>"
+        "<stop offset='1' stop-color='#33143a'/></linearGradient>"
+        "<radialGradient id='rad'><stop stop-color='#213654'/>"
+        "<stop offset='1' stop-color='#896745'/></radialGradient>"
+        "<linearGradient id='diag' x2='1' y2='1'><stop stop-color='#271035'/>"
+        "<stop offset='1' stop-color='#571641'/></linearGradient></defs>"
+        "<rect width='64' height='64' fill='#123456'/>"
+        "<rect x='1' width='62' height='64' fill='url(#v)'/>"
+        "<rect x='3' y='4' width='58' height='56' fill='#465abc'/>"
+        "<rect x='3' y='4' width='28' height='56' fill='url(#rad)'/>"
+        "<rect x='31' y='4' width='30' height='56' fill='url(#diag)'/>"
+        "<circle id='a' cx='9' cy='10' r='3' stroke='red'/>"
+        "<circle id='b' cx='55' cy='52' r='3'/>"
+        "<path d='M8 20 C12 64 54 0 55 48 Z' fill='#abcdef'/></svg>";
+    static svg_interpreter_ctx_t ic;
+    svg_interpreter_init(&ic, g_ir_buf, sizeof(g_ir_buf));
+    assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+    uint16_t ids[] = {svg_interpreter_find_node_id(&ic, "a"), svg_interpreter_find_node_id(&ic, "b")};
+    for (int aa = 0; aa <= 1; ++aa) {
+        svg_renderer_init(&g_rend, g_fb_128, 128, 128);
+        svg_renderer_set_antialias(&g_rend, aa);
+        svg_renderer_set_gradient_dither(&g_rend, true);
+        svg_renderer_attach_ir_buffers(&g_rend, g_slot_a, g_slot_b, sizeof(g_slot_a));
+        send_packet(IR_PKT_SCENE_FULL, g_ir_buf, ic.out_len);
+        send_packet(IR_PKT_FRAME_COMMIT, NULL, 0);
+        assert(svg_renderer_render_active(&g_rend, 0));
+        assert(g_fb_128[4] != g_fb_128[7] && g_fb_128[4] == g_fb_128[8]);
+        g_forbid_heap = true;
+        for (int pass = 0; pass < 3; ++pass) {
+            fills = 0;
+            svg_renderer_set_geometry_cache(&g_rend, storage, pass ? sizeof(storage) : 1);
+            svg_renderer_set_fill_rect(&g_rend, host_fill, 1, pass == 1 ? NULL : &fills);
+            for (int y = 0; y < 128; y += 13)
+                assert(svg_renderer_render_active_band(&g_rend, bands+y*128, y, 13, 128, 0));
+            assert(fills > 10 && memcmp(bands, g_fb_128, sizeof(bands)) == 0);
+            assert((g_rend.scratch.geometry_count > 0) == (pass != 0));
+            assert(svg_renderer_render_active_band(&g_rend, bands, 0, 13, 128, 0));
+            assert((g_rend.scratch.geometry_hits > 0) == (pass != 0));
+        }
+        svg_renderer_set_fill_rect(&g_rend, NULL, 0, NULL);
+        g_forbid_heap = false;
+        assert(svg_renderer_begin_frame(&g_rend));
+        assert(!svg_renderer_begin_frame(&g_rend));
+        memset(bands, 0, sizeof(bands));
+        pthread_t threads[2];
+        uint16_t ys[] = {64, 0};
+        assert(!pthread_create(&threads[0], NULL, draw_half, &ys[0]));
+        ir_node_style_payload_t st = {.node_id=ids[1], .mask=IR_STYLE_MASK_FILL, .fill_rgba=0xff00ffff};
+        send_packet(IR_PKT_NODE_STYLE, &st, sizeof(st));
+        send_packet(IR_PKT_SCENE_FULL, g_ir_buf, ic.out_len);
+        send_packet(IR_PKT_FRAME_COMMIT, NULL, 0);
+        assert(!svg_renderer_render_active(&g_rend, 0));
+        assert(!pthread_create(&threads[1], NULL, draw_half, &ys[1]));
+        for (int i = 0; i < 2; ++i) assert(!pthread_join(threads[i], NULL));
+        assert(g_rend.commit_requested && !memcmp(bands, g_fb_128, sizeof(bands)));
+        svg_renderer_end_frame(&g_rend);
+
+        svg_rect_t rects[8];
+        size_t count;
+        svg_renderer_set_fill_rect(&g_rend, host_fill, 1, &fills);
+        assert(svg_renderer_render_changes_multi(&g_rend, 0, rects, 8, &count) && count == 1);
+        uint32_t seed = 555;
+        for (int k = 0; k < 80; k++) {
+            for (int j = 0; j < 2; ++j) {
+                seed = seed*1664525u + 1013904223u;
+                int dx = k ? (int)(seed%100)-50 : 1;
+                int dy = k ? (int)((seed>>8)%100)-50 : 0;
+                ir_node_xform_payload_t xf = {.node_id=ids[j], .transform={65536,0,0,65536,dx*65536,dy*65536}};
+                send_packet(IR_PKT_NODE_XFORM, &xf, sizeof(xf));
+            }
+            g_forbid_heap = true;
+            assert(svg_renderer_render_changes_multi(&g_rend, 0, rects, k%3 == 1 ? 2 : 8, &count));
+            if (!k) {
+                assert(count == 2);
+                assert(rects[0].w*rects[0].h + rects[1].w*rects[1].h < 1200);
+            }
+            svg_renderer_set_fill_rect(&g_rend, NULL, 0, NULL);
+            assert(svg_renderer_render_active_band(&g_rend, bands, 0, 128, 128, 0));
+            assert(!memcmp(bands, g_fb_128, sizeof(bands)));
+            svg_renderer_set_fill_rect(&g_rend, host_fill, 1, &fills);
+            g_forbid_heap = false;
+        }
+        assert(svg_renderer_render_active_band(&g_rend, bands, 0, 13, 128, 0));
+        assert(!g_rend.scratch.geometry_hits);
+        svg_renderer_invalidate_frame(&g_rend);
+        assert(svg_renderer_render_changes_multi(&g_rend, 0, rects, 8, &count));
+        assert(count == 1 && rects[0].w == 128 && rects[0].h == 128);
+    }
+    puts("[PASS] #33-36/#65 parallel frame, fill hook, geometry cache, multi-rect and dither");
+}
+
 int main(void) {
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
@@ -3271,6 +3452,9 @@ int main(void) {
     test_issue_51_svg_marker();
     test_issue_56_text_inline_size();
     test_issue_55_gradient_fastpath();
+    test_saturated_transform();
+    test_path_limits();
+    test_render_workers();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }

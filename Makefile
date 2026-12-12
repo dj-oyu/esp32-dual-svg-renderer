@@ -27,7 +27,7 @@ build:
 	mkdir -p build
 
 $(HARNESS_BIN): tests/test_harness.c $(LIB_SRCS) $(HDRS) | build
-	$(CC) $(CFLAGS) tests/test_harness.c $(LIB_SRCS) -o $@ $(LDFLAGS)
+	$(CC) $(CFLAGS) tests/test_harness.c $(LIB_SRCS) -pthread -o $@ $(LDFLAGS)
 
 $(PROPS_BIN): tests/test_properties.c $(LIB_SRCS) $(HDRS) | build
 	$(CC) $(CFLAGS) tests/test_properties.c $(LIB_SRCS) -o $@ $(LDFLAGS)

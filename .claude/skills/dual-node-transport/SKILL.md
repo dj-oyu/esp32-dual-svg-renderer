@@ -33,3 +33,4 @@ description: StackChan (CoreS3 / ESP32-S3) と Guition (JC4880P443C / ESP32-P4) 
 - `make test` のテスト1（CRC32既知ベクタ `0xCBF43926`、COBS 0x00混在往復、1bit破損拒否）およびテスト2（A/B裏バッファ隔離と `FRAME_COMMIT` 切替）がパスすること。
 - `test_properties` の P3（ヘッダ含む全ビット反転の拒否）・P4（Quint不変条件のC状態への再生）・P5（v2反例の回帰）がパスすること。
 - `make spec` で `safety` が成立し、witness が到達可能（モデルが空虚でない）こと。
+- 並列帯は begin_frame で表スロットと上書き表を確定し、全ワーカー join 後に end_frame する。途中の COMMIT で切り替えない。Quint の framePinned とホストの2スレッド比較で検査する。

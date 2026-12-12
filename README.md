@@ -94,7 +94,7 @@ git submodule add https://github.com/dj-oyu/esp32-dual-svg-renderer.git componen
 本ライブラリはヒープ確保を一切行わない代わりに、`svg_interpreter_ctx_t`・`svg_anim_timeline_t`・`svg_renderer_ctx_t` は呼び出し側が静的領域または PSRAM に確保し、関数ローカルのスタック消費を最小限に抑えています。
 
 - **Interpreter (`svg_interpreter_compile_svg`)**: 1 回の呼び出しで約 **5.5 KB**（32-bit ESP32-S3 / `-O2` 換算、x86_64 `-O2` で 6,528 B）。`<use>` / `<clipPath>` / `<mask>` が 1 段ネストするごとに `compile_xml_fragment` が約 1.2〜1.7 KB 積み上がるため、呼び出しタスクのスタックは **16 KB 以上**（深い `<use>` 入れ子を扱う場合は 24 KB 以上）を推奨します。
-- **Renderer (`svg_renderer_render_active` / `render_ir_band`)**: 本体 `render_ir_rect_core` は約 **1.4 KB**、`compute_node_bboxes` は約 **0.9 KB** です。タスクスタック **8 KB 以上** で動作します。
+- **Renderer (`svg_renderer_render_active` / `render_ir_band`)**: 本体 `render_ir_rect_core` は RISC-V RV32IMAFC の `-O2` で **672 B**、`compute_node_bboxes` は約 **0.9 KB** です。タスクスタック **8 KB 以上** で動作します。
 - **CI ガード**: `make stack-check`（`-fstack-usage`）により、`svg_interpreter_compile_svg` ≤ 7,168 B、`compile_xml_fragment` ≤ 2,048 B、`render_ir_rect_core` ≤ 2,048 B を毎 push / PR で自動検証します。
 
 ## 検証の3層構成
@@ -122,8 +122,22 @@ s_mtx = xSemaphoreCreateMutex();
 svg_renderer_set_lock(&g_rend, lk, ulk, s_mtx);
 ```
 
-ロックを保持するのはパケット適用中と、描画冒頭のスワップの間だけ。描画本体はロックなしで表スロットを読む（書き込みは裏スロットにしか来ないことを Quint で検証済み）。
-制限: 表示中シーンへの XFORM/STYLE が描画と同時に届くと、その1フレームだけ上書き値が混在しうる（メモリ安全性には影響しない）。
+描画開始時にロック下でスロットを確定し、更新された上書き表をコピーします。描画中もパケットを受け取れます。従来の単独の帯 API は呼び出しごとに上書き表を確定するため、複数の帯で同じ状態を使う場合は次の手順を使います。
+
+### 並列の帯描画
+
+1. 描画を管理するタスクが `svg_renderer_begin_frame(ctx)` を呼びます。成功すると予約済みのシーンと上書き表が全ワーカーで固定されます。
+2. 各ワーカーで `svg_renderer_render_active_band_with(ctx, scratch, fb, y, h, stride_px, clear_color)` を呼びます。帯の順序は自由です。出力範囲を重ねず、ワーカーごとに専用の `svg_render_scratch_t` を静的領域または PSRAM に確保してください。1つ目は `&ctx->scratch` を使えます。
+3. すべてのワーカーが終了したら、失敗した帯があっても管理タスクが `svg_renderer_end_frame(ctx)` を呼びます。それまでは設定変更と他の描画 API の呼び出しを避けます。途中で届いた COMMIT は次のフレームで反映されます。
+
+### 描画オプション
+
+- `svg_renderer_render_changes_multi(ctx, clear_color, rects, cap, &count)` は更新領域を最大 `cap` 個返します。初回は全画面、変更がない場合は0個です。別の画面で上書きしたら `svg_renderer_invalidate_frame(ctx)` を呼びます。
+- `svg_renderer_set_geometry_cache(ctx, storage, bytes)` で帯描画用の専用バッファを登録できます。先頭の帯で変換済みの辺と線分を保存し、入りきらないパスは帯ごとに処理します。通常の active 帯描画では更新まで次フレームにも再利用します。直接 IR を渡す場合は先頭の帯から描き、途中で IR を変更しないでください。解除は `NULL, 0` です。
+- `svg_renderer_set_fill_rect(ctx, fn, min_pixels, arg)` は整数境界の不透明な矩形を外部に委譲します。座標は渡された帯バッファ基準です。コールバックは DMA 完了と CPU キャッシュ同期を済ませてから true を返します。false で CPU 描画に戻ります。並列時はコールバック側で共有デバイスへのアクセスを同期してください。
+- `svg_renderer_set_gradient_dither(ctx, true)` で不透明なグラデーション画素に画面座標基準の 4×4 Bayer ディザを適用します。半透明画素とマスク生成は従来の合成を使います。
+
+辺または線分が作業領域を超えると描画 API は false を返します。途中まで描いたバッファは表示せず、使用したスクラッチの `dropped_edges` と `dropped_segments` を確認してください。交点は最大2,048個です。構造体のサイズと内部配置が変わるため、利用側も再ビルドしてください。
 
 ## ライセンス
 

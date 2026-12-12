@@ -132,6 +132,15 @@ module renderer_protocol {
     slots' = slots, ovr' = ovr, sent' = sent, committed' = committed, tornRead' = tornRead,
   }
 
+  // Parallel bands share a single renderBegin snapshot. Only the coordinator
+  // can end the frame after joining all workers. A band cannot trigger a swap.
+  action drawBand = all {
+    rendering,
+    active' = active, pending' = pending, requested' = requested, slots' = slots,
+    ovr' = ovr, sent' = sent, committed' = committed, tornRead' = tornRead,
+    keepRender,
+  }
+
   // Lock-free drawing ends.
   action renderEnd = all {
     rendering,
@@ -147,6 +156,7 @@ module renderer_protocol {
     nondet n = NODES.oneOf()
     nodeUpdate(n),
     renderBegin,
+    drawBand,
     renderEnd,
   }
 
@@ -166,6 +176,7 @@ module renderer_protocol {
 
   /// Concurrency: no slot is overwritten while the renderer is reading it.
   val noTornRead = not(tornRead)
+  val framePinned = rendering implies (active == renderSlot and displayed == renderScene)
 
   /// Axiom 3: every override visible to an in-progress render was addressed to
   /// the scene being rendered (no cross-scene node_id leakage).
@@ -183,7 +194,7 @@ module renderer_protocol {
 
   val safety = displayedIsCommitted and pendingHoldsLatest and requestedImpliesPending
     and idleShowsLatest and noTornRead and renderOverridesMatch and slotOverridesMatch
-    and sceneSwitchIsFullRedraw
+    and sceneSwitchIsFullRedraw and framePinned
 
   // ================= Witnesses (expected to be violated: proves reachability) =================
 
