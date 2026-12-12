@@ -2652,7 +2652,7 @@ static SVG_NOINLINE bool emit_wrapped_text_run(
     return true;
 }
 
-static bool emit_text_run(
+static SVG_NOINLINE bool emit_text_run(
     svg_interpreter_ctx_t *ctx,
     svg_state_t *st,
     const char *txt,
