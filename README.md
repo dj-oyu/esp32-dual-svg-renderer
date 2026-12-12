@@ -125,6 +125,29 @@ svg_renderer_set_lock(&g_rend, lk, ulk, s_mtx);
 ロックを保持するのはパケット適用中と、描画冒頭のスワップの間だけ。描画本体はロックなしで表スロットを読む（書き込みは裏スロットにしか来ないことを Quint で検証済み）。
 制限: 表示中シーンへの XFORM/STYLE が描画と同時に届くと、その1フレームだけ上書き値が混在しうる（メモリ安全性には影響しない）。
 
+## プロシージャル・オーディオシンセ (`audio/svg_synth.h`)
+
+ESP32-P4（Guition JC4880P443C_I_W の ES8311 + NS4150 等）の空きコア＋I2S DMA で効果音（SFX）や簡易 BGM を生成するためのゼロヒープ C99 シンセモジュールです。再生済みサンプル数をマスタークロックとして `svg_anim_eval()` へ渡すことで、音と SVG アニメーションをドリフトなしで同期できます。
+
+- **8 ボイス・ポリフォニック**: Sine LUT / PolyBLEP Square・Saw / Triangle / Noise / 2op FM、ADSR、ピッチスイープ、Chamberlin SVF（LP/BP/HP）、8 KB 内部 SRAM リングバッファディレイ、超小型 8Ω スピーカー保護用 DC カット＆ソフトクリッパ
+- **8 種の SFX プリセット**: `UI_CLICK`, `WIPE`, `LASER`, `PULSE`, `KICK`, `SNARE`, `HIHAT`, `EXPLOSION`
+- **ステップシーケンサ**: 外部 `const` 配列参照によるゼロコピー再生
+
+```c
+static svg_synth_ctx_t s_synth; // 内部 SRAM に配置（約 10 KB）
+svg_synth_init(&s_synth, 32000);
+svg_synth_set_master(&s_synth, 0.5f, true); // 8Ω 超小型スピーカー向け安全ゲイン
+
+// I2S DMA 再生タスク（別コア・高優先度）
+int16_t pcm[256 * 2];
+svg_synth_render_i16(&s_synth, pcm, 256, true);
+i2s_channel_write(tx_chan, pcm, sizeof(pcm), &written, portMAX_DELAY);
+
+// 描画タスク側: オーディオ時計で SVG アニメーションを同期
+uint32_t t_ms = svg_synth_get_time_ms(&s_synth);
+svg_anim_eval(&g_timeline, t_ms, ...);
+```
+
 ## ライセンス
 
 [MIT](LICENSE)

@@ -10,6 +10,7 @@
 #include "interpreter.h"
 #include "svg_ttf_provider.h"
 #include "renderer.h"
+#include "svg_synth.h"
 #include "renderer_pie.h"
 
 /* =========================================================================
@@ -3238,6 +3239,84 @@ static void test_issue_55_gradient_fastpath(void) {
     printf("[PASS] 31. Issue #55 (vertical/opaque/radial gradient fast paths, AA & bands) verified.\n");
 }
 
+
+/* =========================================================================
+ * Test 32: Zero-heap Procedural Audio Synth & Step Sequencer (audio/svg_synth)
+ * ========================================================================= */
+static void test_procedural_audio_synth(void) {
+    static svg_synth_ctx_t synth;
+    static int16_t mono_buf[512];
+    static int16_t stereo_buf[512 * 2];
+
+    /* 1) 全 SFX プリセットが非ゼロ波形を出し、クリップ・発散せず完了する */
+    for (int p = 0; p <= (int)SVG_SFX_EXPLOSION; ++p) {
+        svg_synth_init(&synth, 32000u);
+        svg_synth_set_delay(&synth, 60.0f, 0.25f, 0.20f);
+        int v = svg_synth_trigger_sfx(&synth, (svg_synth_sfx_preset_t)p, 1.0f, 1.0f);
+        assert(v >= 0 && v < (int)SVG_SYNTH_MAX_VOICES);
+
+        int32_t peak = 0;
+        for (int b = 0; b < 8; ++b) {
+            svg_synth_render_i16(&synth, mono_buf, 512u, false);
+            for (size_t i = 0; i < 512u; ++i) {
+                int32_t a = mono_buf[i] < 0 ? -mono_buf[i] : mono_buf[i];
+                if (a > peak) peak = a;
+            }
+        }
+        assert(peak > 500 && peak <= 32767);
+    }
+
+    /* 2) 全波形 (SINE/SQUARE/SAW/TRI/NOISE/FM) + ステップシーケンサ + Audio-driven Master Clock */
+    svg_synth_init(&synth, 32000u);
+    svg_synth_set_master(&synth, 0.55f, true);
+    svg_synth_set_delay(&synth, 90.0f, 0.30f, 0.20f);
+
+    static const svg_synth_seq_step_t k_demo_seq[] = {
+        { 0u, 0u, 0xFFu, 120u, 0u, (uint8_t)SVG_SFX_KICK,  0u },
+        { 0u, 1u, 38u,   110u, 2u, 1u,                     0u }, /* D2 Bass */
+        { 0u, 2u, 62u,    95u, 3u, 2u,                     0u }, /* D4 Brass */
+        { 2u, 0u, 0xFFu,  80u, 0u, (uint8_t)SVG_SFX_HIHAT, 0u },
+        { 3u, 1u, 41u,   105u, 2u, 1u,                     0u }, /* F2 Bass */
+        { 4u, 0u, 0xFFu, 115u, 0u, (uint8_t)SVG_SFX_SNARE, 0u },
+        { 4u, 3u, 69u,    90u, 2u, 3u,                     0u }, /* A4 FM Bell */
+        { 6u, 1u, 43u,   110u, 2u, 1u,                     0u }, /* G2 Bass */
+        { 6u, 2u, 65u,    95u, 2u, 0u,                     0u }, /* F4 Lead */
+    };
+    svg_synth_seq_load(&synth, k_demo_seq, sizeof(k_demo_seq) / sizeof(k_demo_seq[0]),
+                       120.0f, 4u, 8u, true);
+    svg_synth_seq_start(&synth);
+
+    /* 1.0 秒分 (32000 サンプル) を 256 フレーム単位でステレオ生成 */
+    int32_t seq_peak = 0;
+    for (int b = 0; b < 125; ++b) {
+        svg_synth_render_i16(&synth, stereo_buf, 256u, true);
+        for (size_t i = 0; i < 256u; ++i) {
+            assert(stereo_buf[i * 2u] == stereo_buf[i * 2u + 1u]);
+            int32_t a = stereo_buf[i * 2u] < 0 ? -stereo_buf[i * 2u] : stereo_buf[i * 2u];
+            if (a > seq_peak) seq_peak = a;
+        }
+    }
+    assert(seq_peak > 2000 && seq_peak <= 32767);
+    assert(svg_synth_get_sample_count(&synth) == 32000ULL);
+    assert(svg_synth_get_time_ms(&synth) == 1000u);
+
+    /* 3) シーケンサ停止 + リリース後に残響が減衰して無音へ収束 */
+    svg_synth_seq_stop(&synth);
+    for (uint8_t ch = 0; ch < 8u; ++ch) svg_synth_note_off(&synth, ch, 0xFFu);
+    for (int b = 0; b < 120; ++b) {
+        svg_synth_render_i16(&synth, mono_buf, 512u, false);
+    }
+    int32_t tail_peak = 0;
+    for (size_t i = 0; i < 512u; ++i) {
+        int32_t a = mono_buf[i] < 0 ? -mono_buf[i] : mono_buf[i];
+        if (a > tail_peak) tail_peak = a;
+    }
+    assert(tail_peak < 32);
+
+    printf("[PASS] 32. Zero-heap procedural audio synth (8-voice, 8 SFX presets, FM/PolyBLEP/SVF/delay, seq & audio clock, ctx=%zu B) verified.\n",
+           sizeof(svg_synth_ctx_t));
+}
+
 int main(void) {
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
@@ -3271,6 +3350,7 @@ int main(void) {
     test_issue_51_svg_marker();
     test_issue_56_text_inline_size();
     test_issue_55_gradient_fastpath();
+    test_procedural_audio_synth();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }
