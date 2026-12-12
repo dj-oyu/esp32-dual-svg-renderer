@@ -160,6 +160,10 @@ typedef struct {
     float  max_y;
     float  seg_min_y;
     float  seg_max_y;
+    float  cull_y0;      /* 描く行の範囲。ここに掛からない辺は集めない */
+    float  cull_y1;
+    float  stroke_pad;   /* 線はこれだけ外まで残す */
+    size_t subpath_seg;  /* 今の部分パスの最初の線分 */
     bool   next_seg_subpath_start;
 } path_builder_t;
 
@@ -175,6 +179,8 @@ static void pb_reset(path_builder_t *pb, svg_render_scratch_t *ctx) {
     pb->seg_min_y = 1e9f;
     pb->seg_max_y = -1e9f;
     pb->next_seg_subpath_start = true;
+    pb->subpath_seg = 0u;
+    pb->stroke_pad = -1.0f; /* まだ決めていない */
     pb->dash.count = 0u;
 }
 
@@ -240,16 +246,23 @@ static void pb_add_dashed_segment(path_builder_t *pb, float x0, float y0, float 
     }
 }
 
+static inline bool pb_outside(const path_builder_t *pb, float y_min, float y_max, float pad) {
+    return y_max <= pb->cull_y0 - pad || y_min >= pb->cull_y1 + pad;
+}
+
 static void pb_add_segment(path_builder_t *pb, float x0, float y0, float x1, float y1, bool for_stroke) {
+    const float y_min = (y0 < y1) ? y0 : y1, y_max = (y0 < y1) ? y1 : y0;
     if (for_stroke && pb->dash.count > 0u) {
-        pb_add_dashed_segment(pb, x0, y0, x1, y1);
+        pb_add_dashed_segment(pb, x0, y0, x1, y1); /* 破線は描く行の外の長さも数える */
+    } else if (pb_outside(pb, y_min, y_max, pb->stroke_pad)) {
+        return;
     } else if (for_stroke && pb->seg_count < SVG_RENDER_MAX_SEGMENTS) {
         pb_push_stroke_seg(pb, x0, y0, x1, y1, pb->next_seg_subpath_start);
         pb->next_seg_subpath_start = false;
     }
 
     /* 水平エッジはスキャンライン交差に寄与しないためスキップ */
-    if (fabsf(y1 - y0) < 1e-5f) return;
+    if (y_max - y_min < 1e-5f || pb_outside(pb, y_min, y_max, 0.0f)) return;
     if (pb->edge_count >= SVG_RENDER_MAX_EDGES) return;
 
     svg_render_edge_t *e = &pb->ctx->edges[pb->edge_count++];
@@ -295,6 +308,14 @@ static void pb_flatten_cubic(
 
     while (sp > 0) {
         cubic_stack_item_t c = stk[--sp];
+        if (pb->dash.count == 0u) {
+            float lo = (c.y0 < c.y1) ? c.y0 : c.y1, hi = (c.y0 < c.y1) ? c.y1 : c.y0;
+            if (c.y2 < lo) lo = c.y2;
+            if (c.y2 > hi) hi = c.y2;
+            if (c.y3 < lo) lo = c.y3;
+            if (c.y3 > hi) hi = c.y3;
+            if (pb_outside(pb, lo, hi, pb->stroke_pad)) continue;
+        }
         float dx = c.x3 - c.x0;
         float dy = c.y3 - c.y0;
         float d2 = fabsf((c.x1 - c.x3) * dy - (c.y1 - c.y3) * dx);
@@ -472,17 +493,18 @@ typedef struct screen_grad {
     float           inv_neg_c;
     const uint32_t *lut;
     const uint16_t *lut565;
-    const uint32_t (*mix)[2]; /* NULL = ディザなし */
+    const svg_mix_t *mix;    /* NULL = ディザなし */
+    const svg_render_grad_lut_t *stops;
+    bool            tiny;    /* 8 画素のうちに半径の半分以上進む: 画素ごとに解く */
 } screen_grad_t;
 
-/* 色に不透明度 sa を掛け、RGB565 の桁に端数 8 bit を付けた形にする */
-static inline void grad_mix(uint32_t rgba, uint32_t sa, uint32_t out[2]) {
-    uint32_t w = sa + (sa >> 7);
-    uint32_t r = ((rgba >> 24) * 31u * w + 127u) / 255u;
-    uint32_t g = (((rgba >> 16) & 0xFFu) * 63u * w + 127u) / 255u;
-    uint32_t b = (((rgba >> 8) & 0xFFu) * 31u * w + 127u) / 255u;
-    out[0] = (r << 16) | b;
-    out[1] = (g << 16) | (256u - w);
+/* 色に不透明度 sa を掛ける (桁は svg_mix_t の説明のとおり) */
+static inline void grad_mix(uint32_t rgba, uint32_t sa, svg_mix_t out) {
+    uint32_t w = (sa + (sa >> 7)) & ~1u;
+    out[0] = (uint16_t)((256u - w) >> 1);
+    out[1] = (uint16_t)((rgba >> 24) * 31u * 8u * w / 255u);
+    out[2] = (uint16_t)(((rgba >> 16) & 0xFFu) * 63u * w / (8u * 255u));
+    out[3] = (uint16_t)(((rgba >> 8) & 0xFFu) * 31u * w / (2u * 255u));
 }
 
 static void fill_grad_lut(svg_render_grad_lut_t *lut, const fill_grad_t *fg, uint8_t opacity_u8, bool swap, bool dither) {
@@ -494,6 +516,8 @@ static void fill_grad_lut(svg_render_grad_lut_t *lut, const fill_grad_t *fg, uin
     memcpy(lut->stop_rgba, fg->stop_rgba, fg->stop_count * sizeof(uint32_t));
     bool all_opaque = (opacity_u8 == 255u);
     uint8_t n = fg->stop_count;
+    uint8_t si = 0u;
+    float inv = 0.0f; /* 区間 si の長さの逆数。0 = まだ */
     for (uint32_t i = 0; i < 256u; ++i) {
         float t = (float)i * (1.0f / 255.0f);
         uint32_t rgba;
@@ -502,20 +526,20 @@ static void fill_grad_lut(svg_render_grad_lut_t *lut, const fill_grad_t *fg, uin
         } else if (t >= fg->stop_off[n - 1u]) {
             rgba = fg->stop_rgba[n - 1u];
         } else {
-            uint8_t si = 0u;
-            while (si + 1u < n && t > fg->stop_off[si + 1u]) si++;
-            float o0 = fg->stop_off[si];
-            float o1 = fg->stop_off[si + 1u];
-            float u = (o1 > o0 + 1e-7f) ? ((t - o0) / (o1 - o0)) : 1.0f;
-            if (u < 0.0f) u = 0.0f;
-            if (u > 1.0f) u = 1.0f;
-            uint32_t c0 = fg->stop_rgba[si];
-            uint32_t c1 = fg->stop_rgba[si + 1u];
-            uint32_t r = (uint32_t)((float)((c0 >> 24) & 0xFFu) + ((float)((c1 >> 24) & 0xFFu) - (float)((c0 >> 24) & 0xFFu)) * u + 0.5f);
-            uint32_t g = (uint32_t)((float)((c0 >> 16) & 0xFFu) + ((float)((c1 >> 16) & 0xFFu) - (float)((c0 >> 16) & 0xFFu)) * u + 0.5f);
-            uint32_t b = (uint32_t)((float)((c0 >> 8)  & 0xFFu) + ((float)((c1 >> 8)  & 0xFFu) - (float)((c0 >> 8)  & 0xFFu)) * u + 0.5f);
-            uint32_t a = (uint32_t)((float)( c0        & 0xFFu) + ((float)( c1        & 0xFFu) - (float)( c0        & 0xFFu)) * u + 0.5f);
-            rgba = ((r & 0xFFu) << 24) | ((g & 0xFFu) << 16) | ((b & 0xFFu) << 8) | (a & 0xFFu);
+            while (si + 1u < n && t > fg->stop_off[si + 1u]) {
+                si++;
+                inv = 0.0f;
+            }
+            const float o0 = fg->stop_off[si];
+            if (inv == 0.0f) inv = 65536.0f / ((fg->stop_off[si + 1u] > o0 + 1e-7f) ? fg->stop_off[si + 1u] - o0 : 1e-7f);
+            int32_t u = (int32_t)((t - o0) * inv + 0.5f);
+            u = (u < 0) ? 0 : (u > 65536) ? 65536 : u;
+            const uint32_t c0 = fg->stop_rgba[si], c1 = fg->stop_rgba[si + 1u];
+            rgba = 0u;
+            for (uint32_t sh = 0u; sh < 32u; sh += 8u) {
+                const int32_t a = (int32_t)((c0 >> sh) & 0xFFu), b = (int32_t)((c1 >> sh) & 0xFFu);
+                rgba |= (uint32_t)(((a << 16) + (b - a) * u + 0x8000) >> 16) << sh;
+            }
         }
         if (opacity_u8 < 255u) {
             uint32_t ga = div255_exact((rgba & 0xFFu) * (uint32_t)opacity_u8 + 127u);
@@ -533,6 +557,35 @@ static void fill_grad_lut(svg_render_grad_lut_t *lut, const fill_grad_t *fg, uin
         lut->out.c565[i] = swap ? (uint16_t)((c565 >> 8) | (c565 << 8)) : c565;
     }
     lut->all_opaque = all_opaque;
+    /* 8 画素をまとめて直線で結んでよい、番号の差の上限。ずれが 4/255 を超えないようにする。
+     * wide: 色の区間の中 (色と濃さが両方変わると曲がる)、reach: 区間の境目をまたぐとき */
+    float wide = 48.0f, bend = 0.0f;
+    float before[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (uint32_t i = 0; i < n; ++i) {
+        lut->stop_at[i] = (uint8_t)(fminf(fmaxf(fg->stop_off[i], 0.0f), 1.0f) * 255.0f + 0.5f);
+        float slope[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        if (i + 1u < n) {
+            const uint32_t c0 = fg->stop_rgba[i], c1 = fg->stop_rgba[i + 1u];
+            float len = (fg->stop_off[i + 1u] - fg->stop_off[i]) * 255.0f;
+            if (len < 1.0f) len = 1.0f;
+            const float a0 = (float)(c0 & 0xFFu) * (1.0f / 255.0f), a1 = (float)(c1 & 0xFFu) * (1.0f / 255.0f);
+            float most = 0.0f;
+            for (uint32_t k = 0; k < 4u; ++k) {
+                const float v0 = k ? (float)((c0 >> (k * 8u)) & 0xFFu) : 255.0f;
+                const float v1 = k ? (float)((c1 >> (k * 8u)) & 0xFFu) : 255.0f;
+                slope[k] = (v1 * a1 - v0 * a0) / len;
+                if (fabsf(v1 - v0) > most) most = fabsf(v1 - v0);
+            }
+            const float curve = fabsf(a1 - a0) * most;
+            if (curve * wide * wide > 16.0f * len * len) wide = len * 4.0f / sqrtf(curve);
+        }
+        for (uint32_t k = 0; k < 4u; ++k) {
+            if (fabsf(slope[k] - before[k]) > bend) bend = fabsf(slope[k] - before[k]);
+            before[k] = slope[k];
+        }
+    }
+    lut->wide = (uint8_t)wide;
+    lut->reach = (bend * wide > 16.0f) ? (uint8_t)(16.0f / bend) : (uint8_t)wide;
 }
 
 static void build_screen_grad(
@@ -597,6 +650,7 @@ static void build_screen_grad(
             out->fv = fv;
             out->neg_c = 1.0f - f2;
             out->inv_neg_c = 1.0f / out->neg_c;
+            out->tiny = out->im00 * out->im00 + out->im10 * out->im10 > 1.0f / 256.0f;
             out->is_concentric = (fabsf(fu) < 1e-6f && fabsf(fv) < 1e-6f);
         }
     }
@@ -624,7 +678,8 @@ static void build_screen_grad(
     out->all_opaque = lut->all_opaque;
     out->lut = lut->rgba;
     out->lut565 = lut->out.c565;
-    out->mix = lut->dither ? (const uint32_t (*)[2])lut->out.mix : NULL;
+    out->mix = lut->dither ? (const svg_mix_t *)lut->out.mix : NULL;
+    out->stops = lut;
 }
 
 static inline uint16_t pack_rgba_to_rgb565(uint32_t rgba, bool swap) {
@@ -663,7 +718,8 @@ static inline uint32_t grad_lut_idx_q24(int64_t t_q, uint8_t spread) {
 static inline float eval_radial_t(const screen_grad_t *sg, float u, float v) {
     if (sg->is_concentric) {
         float a = u * u + v * v;
-        if (sg->spread == IR_GRAD_SPREAD_PAD && a >= 1.0f) return 1.0f;
+        /* 1 で止めると、終わりをまたぐ 8 画素の傾きが緩くなってしまう。遠ければ何でもよい */
+        if (sg->spread == IR_GRAD_SPREAD_PAD && a >= 4.0f) return 2.0f;
         return sqrtf(a);
     }
     float du = u - sg->fu;
@@ -696,13 +752,6 @@ static inline void write_grad_idx_pixel(
     }
 }
 
-static const uint8_t k_bayer8[8][8] = {
-    {  0, 32,  8, 40,  2, 34, 10, 42 }, { 48, 16, 56, 24, 50, 18, 58, 26 },
-    { 12, 44,  4, 36, 14, 46,  6, 38 }, { 60, 28, 52, 20, 62, 30, 54, 22 },
-    {  3, 35, 11, 43,  1, 33,  9, 41 }, { 51, 19, 59, 27, 49, 17, 57, 25 },
-    { 15, 47,  7, 39, 13, 45,  5, 37 }, { 63, 31, 55, 23, 61, 29, 53, 21 }
-};
-
 typedef enum { GRAD_SAME, GRAD_LINE, GRAD_EACH } grad_block_t;
 
 /* x から 8 画素の LUT 番号。8 画素の両端だけ厳密に解き、間は直線でつなぐ。
@@ -731,9 +780,9 @@ static inline grad_block_t grad_block_indices(
         v = sg->im10 * px + sg->im11 * py;
         t0 = eval_radial_t(sg, u, v);
         t1 = eval_radial_t(sg, u + sg->im00 * 7.0f, v + sg->im10 * 7.0f);
-        line = t0 > 0.15f && t1 > 0.15f && fabsf(t1 - t0) < 0.25f && (pad || floorf(t0) == floorf(t1));
+        line = !sg->tiny && t0 > 0.15f && t1 > 0.15f && fabsf(t1 - t0) < 0.25f && (pad || floorf(t0) == floorf(t1));
     }
-    if (pad && t0 >= 1.0f && t1 >= 1.0f) {
+    if (pad && !sg->tiny && t0 >= 1.0f && t1 >= 1.0f) {
         out[0] = 255u;
         return GRAD_SAME;
     }
@@ -778,12 +827,183 @@ static inline grad_block_t grad_block_indices(
     return GRAD_EACH;
 }
 
-static inline uint16_t grad_mix_pixel(uint32_t d, const uint32_t mix[2], uint32_t thr) {
-    /* 下地と混ぜた値の端数を残したまま、最後に 1 度だけしきい値で丸める */
-    uint32_t k = mix[1] & 0xFFFFu;
-    uint32_t rb = (((d >> 11) << 16) | (d & 31u)) * k + mix[0] + thr * 0x10001u;
-    uint32_t g = ((d >> 5) & 63u) * k + (mix[1] >> 16) + thr;
-    return (uint16_t)(((rb >> 13) & 0xF800u) | ((g >> 3) & 0x07E0u) | ((rb >> 8) & 31u));
+/* 8 画素の左端 (x) での位置。x は 8 の倍数なので、どこから描き始めても同じ値になる */
+static inline float grad_block_t0(const screen_grad_t *sg, int32_t x, float py) {
+    const float px = (float)x + 0.5f - sg->x0;
+    if (!sg->is_radial) return px * sg->dx_norm + py * sg->dy_norm;
+    return eval_radial_t(sg, sg->im00 * px + sg->im01 * py, sg->im10 * px + sg->im11 * py);
+}
+
+/* 色の決まった区画 blocks 個を塗る。x0..x1 からはみ出す両端は、写しの上で計算して要る所だけ戻す */
+static void fill_grad_blocks(
+    uint16_t *row, int32_t bx, size_t blocks, const uint16_t *const *ends,
+    int32_t x0, int32_t x1, int32_t y, bool opaque, bool swap
+) {
+    while (blocks > 0u) {
+        if (!swap && bx >= x0 && bx + 7 <= x1) {
+            size_t n = (size_t)(x1 + 1 - bx) >> 3;
+            if (n > blocks) n = blocks;
+            svg_pie_mix_line(row + bx, n, ends, (uint32_t)y, opaque);
+            bx += (int32_t)(n << 3);
+            ends += n;
+            blocks -= n;
+            continue;
+        }
+        uint16_t SVG_PIE_ALIGN16 tmp[8] = { 0 };
+        const int32_t s = (bx < x0) ? x0 - bx : 0;
+        const int32_t e = (bx + 7 > x1) ? x1 - bx : 7;
+        for (int32_t i = s; i <= e; ++i) tmp[i] = swap ? bswap16(row[bx + i]) : row[bx + i];
+        svg_pie_mix_line(tmp, 1u, ends, (uint32_t)y, opaque);
+        for (int32_t i = s; i <= e; ++i) row[bx + i] = swap ? bswap16(tmp[i]) : tmp[i];
+        bx += 8;
+        ends++;
+        blocks--;
+    }
+}
+
+static inline void grad_put(uint16_t *px, const svg_mix_t mix, int32_t x, int32_t y, bool swap) {
+    uint16_t c = svg_pie_mix_pixel(swap ? bswap16(*px) : *px, mix, (uint32_t)x, (uint32_t)y);
+    *px = swap ? bswap16(c) : c;
+}
+
+/* 覆い・マスク・切り抜きのない 1 行 (pad)。8 画素の両端だけ解き、間の色は直線でつなぐ */
+/* 番号 i0 から i1 までを直線で結んでよいか。番号は 0..255 に収める前のもの (端で止まる所も折れ目になる) */
+static inline int32_t grad_index_clamp(int32_t i) {
+    return (i < 0) ? 0 : (i > 255) ? 255 : i;
+}
+
+static inline int32_t grad_index(float t) {
+    return (t <= -4.0f) ? -1020 : (t >= 4.0f) ? 1020 : (int32_t)(t * 255.0f + 1024.5f) - 1024;
+}
+
+static inline bool grad_line_ok(const svg_render_grad_lut_t *lut, int32_t i0, int32_t i1) {
+    const int32_t lo = (i0 < i1) ? i0 : i1, hi = (i0 < i1) ? i1 : i0;
+    if (hi - lo <= (int32_t)lut->reach) return true;
+    if (hi - lo > (int32_t)lut->wide) return false;
+    for (uint32_t k = 0; k < lut->stop_count; ++k) {
+        if ((int32_t)lut->stop_at[k] > lo && (int32_t)lut->stop_at[k] < hi) return false;
+    }
+    return true;
+}
+
+static void fill_grad_run(
+    uint16_t *row, int32_t x0, int32_t x1, int32_t y, const screen_grad_t *sg, bool swap
+) {
+    const float py = (float)y + 0.5f - sg->y0;
+    if (sg->degenerate || sg->is_vertical) {
+        const float t = sg->degenerate ? 1.0f : py * sg->dy_norm;
+        const uint32_t idx = (uint32_t)(apply_grad_spread(t, IR_GRAD_SPREAD_PAD) * 255.0f + 0.5f);
+        if (sg->mix[idx][0] == 128u) return;
+        if (swap) {
+            for (int32_t x = x0; x <= x1; ++x) grad_put(&row[x], sg->mix[idx], x, y, true);
+            return;
+        }
+        svg_mix_flat_t f;
+        svg_pie_mix_flat_set(&f, sg->mix[idx], (uint32_t)y, true);
+        svg_pie_mix_flat(row, x0, x1 + 1, &f);
+        return;
+    }
+    const uint16_t *ends[33];
+    size_t n = 0u;
+    int32_t from = 0;
+    const int32_t first = x0 & ~7;
+    if (!sg->is_radial) {
+        /* 番号に端数 12 bit を付けた整数で、8 画素ずつ進める。行の左端から数えるので、塗り始めの場所によらない */
+        const float q0 = grad_block_t0(sg, 0, py) * (255.0f * 4096.0f) + 2048.0f;
+        const float dq = sg->dx_norm * (8.0f * 255.0f * 4096.0f);
+        if (fabsf(q0) < 5e8f && fabsf(dq) < 5e6f) {
+            const int32_t step = (int32_t)dq;
+            int32_t q = (int32_t)q0 + (first >> 3) * step;
+            int32_t raw0 = q >> 12, i0 = grad_index_clamp(raw0);
+            for (int32_t bx = first; bx <= x1; bx += 8) {
+                q += step;
+                const int32_t raw1 = q >> 12, i1 = grad_index_clamp(raw1);
+                const bool ok = i0 == i1 || grad_line_ok(sg->stops, raw0, raw1);
+                if (n == 32u || (n > 0u && (!ok || (i0 == i1 && sg->mix[i0][0] == 128u)))) {
+                    fill_grad_blocks(row, from, n, ends, x0, x1, y, sg->all_opaque, swap);
+                    n = 0u;
+                }
+                if (!ok) {
+                    const int32_t e = (bx + 7 > x1) ? x1 - bx : 7;
+                    for (int32_t i = (bx < x0) ? x0 - bx : 0; i <= e; ++i) {
+                        int32_t k = (q - step + (i * step >> 3)) >> 12;
+                        k = (k < 0) ? 0 : (k > 255) ? 255 : k;
+                        grad_put(&row[bx + i], sg->mix[k], i, y, swap);
+                    }
+                } else if (n > 0u || i0 != i1 || sg->mix[i0][0] != 128u) {
+                    if (n == 0u) {
+                        from = bx;
+                        ends[0] = sg->mix[i0];
+                    }
+                    ends[++n] = sg->mix[i1];
+                }
+                i0 = i1;
+                raw0 = raw1;
+            }
+            if (n > 0u) fill_grad_blocks(row, from, n, ends, x0, x1, y, sg->all_opaque, swap);
+            return;
+        }
+    }
+    float t1 = grad_block_t0(sg, first, py);
+    int32_t raw1 = grad_index(t1), i1 = grad_index_clamp(raw1);
+    for (int32_t bx = first; bx <= x1; bx += 8) {
+        const float t0 = t1;
+        const int32_t i0 = i1, raw0 = raw1;
+        t1 = grad_block_t0(sg, bx + 8, py);
+        raw1 = grad_index(t1);
+        i1 = grad_index_clamp(raw1);
+        const bool same = i0 == i1 && (i0 == 0 || i0 == 255) && !sg->tiny;
+        const bool skip = same && sg->mix[i0][0] == 128u;
+        const bool line = same || (!sg->tiny && grad_line_ok(sg->stops, raw0, raw1) &&
+                                   (!sg->is_radial || (t0 > 0.15f && t1 > 0.15f)));
+        if (line && !skip) {
+            if (n == 0u) {
+                from = bx;
+                ends[0] = sg->mix[i0];
+            }
+            ends[++n] = sg->mix[i1];
+            if (n < 32u) continue;
+        }
+        if (n > 0u) {
+            fill_grad_blocks(row, from, n, ends, x0, x1, y, sg->all_opaque, swap);
+            n = 0u;
+        }
+        if (line) continue;
+        uint8_t idx[8];
+        int32_t q[2];
+        const grad_block_t kind = grad_block_indices(sg, bx, y, idx, q);
+        const int32_t e = (bx + 7 > x1) ? x1 - bx : 7;
+        for (int32_t i = (bx < x0) ? x0 - bx : 0; i <= e; ++i) {
+            const uint32_t k = (kind == GRAD_LINE) ? (uint32_t)(q[0] + i * q[1]) >> 16 : idx[(kind == GRAD_SAME) ? 0 : i];
+            grad_put(&row[bx + i], sg->mix[k], i, y, swap);
+        }
+    }
+    if (n > 0u) fill_grad_blocks(row, from, n, ends, x0, x1, y, sg->all_opaque, swap);
+}
+
+/* cm の [x, end) で、値 v (0 か 255) がどこまで続くか */
+static int32_t clip_run(const uint8_t *cm, int32_t x, int32_t end, uint8_t v) {
+    const uint32_t v4 = v * 0x01010101u;
+    while (x < end && cm[x] == v) {
+        if (((uintptr_t)(cm + x) & 3u) == 0u) {
+            uint32_t q;
+            while (x + 4 <= end && (memcpy(&q, __builtin_assume_aligned(cm + x, 4), 4), q == v4)) x += 4;
+            if (x >= end || cm[x] != v) break;
+        }
+        x++;
+    }
+    return x;
+}
+
+/* 輪郭の 1 画素 */
+static void fill_grad_pixel(uint16_t *row, int32_t x, int32_t y, uint32_t sa, const screen_grad_t *sg, bool swap) {
+    const float t = sg->degenerate ? 1.0f : grad_block_t0(sg, x, (float)y + 0.5f - sg->y0);
+    const uint32_t rgba = sg->lut[(uint32_t)(apply_grad_spread(t, sg->spread) * 255.0f + 0.5f)];
+    sa = div255_exact((rgba & 0xFFu) * sa + 127u);
+    if (sa == 0u) return;
+    svg_mix_t mix;
+    grad_mix(rgba, sa, mix);
+    grad_put(&row[x], mix, x, y, swap);
 }
 
 /* ディザつきの 1 行。8 の倍数の x で区切るので、帯・部分描画でも同じ番号になる */
@@ -791,48 +1011,45 @@ static void fill_grad_span_dither(
     uint16_t *row, int32_t x0, int32_t x1, int32_t y, uint8_t cov8,
     const screen_grad_t *sg, bool swap, const uint8_t *cm, const uint8_t *mm
 ) {
-    const uint8_t *thr = k_bayer8[y & 7];
-    const bool plain = cov8 == 255u && !cm && !mm;
+    const bool plain = cov8 == 255u && !mm;
+    if (plain && sg->spread == IR_GRAD_SPREAD_PAD) {
+        if (!cm) {
+            fill_grad_run(row, x0, x1, y, sg, swap);
+            return;
+        }
+        for (int32_t s, e = x0; (s = clip_run(cm, e, x1 + 1, 0u)) <= x1;) {
+            e = clip_run(cm, s, x1 + 1, 0xFFu);
+            fill_grad_run(row, s, e - 1, y, sg, swap);
+        }
+        return;
+    }
     for (int32_t bx = x0 & ~7; bx <= x1; bx += 8) {
         uint8_t idx[8];
         int32_t line[2];
         const grad_block_t kind = grad_block_indices(sg, bx, y, idx, line);
         if (kind == GRAD_SAME && (sg->lut[idx[0]] & 0xFFu) == 0u) continue;
-        int32_t s = (bx < x0) ? x0 - bx : 0;
-        int32_t e = (bx + 7 > x1) ? x1 - bx : 7;
-        uint16_t *px = row + bx;
         if (kind == GRAD_LINE) {
             int32_t q = line[0];
-            if (plain && !swap && s == 0 && e == 7) {
-                for (int32_t i = 0; i < 8; ++i, q += line[1]) {
-                    px[i] = grad_mix_pixel(px[i], sg->mix[q >> 16], thr[i] * 4u + 2u);
-                }
-                continue;
-            }
             for (int32_t i = 0; i < 8; ++i, q += line[1]) idx[i] = (uint8_t)(q >> 16);
         } else if (kind == GRAD_SAME) {
             memset(idx + 1, idx[0], 7u);
         }
-        if (plain) {
-            for (int32_t i = s; i <= e; ++i) {
-                uint32_t d = swap ? bswap16(px[i]) : px[i];
-                uint16_t c = grad_mix_pixel(d, sg->mix[idx[i]], thr[i] * 4u + 2u);
-                px[i] = swap ? bswap16(c) : c;
-            }
-            continue;
-        }
-        for (int32_t i = s; i <= e; ++i) {
-            int32_t x = bx + i;
+        const int32_t e = (bx + 7 > x1) ? x1 - bx : 7;
+        for (int32_t i = (bx < x0) ? x0 - bx : 0; i <= e; ++i) {
+            const int32_t x = bx + i;
             if (cm && !cm[x]) continue;
-            uint32_t rgba = sg->lut[idx[i]];
+            if (plain) {
+                grad_put(&row[x], sg->mix[idx[i]], x, y, swap);
+                continue;
+            }
+            const uint32_t rgba = sg->lut[idx[i]];
             uint32_t sa = rgba & 0xFFu;
             if (cov8 != 255u) sa = div255_exact(sa * (uint32_t)cov8 + 127u);
             if (mm) sa = div255_exact(sa * (uint32_t)mm[x] + 127u);
             if (sa == 0u) continue;
-            uint32_t mix[2];
+            svg_mix_t mix;
             grad_mix(rgba, sa, mix);
-            uint16_t c = grad_mix_pixel(swap ? bswap16(px[i]) : px[i], mix, thr[i] * 4u + 2u);
-            px[i] = swap ? bswap16(c) : c;
+            grad_put(&row[x], mix, x, y, swap);
         }
     }
 }
@@ -984,14 +1201,34 @@ static void fill_grad_span(
     }
 }
 
-/* 32 個以下の区画で 1 行を覆う */
-#define AREA_BLOCK_SHIFT ((SVG_RENDER_MAX_WIDTH < 1022u) ? 5 : (SVG_RENDER_MAX_WIDTH < 2046u) ? 6 : 7)
-#define AREA_BLOCK       (1 << AREA_BLOCK_SHIFT)
-_Static_assert(SVG_RENDER_MAX_WIDTH < 4094u, "width");
+/* いちばん下の 1 の位置。命令がないチップでは、ライブラリの関数より短い掛け算の形を使う */
+static inline int32_t low_bit(uint32_t v) {
+#if defined(__riscv) && !defined(__riscv_zbb)
+    static const uint8_t k_pos[32] = { 0,  1,  28, 2,  29, 14, 24, 3,  30, 22, 20, 15, 25, 17, 4,  8,
+                                       31, 27, 13, 23, 21, 19, 16, 7,  26, 12, 18, 6,  11, 5,  10, 9 };
+    return k_pos[((v & (0u - v)) * 0x077CB531u) >> 27];
+#else
+    return (int32_t)__builtin_ctz(v);
+#endif
+}
 
 /* 半透明の単色。長ければ、下地の値ごとの答えを先に作っておき、掛け算をしない (結果は同じ) */
 static void blend_solid_span(svg_render_scratch_t *ctx, uint16_t *dst, size_t n, uint32_t rgba, bool swap) {
-#if !defined(CONFIG_IDF_TARGET_ESP32S3)
+#if defined(SVG_PIE_P4)
+    if (!swap) {
+        if ((rgba & 0xFFu) == 0u) return;
+        if (ctx->solid_key != rgba) {
+            svg_mix_t mix;
+            grad_mix(rgba, rgba & 0xFFu, mix);
+            svg_pie_mix_flat_set(&ctx->solid_mix, mix, 0u, false);
+            ctx->solid_key = rgba;
+        }
+        /* どの列も同じ値なので、境界に合わせて区切れば x は何でもよい */
+        const int32_t x = (int32_t)(((uintptr_t)dst & 15u) >> 1);
+        svg_pie_mix_flat(dst - x, x, x + (int32_t)n, &ctx->solid_mix);
+        return;
+    }
+#elif !defined(CONFIG_IDF_TARGET_ESP32S3)
     if (!swap && (rgba & 0xFFu) != 0u && (ctx->solid_key == rgba || n >= 48u)) {
         if (ctx->solid_key != rgba) {
             for (uint32_t i = 0; i < 64u; ++i) {
@@ -1013,6 +1250,37 @@ static void blend_solid_span(svg_render_scratch_t *ctx, uint16_t *dst, size_t n,
 #endif
     (void)ctx;
     svg_pie_blend_const_rgb565(dst, n, rgba, swap);
+}
+
+/* 輪郭と輪郭のあいだ [x0, x1)。どの画素も同じ濃さ */
+static void fill_aa_run(
+    svg_render_scratch_t *ctx, uint16_t *row, int32_t x0, int32_t x1, int32_t y, uint32_t eff_a,
+    uint32_t rgb_only, uint16_t solid565, const screen_grad_t *sg, bool swap, const uint8_t *cm, const uint8_t *mm
+) {
+    if (x0 >= x1) return;
+    if (sg) {
+        fill_grad_span(row, x0, x1 - 1, y, (uint8_t)eff_a, sg, swap, cm, mm);
+        return;
+    }
+    if (mm) {
+        for (int32_t x = x0; x < x1; ++x) {
+            if (cm && !cm[x]) continue;
+            const uint32_t ma = (eff_a == 255u) ? mm[x] : div255_exact(eff_a * (uint32_t)mm[x] + 127u);
+            if (ma == 255u) row[x] = solid565;
+            else if (ma > 0u) row[x] = blend_pixel(row[x], rgb_only | ma, swap);
+        }
+        return;
+    }
+    for (int32_t s = x0, e; s < x1; s = e) {
+        e = x1;
+        if (cm) {
+            s = clip_run(cm, s, x1, 0u);
+            if (s >= x1) break;
+            e = clip_run(cm, s, x1, 0xFFu);
+        }
+        if (eff_a == 255u) svg_pie_fill_u16(row + s, (size_t)(e - s), solid565);
+        else blend_solid_span(ctx, row + s, (size_t)(e - s), rgb_only | eff_a, swap);
+    }
 }
 
 static void rasterize_fill_aa(
@@ -1043,10 +1311,13 @@ static void rasterize_fill_aa(
     uint32_t base_a = sg ? 255u : (fill_rgba & 0xFFu);
     uint32_t rgb_only = fill_rgba & 0xFFFFFF00u;
     uint16_t solid565 = encode_pixel(rgba8888_to_rgb565(fill_rgba), rt->swap);
-    float *area = ctx->aa_row.area;
+    int32_t *area = ctx->aa_row.area;
     float wf = (float)w;
-    /* area は行の初めにいつも 0。書いた所を区画ごとの bit で覚え、そこだけ読んで 0 に戻す */
-    memset(area + x_min, 0, (size_t)(x_max - x_min + 2) * sizeof(float));
+    /* area は行の初めにいつも 0。書いた列を 1 bit ずつ覚え、そこだけ読んで 0 に戻す */
+    uint32_t *touched = ctx->aa_touched;
+    const int32_t first_word = ((x_min > 0) ? x_min - 1 : 0) >> 5, last_word = (x_max + 1) >> 5;
+    memset(touched, 0, sizeof(ctx->aa_touched));
+    memset(area + ((x_min > 0) ? x_min - 1 : 0), 0, (size_t)(x_max - x_min + ((x_min > 0) ? 3 : 2)) * sizeof(area[0]));
 
     uint16_t *active = ctx->active_edges;
     size_t n_active = 0u;
@@ -1062,7 +1333,6 @@ static void rasterize_fill_aa(
         }
         n_active = edges_enter(ctx, n_active, edge_row);
         if (n_active == 0u) continue;
-        uint32_t touched = 0u;
 
         size_t w_idx = 0u;
         for (size_t k = 0u; k < n_active; ++k) {
@@ -1072,28 +1342,29 @@ static void rasterize_fill_aa(
 
             float cy0 = (e->y0 > yf0) ? e->y0 : yf0;
             float cy1 = (e->y1 < yf1) ? e->y1 : yf1;
-            float dy = cy1 - cy0;
-            if (dy > 0.0f) {
+            /* 高さは両端を先に整数にしてから引く。つながった辺の合計がちょうど 1 行になる */
+            int32_t d = (int32_t)((cy1 - yf0) * 65536.0f) - (int32_t)((cy0 - yf0) * 65536.0f);
+            if (d > 0) {
                 float dxdy = e->dxdy;
                 float xt = e->x0 + (cy0 - e->y0) * dxdy;
                 float xb_raw = e->x0 + (cy1 - e->y0) * dxdy;
                 float xa = (xt < xb_raw) ? xt : xb_raw;
                 float xb = (xt < xb_raw) ? xb_raw : xt;
-                float d = dy * (float)e->dir;
+                if (e->dir < 0) d = -d;
 
                 if (xb <= 0.0f) {
                     area[0] += d;
-                    touched |= 1u;
+                    touched[0] |= 1u;
                 } else if (xa < wf) {
                     if (xa < 0.0f) {
-                        float d_left = d * ((0.0f - xa) / (xb - xa));
+                        int32_t d_left = (int32_t)((float)d * ((0.0f - xa) / (xb - xa)));
                         area[0] += d_left;
-                        touched |= 1u;
+                        touched[0] |= 1u;
                         d -= d_left;
                         xa = 0.0f;
                     }
                     if (xb > wf) {
-                        d *= (wf - xa) / (xb - xa);
+                        d = (int32_t)((float)d * ((wf - xa) / (xb - xa)));
                         xb = wf;
                     }
 
@@ -1102,31 +1373,38 @@ static void rasterize_fill_aa(
                     int32_t ib = (int32_t)xb;
                     if ((float)ib < xb) ib++;
                     const int32_t last = (ib <= ia + 1) ? ia + 1 : ib;
-                    touched |= (2u << (last >> AREA_BLOCK_SHIFT)) - (1u << (ia >> AREA_BLOCK_SHIFT));
+                    {
+                        int32_t tw = ia >> 5;
+                        uint32_t from = ~0u << (ia & 31);
+                        for (; tw < last >> 5; ++tw, from = ~0u) touched[tw] |= from;
+                        touched[tw] |= from & (~0u >> (31 - (last & 31)));
+                    }
                     if (ib <= ia + 1) {
-                        float xm = 0.5f * (xa + xb) - (float)ia;
-                        area[ia]     += d * (1.0f - xm);
-                        area[ia + 1] += d * xm;
+                        int32_t xm = (int32_t)((xa + xb) * 8192.0f) - (ia << 14); /* 中点、端数 14 bit */
+                        int32_t right = (d * xm) >> 14;
+                        area[ia]     += d - right;
+                        area[ia + 1] += right;
                     } else {
                         float s = 1.0f / (xb - xa);
-                        float xaf = xa - (float)ia;
-                        float a0 = 0.5f * s * (1.0f - xaf) * (1.0f - xaf);
+                        float df = (float)d;
+                        float xaf = 1.0f - (xa - (float)ia);
                         float xbf = xb - (float)ib + 1.0f;
-                        float am = 0.5f * s * xbf * xbf;
-                        area[ia] += d * a0;
-                        if (ib == ia + 2) {
-                            area[ia + 1] += d * (1.0f - a0 - am);
-                        } else {
-                            float a1 = s * (1.5f - xaf);
-                            area[ia + 1] += d * (a1 - a0);
-                            float ds = d * s;
+                        int32_t d0 = (int32_t)(df * 0.5f * s * xaf * xaf);
+                        int32_t dm = (int32_t)(df * 0.5f * s * xbf * xbf);
+                        area[ia] += d0;
+                        area[ib] += dm;
+                        d -= d0 + dm;
+                        if (ib > ia + 2) {
+                            int32_t d1 = (int32_t)(df * s * (0.5f + xaf)) - d0;
+                            area[ia + 1] += d1;
+                            d -= d1;
+                            int32_t ds = (int32_t)(df * s);
                             for (int32_t m = ia + 2; m < ib - 1; ++m) {
                                 area[m] += ds;
+                                d -= ds;
                             }
-                            float a2 = a1 + (float)(ib - ia - 3) * s;
-                            area[ib - 1] += d * (1.0f - a2 - am);
                         }
-                        area[ib] += d * am;
+                        area[ib - 1] += d;
                     }
                 }
             }
@@ -1140,103 +1418,49 @@ static void rasterize_fill_aa(
         uint16_t *row = rt->fb + (size_t)(y - (int32_t)rt->band_y) * (size_t)rt->stride_px;
         const uint8_t *cm = rt->has_path_clip ? ensure_clip_row(ctx, y, rt) : NULL;
         const uint8_t *mm = rt->mask_buf ? (rt->mask_buf + (size_t)(y - (int32_t)rt->band_y) * (size_t)rt->mask_stride) : NULL;
-        float acc = 0.0f;
-        uint8_t cur_eff_a = 0u;
-        int32_t x = x_min;
-        while (x < scan_end) {
-            if (area[x] == 0.0f) {
-                int32_t run_end = x + 1;
-                while (run_end < scan_end) {
-                    if ((run_end & (AREA_BLOCK - 1)) == 0) {
-                        uint32_t rest = touched >> (run_end >> AREA_BLOCK_SHIFT);
-                        if (rest == 0u) {
-                            run_end = scan_end;
-                            break;
-                        }
-                        if ((rest & 1u) == 0u) {
-                            run_end += (int32_t)__builtin_ctz(rest) << AREA_BLOCK_SHIFT;
-                            continue;
-                        }
-                    }
-                    if (area[run_end] != 0.0f) break;
-                    run_end++;
+        int32_t acc = 0;
+        uint32_t eff_a = 0u;
+        int32_t x = x_min; /* ここより左は塗り終えた */
+        for (int32_t tw = first_word; tw <= last_word; ++tw) {
+            uint32_t bits = touched[tw];
+            touched[tw] = 0u;
+            for (; bits != 0u; bits &= bits - 1u) {
+                const int32_t c = (tw << 5) + low_bit(bits);
+                const int32_t add = area[c];
+                if (add == 0) continue;
+                area[c] = 0;
+                if (c >= scan_end) continue;
+                if (c > x && eff_a != 0u) {
+                    fill_aa_run(ctx, row, (x < clip_x0) ? clip_x0 : x, c, y, eff_a, rgb_only, solid565, sg, rt->swap, cm, mm);
                 }
-                if (run_end > scan_end) run_end = scan_end;
-                int32_t wx0 = (x < clip_x0) ? clip_x0 : x;
-                if (wx0 < run_end && cur_eff_a > 0u) {
-                    if (sg) {
-                        fill_grad_span(row, wx0, run_end - 1, y, cur_eff_a, sg, rt->swap, cm, mm);
-                    } else if (mm) {
-                        for (int32_t mx = wx0; mx < run_end; ++mx) {
-                            if (cm && !cm[mx]) continue;
-                            uint8_t ma = (cur_eff_a == 255u) ? mm[mx] : (uint8_t)div255_exact((uint32_t)cur_eff_a * (uint32_t)mm[mx] + 127u);
-                            if (ma == 255u) row[mx] = solid565;
-                            else if (ma > 0u) row[mx] = blend_pixel(row[mx], rgb_only | (uint32_t)ma, rt->swap);
-                        }
-                    } else if (!cm) {
-                        if (cur_eff_a == 255u) {
-                            svg_pie_fill_u16(row + wx0, (size_t)(run_end - wx0), solid565);
-                        } else {
-                            blend_solid_span(
-                                ctx, row + wx0, (size_t)(run_end - wx0), rgb_only | (uint32_t)cur_eff_a, rt->swap);
-                        }
-                    } else {
-                        int32_t cx = wx0;
-                        while (cx < run_end) {
-                            while (cx < run_end && !cm[cx]) cx++;
-                            int32_t cs = cx;
-                            while (cx < run_end && cm[cx]) cx++;
-                            if (cx > cs) {
-                                if (cur_eff_a == 255u) {
-                                    svg_pie_fill_u16(row + cs, (size_t)(cx - cs), solid565);
-                                } else {
-                                    blend_solid_span(
-                                        ctx, row + cs, (size_t)(cx - cs), rgb_only | (uint32_t)cur_eff_a, rt->swap);
-                                }
-                            }
-                        }
-                    }
+                x = c + 1;
+                acc += add;
+                int32_t cov = (acc < 0) ? -acc : acc;
+                if (fill_rule == IR_FILL_EVENODD) {
+                    cov &= 0x1FFFF;
+                    if (cov > 0x10000) cov = 0x20000 - cov;
+                } else if (cov > 0x10000) {
+                    cov = 0x10000;
                 }
-                x = run_end;
-                continue;
-            }
-
-            acc += area[x];
-            float cov;
-            if (fill_rule == IR_FILL_EVENODD) {
-                float aw = fabsf(acc);
-                float r = aw - 2.0f * floorf(aw * 0.5f);
-                cov = (r > 1.0f) ? (2.0f - r) : r;
-            } else {
-                float aw = fabsf(acc);
-                cov = (aw > 1.0f) ? 1.0f : aw;
-            }
-            uint8_t eff_a = 0u;
-            if (cov > (0.5f / 255.0f)) {
-                uint32_t cov8 = (uint32_t)(cov * 255.0f + 0.5f);
-                if (cov8 > 255u) cov8 = 255u;
-                eff_a = (uint8_t)div255_exact(base_a * cov8 + 127u);
-            }
-            cur_eff_a = eff_a;
-            if (x >= clip_x0 && eff_a > 0u && (!cm || cm[x])) {
-                if (sg) {
-                    fill_grad_span(row, x, x, y, eff_a, sg, rt->swap, NULL, mm);
+                const uint32_t cov8 = ((uint32_t)cov * 255u + 0x8000u) >> 16;
+                eff_a = (base_a == 255u) ? cov8 : div255_exact(base_a * cov8 + 127u);
+                if (c < clip_x0 || eff_a == 0u || (cm && !cm[c])) continue;
+                if (sg && sg->mix && !mm && eff_a != 255u) {
+                    fill_grad_pixel(row, c, y, eff_a, sg, rt->swap);
+                } else if (sg) {
+                    fill_grad_span(row, c, c, y, (uint8_t)eff_a, sg, rt->swap, NULL, mm);
                 } else {
-                    uint8_t fa = mm ? (uint8_t)div255_exact((uint32_t)eff_a * (uint32_t)mm[x] + 127u) : eff_a;
+                    const uint32_t fa = mm ? div255_exact(eff_a * (uint32_t)mm[c] + 127u) : eff_a;
                     if (fa == 255u) {
-                        row[x] = solid565;
+                        row[c] = solid565;
                     } else if (fa > 0u) {
-                        row[x] = blend_pixel(row[x], rgb_only | (uint32_t)fa, rt->swap);
+                        row[c] = blend_pixel(row[c], rgb_only | fa, rt->swap);
                     }
                 }
             }
-            x++;
         }
-        for (; touched != 0u; touched &= touched - 1u) {
-            int32_t c0 = (int32_t)__builtin_ctz(touched) << AREA_BLOCK_SHIFT;
-            int32_t c1 = c0 + AREA_BLOCK;
-            if (c1 > w + 2) c1 = w + 2;
-            memset(area + c0, 0, (size_t)(c1 - c0) * sizeof(float));
+        if (x < scan_end && eff_a != 0u) {
+            fill_aa_run(ctx, row, (x < clip_x0) ? clip_x0 : x, scan_end, y, eff_a, rgb_only, solid565, sg, rt->swap, cm, mm);
         }
     }
 }
@@ -1537,25 +1761,43 @@ static void stroke_emit_convex_poly(
     }
 }
 
+/* (vx, vy) を角度 da だけ回して (ex, ey) に着く扇形。da は刻みを決めるだけなので、おおよそでよい */
 static void stroke_emit_round_fan(
     path_builder_t *pb,
     const render_target_t *rt,
     uint32_t stroke_rgba,
     float cx, float cy,
-    float r,
-    float a0, float da
+    float vx, float vy,
+    float ex, float ey,
+    float da
 ) {
-    int steps = (int)ceilf(fabsf(da) / 0.35f);
-    if (steps < 2) steps = 2;
-    if (steps > 14) steps = 14;
+    int steps = (int)(fabsf(da) * (1.0f / 0.35f)) + 1;
+    if (steps > 13) steps = 13;
+    const float a = da / (float)steps, a2 = a * a;
+    const float sn = a * (1.0f - a2 * (1.0f / 6.0f) * (1.0f - a2 * (1.0f / 20.0f)));
+    const float cs = 1.0f - a2 * 0.5f * (1.0f - a2 * (1.0f / 12.0f));
     float px[16], py[16];
     px[0] = cx; py[0] = cy;
-    for (int i = 0; i <= steps; ++i) {
-        float ang = a0 + da * ((float)i / (float)steps);
-        px[i + 1] = cx + cosf(ang) * r;
-        py[i + 1] = cy + sinf(ang) * r;
+    for (int i = 0; i < steps; ++i) {
+        px[i + 1] = cx + vx;
+        py[i + 1] = cy + vy;
+        const float t = vx * cs - vy * sn;
+        vy = vx * sn + vy * cs;
+        vx = t;
     }
+    px[steps + 1] = cx + ex;
+    py[steps + 1] = cy + ey;
     stroke_emit_convex_poly(pb, rt, stroke_rgba, px, py, (size_t)(steps + 2));
+}
+
+/* 長さ 1 の 2 本の向きの差。誤差は 0.005 rad まで */
+static float stroke_turn(float cross, float dot) {
+    const float s = fabsf(cross), c = fabsf(dot);
+    const float z = (s < c) ? s / c : c / s;
+    float a = z * (0.9724f - 0.1919f * z * z);
+    if (s >= c) a = 1.5707963f - a;
+    if (dot < 0.0f) a = 3.1415927f - a;
+    return (cross < 0.0f) ? -a : a;
 }
 
 static void stroke_emit_cap(
@@ -1584,8 +1826,7 @@ static void stroke_emit_cap(
         };
         stroke_emit_convex_poly(pb, rt, stroke_rgba, px, py, 4u);
     } else if (linecap == IR_LINECAP_ROUND) {
-        float a0 = atan2f(ny, nx);
-        stroke_emit_round_fan(pb, rt, stroke_rgba, x, y, hw, a0, -3.14159265f);
+        stroke_emit_round_fan(pb, rt, stroke_rgba, x, y, nx * hw, ny * hw, -nx * hw, -ny * hw, -3.14159265f);
     }
 }
 
@@ -1604,8 +1845,7 @@ static void stroke_emit_join(
     float dot   = d1x * d2x + d1y * d2y;
     if (fabsf(cross) < 1e-5f) {
         if (dot < 0.0f && linejoin == IR_LINEJOIN_ROUND) {
-            float a0 = atan2f(-d1x, d1y);
-            stroke_emit_round_fan(pb, rt, stroke_rgba, x, y, hw, a0, 3.14159265f);
+            stroke_emit_round_fan(pb, rt, stroke_rgba, x, y, d1y * hw, -d1x * hw, -d1y * hw, d1x * hw, 3.14159265f);
         }
         return;
     }
@@ -1622,12 +1862,7 @@ static void stroke_emit_join(
     float o2x = x + n2x * hw, o2y = y + n2y * hw;
 
     if (linejoin == IR_LINEJOIN_ROUND) {
-        float a1 = atan2f(n1y, n1x);
-        float a2 = atan2f(n2y, n2x);
-        float da = a2 - a1;
-        while (da >  3.14159265f) da -= 6.28318530f;
-        while (da < -3.14159265f) da += 6.28318530f;
-        stroke_emit_round_fan(pb, rt, stroke_rgba, x, y, hw, a1, da);
+        stroke_emit_round_fan(pb, rt, stroke_rgba, x, y, n1x * hw, n1y * hw, n2x * hw, n2y * hw, stroke_turn(cross, dot));
         return;
     }
 
@@ -2277,10 +2512,6 @@ typedef struct {
     float    start_x, start_y;
     bool     has_subpath;
     bool     subpath_closed;
-    bool     is_banded;
-    uint16_t band_y;
-    uint16_t band_end_y;
-    float    stroke_pad;
 } render_geom_state_t;
 
 static bool exec_render_geom_op(
@@ -2322,6 +2553,7 @@ static bool exec_render_geom_op(
             gs->has_subpath = true;
             gs->subpath_closed = false;
             gs->pb->next_seg_subpath_start = true;
+            gs->pb->subpath_seg = gs->pb->seg_count;
             *pos_io = pos;
             return true;
         }
@@ -2395,25 +2627,11 @@ static bool exec_render_geom_op(
                 gs->start_y = gs->cur_y = y2;
                 gs->has_subpath = true;
             } else {
-                float cy_min = gs->cur_y, cy_max = gs->cur_y;
-                if (y1 < cy_min) cy_min = y1;
-                if (y1 > cy_max) cy_max = y1;
-                if (y2 < cy_min) cy_min = y2;
-                if (y2 > cy_max) cy_max = y2;
-
-                bool skip_flatten = false;
-                if (gs->is_banded && gs->pb->dash.count == 0u && /* 破線は帯の外の長さも数える */
-                    (cy_max <= (float)gs->band_y - gs->stroke_pad ||
-                     cy_min >= (float)gs->band_end_y + gs->stroke_pad)) {
-                    skip_flatten = true;
-                }
-                if (!skip_flatten) {
-                    float c1x = gs->cur_x + (2.0f / 3.0f) * (x1 - gs->cur_x);
-                    float c1y = gs->cur_y + (2.0f / 3.0f) * (y1 - gs->cur_y);
-                    float c2x = x2 + (2.0f / 3.0f) * (x1 - x2);
-                    float c2y = y2 + (2.0f / 3.0f) * (y1 - y2);
-                    pb_flatten_cubic(gs->pb, gs->cur_x, gs->cur_y, c1x, c1y, c2x, c2y, x2, y2, true);
-                }
+                float c1x = gs->cur_x + (2.0f / 3.0f) * (x1 - gs->cur_x);
+                float c1y = gs->cur_y + (2.0f / 3.0f) * (y1 - gs->cur_y);
+                float c2x = x2 + (2.0f / 3.0f) * (x1 - x2);
+                float c2y = y2 + (2.0f / 3.0f) * (y1 - y2);
+                pb_flatten_cubic(gs->pb, gs->cur_x, gs->cur_y, c1x, c1y, c2x, c2y, x2, y2, true);
                 gs->ir_cur_x = qx2;
                 gs->ir_cur_y = qy2;
                 gs->cur_x = x2;
@@ -2466,23 +2684,7 @@ static bool exec_render_geom_op(
                 gs->start_y = gs->cur_y = y3;
                 gs->has_subpath = true;
             } else {
-                float cy_min = gs->cur_y, cy_max = gs->cur_y;
-                if (y1 < cy_min) cy_min = y1;
-                if (y1 > cy_max) cy_max = y1;
-                if (y2 < cy_min) cy_min = y2;
-                if (y2 > cy_max) cy_max = y2;
-                if (y3 < cy_min) cy_min = y3;
-                if (y3 > cy_max) cy_max = y3;
-
-                bool skip_flatten = false;
-                if (gs->is_banded && gs->pb->dash.count == 0u && /* 破線は帯の外の長さも数える */
-                    (cy_max <= (float)gs->band_y - gs->stroke_pad ||
-                     cy_min >= (float)gs->band_end_y + gs->stroke_pad)) {
-                    skip_flatten = true;
-                }
-                if (!skip_flatten) {
-                    pb_flatten_cubic(gs->pb, gs->cur_x, gs->cur_y, x1, y1, x2, y2, x3, y3, true);
-                }
+                pb_flatten_cubic(gs->pb, gs->cur_x, gs->cur_y, x1, y1, x2, y2, x3, y3, true);
                 gs->ir_cur_x = qx3;
                 gs->ir_cur_y = qy3;
                 gs->cur_x = x3;
@@ -2496,7 +2698,7 @@ static bool exec_render_geom_op(
                 if (fabsf(gs->cur_x - gs->start_x) > 1e-4f || fabsf(gs->cur_y - gs->start_y) > 1e-4f) {
                     pb_add_segment(gs->pb, gs->cur_x, gs->cur_y, gs->start_x, gs->start_y, true);
                 }
-                if (gs->pb->seg_count > 0 && gs->pb->dash.count == 0u) {
+                if (gs->pb->seg_count > gs->pb->subpath_seg && gs->pb->dash.count == 0u) {
                     gs->pb->ctx->stroke_segs[gs->pb->seg_count - 1u].flags |= SVG_SEG_FLAG_SUBPATH_CLOSE;
                 }
                 gs->ir_cur_x = gs->ir_start_x;
@@ -2505,6 +2707,7 @@ static bool exec_render_geom_op(
                 gs->cur_y = gs->start_y;
                 gs->subpath_closed = true;
                 gs->pb->next_seg_subpath_start = true;
+                gs->pb->subpath_seg = gs->pb->seg_count;
             }
             *pos_io = pos;
             return true;
@@ -2607,8 +2810,9 @@ static bool render_ir_rect_core(
 
     path_builder_t pb;
     pb_reset(&pb, ctx);
+    pb.cull_y0 = (float)band_y;
+    pb.cull_y1 = (float)band_end_y;
 
-    bool is_banded = (!is_mask_pass && eff_band_h < ctx->height);
     /* 範囲がクリップの外にあるパスは、座標の変換もせずに飛ばす (Issue #12, #36) */
     const svg_path_box_t *box = is_mask_pass ? NULL : ctx->path_boxes;
     const svg_path_box_t *box_end = box ? box + ctx->path_box_count : NULL;
@@ -2620,9 +2824,6 @@ static bool render_ir_rect_core(
     memset(&gs, 0, sizeof(gs));
     gs.pb = &pb;
     gs.vp = &vp;
-    gs.is_banded = is_banded;
-    gs.band_y = band_y;
-    gs.band_end_y = band_end_y;
 
     while (pos < ir_len) {
         while (box < box_end && box->start_off < (uint32_t)pos) box++;
@@ -2926,7 +3127,7 @@ static bool render_ir_rect_core(
             case IR_OP_REL_CUBIC_TO:
             case IR_OP_CLOSE_PATH: {
                 gs.active_xform = active_xform;
-                if (is_banded) {
+                if (pb.stroke_pad < 0.0f || pb.edge_count == 0u) {
                     uint32_t eff_st = stroke_rgba;
                     float    eff_sw_cur = stroke_width;
                     if (active_node > 0 && active_node < IR_MAX_NODES && nt->style_override[active_node]) {
@@ -2934,10 +3135,10 @@ static bool render_ir_rect_core(
                         if (ov->mask & IR_STYLE_MASK_STROKE)       eff_st = ov->stroke_rgba;
                         if (ov->mask & IR_STYLE_MASK_STROKE_WIDTH) eff_sw_cur = Q16_16_TO_FLOAT(ov->stroke_width);
                     }
-                    gs.stroke_pad = ((eff_st & 0xFFu) != 0u && eff_sw_cur > 0.0f)
-                                    ? (eff_sw_cur * matrix_avg_scale(active_xform) * vp.scale * 0.5f + 1.5f) : 0.0f;
-                } else {
-                    gs.stroke_pad = 0.0f;
+                    /* 角の先や四角い端は、線の幅の半分より遠くまで出る */
+                    const float reach = (stroke_join == IR_LINEJOIN_MITER && stroke_miter_limit > 1.5f) ? stroke_miter_limit : 1.5f;
+                    pb.stroke_pad = ((eff_st & 0xFFu) != 0u && eff_sw_cur > 0.0f)
+                                    ? (eff_sw_cur * matrix_avg_scale(active_xform) * vp.scale * 0.5f * reach + 2.0f) : 0.0f;
                 }
                 if (morph.n > 0u) {
                     uint8_t mbuf[24];
@@ -2975,7 +3176,7 @@ static bool render_ir_rect_core(
                 if (byte_len == 0u || (size_t)start_off + (size_t)byte_len > op_off) return false;
 
                 gs.active_xform = active_xform;
-                if (is_banded) {
+                if (pb.stroke_pad < 0.0f || pb.edge_count == 0u) {
                     uint32_t eff_st = stroke_rgba;
                     float    eff_sw_cur = stroke_width;
                     if (active_node > 0 && active_node < IR_MAX_NODES && nt->style_override[active_node]) {
@@ -2983,10 +3184,10 @@ static bool render_ir_rect_core(
                         if (ov->mask & IR_STYLE_MASK_STROKE)       eff_st = ov->stroke_rgba;
                         if (ov->mask & IR_STYLE_MASK_STROKE_WIDTH) eff_sw_cur = Q16_16_TO_FLOAT(ov->stroke_width);
                     }
-                    gs.stroke_pad = ((eff_st & 0xFFu) != 0u && eff_sw_cur > 0.0f)
-                                    ? (eff_sw_cur * matrix_avg_scale(active_xform) * vp.scale * 0.5f + 1.5f) : 0.0f;
-                } else {
-                    gs.stroke_pad = 0.0f;
+                    /* 角の先や四角い端は、線の幅の半分より遠くまで出る */
+                    const float reach = (stroke_join == IR_LINEJOIN_MITER && stroke_miter_limit > 1.5f) ? stroke_miter_limit : 1.5f;
+                    pb.stroke_pad = ((eff_st & 0xFFu) != 0u && eff_sw_cur > 0.0f)
+                                    ? (eff_sw_cur * matrix_avg_scale(active_xform) * vp.scale * 0.5f * reach + 2.0f) : 0.0f;
                 }
 
                 size_t rpos = (size_t)start_off;

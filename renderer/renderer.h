@@ -92,12 +92,14 @@ typedef struct {
     bool     swap;
     bool     dither;
     bool     all_opaque;
+    uint8_t  wide, reach; /* 8 画素を直線で結んでよい、番号の差 */
+    uint8_t  stop_at[IR_MAX_GRAD_STOPS];
     float    stop_off[IR_MAX_GRAD_STOPS];
     uint32_t stop_rgba[IR_MAX_GRAD_STOPS];
     uint32_t rgba[256];
     union {
         uint16_t c565[256];   /* ディザなし */
-        uint32_t mix[256][2]; /* ディザあり: 不透明度を掛けた r 5.8 << 16 | b 5.8、g 6.8 << 16 | 下地の割合 (0..256) */
+        svg_mix_t mix[256];   /* ディザあり */
     } out;
 } svg_render_grad_lut_t;
 
@@ -122,9 +124,10 @@ typedef struct {
     svg_render_crossing_t crossings[SVG_RENDER_MAX_CROSSINGS];
     svg_render_seg_t      stroke_segs[SVG_RENDER_MAX_SEGMENTS];
     union {
-        float   area[SVG_RENDER_MAX_WIDTH + 2u];
+        int32_t area[SVG_RENDER_MAX_WIDTH + 2u]; /* 1.0 = 65536 */
         uint8_t cov[SVG_RENDER_MAX_WIDTH];
     } SVG_PIE_ALIGN16 aa_row;
+    uint32_t aa_touched[(SVG_RENDER_MAX_WIDTH + 2u + 31u) / 32u]; /* area の 0 でないかもしれない列 */
     uint8_t SVG_PIE_ALIGN16 aa_alpha[SVG_RENDER_MAX_WIDTH];
 
     /* Issue #19: clip-path 用のゼロヒープ・クリップスタック (未使用時 0 オーバーヘッド) */
@@ -145,7 +148,11 @@ typedef struct {
     /* Issue #21/#55: 256-entry RGBA8888 & pre-packed RGB565 LUT (未使用時 0 オーバーヘッド) */
     /* 半透明の単色: 下地の値ごとに混ぜた結果 (solid_key と同じ色のときだけ使える) */
     uint32_t              solid_key;
+#if defined(SVG_PIE_P4)
+    svg_mix_flat_t        solid_mix;
+#else
     uint16_t              solid_r[32], solid_g[64], solid_b[32];
+#endif
     svg_render_grad_lut_t grad_luts[SVG_RENDER_GRAD_LUTS];
     uint32_t              grad_lut_clock;
 

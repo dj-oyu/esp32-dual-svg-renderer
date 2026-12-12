@@ -549,6 +549,272 @@ static __attribute__((noinline)) void pie_blend_alpha_blocks_swap(
 
 #endif /* defined(__XTENSA__) && defined(CONFIG_IDF_TARGET_ESP32S3) */
 
+
+/* ---- ディザつきの混色 ---- */
+
+#define R8(x) { x, x, x, x, x, x, x, x }
+#define TR(a) ((a) * 32 + 16)
+#define TG(a) ((a) / 2)
+#define TB(a) ((a) * 2 + 1)
+#define T8(f, a, b, c, d, e, g, h, i) { f(a), f(b), f(c), f(d), f(e), f(g), f(h), f(i) }
+
+/* アセンブラが読む順に並べる */
+typedef struct {
+    uint16_t w0[8], w1[8];                                      /* 両端の重み (合わせて 128) */
+    uint16_t mr[8], tr[8], tg[8], mg[8], mb[8], up[8], tb[8], one[8];
+    uint16_t otr[8], omr[8], otg[8], omg[8], otb[8], oone[8];   /* 下地を読まないとき */
+} mix_row_t;
+
+#define W0 { 128, 112, 96, 80, 64, 48, 32, 16 }
+#define W1 { 0, 16, 32, 48, 64, 80, 96, 112 }
+#define ROW(...) { W0, W1, \
+    R8(0xF800), T8(TR, __VA_ARGS__), T8(TG, __VA_ARGS__), R8(0x07E0), R8(0x001F), R8(16384), T8(TB, __VA_ARGS__), R8(1), \
+    T8(TR, __VA_ARGS__), R8(0xF800), T8(TG, __VA_ARGS__), R8(0x07E0), T8(TB, __VA_ARGS__), R8(1) }
+
+static const mix_row_t SVG_PIE_ALIGN16 k_mix_rows[8] = {
+    ROW( 0, 32,  8, 40,  2, 34, 10, 42),
+    ROW(48, 16, 56, 24, 50, 18, 58, 26),
+    ROW(12, 44,  4, 36, 14, 46,  6, 38),
+    ROW(60, 28, 52, 20, 62, 30, 54, 22),
+    ROW( 3, 35, 11, 43,  1, 33,  9, 41),
+    ROW(51, 19, 59, 27, 49, 17, 57, 25),
+    ROW(15, 47,  7, 39, 13, 45,  5, 37),
+    ROW(63, 31, 55, 23, 61, 29, 53, 21),
+};
+
+#undef ROW
+
+static inline uint16_t mix_565(uint32_t d, uint32_t k, uint32_t r, uint32_t g, uint32_t b) {
+    r += ((d & 0xF800u) * k) >> 7;
+    g += ((d & 0x07E0u) * k) >> 7;
+    b += (d & 0x001Fu) * k;
+    return (uint16_t)((r & 0xF800u) | (g & 0x07E0u) | (b >> 7));
+}
+
+uint16_t svg_pie_mix_pixel(uint16_t d, const svg_mix_t mix, uint32_t x, uint32_t y) {
+    const mix_row_t *t = &k_mix_rows[y & 7u];
+    x &= 7u;
+    return mix_565(d, mix[0], (uint32_t)mix[1] + t->tr[x], (uint32_t)mix[2] + t->tg[x], (uint32_t)mix[3] + t->tb[x]);
+}
+
+void svg_pie_mix_line_c(uint16_t *dst, size_t blocks, const uint16_t *const *ends, uint32_t y, bool opaque) {
+    const mix_row_t *t = &k_mix_rows[y & 7u];
+    for (; blocks > 0u; --blocks, ++ends, dst += 8) {
+        const uint16_t *a = ends[0], *b = ends[1];
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            uint32_t v[4];
+            for (uint32_t c = opaque ? 1u : 0u; c < 4u; ++c) {
+                v[c] = (((uint32_t)a[c] * t->w0[i]) >> 7) + (((uint32_t)b[c] * t->w1[i]) >> 7);
+            }
+            dst[i] = mix_565(opaque ? 0u : dst[i], opaque ? 0u : v[0], v[1] + t->tr[i], v[2] + t->tg[i], v[3] + t->tb[i]);
+        }
+    }
+}
+
+void svg_pie_mix_flat_set(svg_mix_flat_t *f, const svg_mix_t mix, uint32_t y, bool dither) {
+    const mix_row_t *t = &k_mix_rows[y & 7u];
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        f->v[0][i] = mix[0];
+        f->v[1][i] = (uint16_t)(mix[0] << 7);
+        f->v[2][i] = 0xF800u;
+        f->v[3][i] = (uint16_t)(mix[1] + (dither ? t->tr[i] : 1024u));
+        f->v[4][i] = (uint16_t)(mix[2] + (dither ? t->tg[i] : 16u));
+        f->v[5][i] = 0x07E0u;
+        f->v[6][i] = 0x001Fu;
+        f->v[7][i] = (uint16_t)(mix[3] + (dither ? t->tb[i] : 64u));
+        f->v[8][i] = 1u;
+    }
+}
+
+void svg_pie_mix_flat_c(uint16_t *dst, size_t blocks, const svg_mix_flat_t *f) {
+    for (; blocks > 0u; --blocks, dst += 8) {
+        for (uint32_t i = 0u; i < 8u; ++i) dst[i] = mix_565(dst[i], f->v[0][i], f->v[3][i], f->v[4][i], f->v[7][i]);
+    }
+}
+
+#if defined(SVG_PIE_P4)
+
+/* 積は 2 命令あとから使える。間に別の色の計算を挟んで待ちをなくしてある。
+ * PIE の命令が使える整数レジスタは a0-a5 と s0-s1 だけ。SAR は 7 に固定する。 */
+__asm__(
+    ".section .text.svg_p4_mix, \"ax\"\n"
+    ".align 4\n"
+    /* a0 dst, a1 blocks, a2 ends, a3 &row */
+    "svg_p4_mix_line:\n"
+    "    li a4, 7\n"
+    "    esp.movx.w.sar a4\n"
+    "    esp.vld.128.ip q6, a3, 16\n"
+    "    esp.vld.128.ip q7, a3, 16\n"
+    "    lw a4, 0(a2)\n"
+    "    esp.lp.setup 0, a1, 1f\n"
+    "    lw a5, 4(a2)\n"
+    "    esp.vld.128.ip q0, a0, 0\n"
+    "    esp.vldbc.16.ip q1, a4, 2\n"
+    "    esp.vldbc.16.ip q2, a5, 2\n"
+    "    esp.vldbc.16.ip q3, a4, 2\n"
+    "    esp.vmul.u16 q1, q1, q6\n"
+    "    esp.vmul.u16.ld.incp q5, a3, q2, q2, q7\n"   /* q5 = F800 */
+    "    esp.vldbc.16.ip q4, a5, 2\n"
+    "    esp.vmul.u16 q3, q3, q6\n"
+    "    esp.vadd.u16 q1, q1, q2\n"                   /* q1 = 下地の割合 */
+    "    esp.andq q2, q0, q5\n"
+    "    esp.vmul.u16 q4, q4, q7\n"
+    "    esp.vmul.u16 q2, q2, q1\n"
+    "    addi a2, a2, 4\n"
+    "    esp.vadd.u16.ld.incp q4, a3, q3, q3, q4\n"   /* q4 = tr */
+    "    esp.vadd.u16 q2, q2, q3\n"
+    "    esp.vldbc.16.ip q3, a5, 2\n"
+    "    esp.vadd.u16 q2, q2, q4\n"
+    "    esp.andq q5, q2, q5\n"                       /* q5 = 赤 */
+    "    esp.vldbc.16.ip q2, a4, 2\n"
+    "    esp.vmul.u16 q3, q3, q7\n"
+    "    esp.vld.128.ip q4, a3, 16\n"                 /* q4 = tg */
+    "    esp.vmul.u16 q2, q2, q6\n"
+    "    esp.vadd.u16.ld.incp q4, a3, q3, q3, q4\n"   /* q4 = 07E0 */
+    "    esp.vadd.u16 q2, q2, q3\n"
+    "    esp.andq q3, q0, q4\n"
+    "    esp.vmul.u16 q3, q3, q1\n"
+    "    nop\n"
+    "    esp.vadd.u16 q2, q2, q3\n"
+    "    esp.vldbc.16.ip q3, a5, -6\n"
+    "    esp.andq q2, q2, q4\n"
+    "    esp.orq q5, q5, q2\n"                        /* q5 |= 緑 */
+    "    esp.vldbc.16.ip q2, a4, 2\n"
+    "    esp.vmul.u16.ld.incp q4, a3, q3, q3, q7\n"   /* q4 = 001F */
+    "    esp.vmul.u16 q2, q2, q6\n"
+    "    esp.andq q0, q0, q4\n"
+    "    esp.vadd.u16.ld.incp q4, a3, q2, q2, q3\n"   /* q4 = 16384 */
+    "    mv a4, a5\n"
+    "    esp.vmul.u16.ld.incp q4, a3, q0, q0, q4\n"   /* q4 = tb */
+    "    nop\n"
+    "    esp.vadd.u16.ld.incp q4, a3, q2, q2, q4\n"   /* q4 = 1 */
+    "    esp.vmul.u16 q0, q0, q1\n"
+    "    addi a3, a3, -128\n"
+    "    esp.vadd.u16 q2, q2, q0\n"
+    "    esp.vmul.u16 q2, q2, q4\n"
+    "    nop\n"
+    "    esp.orq q5, q5, q2\n"
+    "1:  esp.vst.128.ip q5, a0, 16\n"
+    "    ret\n"
+    ".align 4\n"
+    /* 同じ引数。下地を読まない */
+    "svg_p4_mix_line_opaque:\n"
+    "    li a4, 7\n"
+    "    esp.movx.w.sar a4\n"
+    "    esp.vld.128.ip q6, a3, 16\n"
+    "    esp.vld.128.ip q7, a3, 16\n"
+    "    addi a3, a3, 128\n"
+    "    lw a4, 0(a2)\n"
+    "    addi a4, a4, 2\n"
+    "    esp.lp.setup 0, a1, 1f\n"
+    "    lw a5, 4(a2)\n"
+    "    addi a2, a2, 4\n"
+    "    addi a5, a5, 2\n"
+    "    esp.vldbc.16.ip q0, a4, 2\n"
+    "    esp.vldbc.16.ip q1, a5, 2\n"
+    "    esp.vldbc.16.ip q2, a4, 2\n"
+    "    esp.vldbc.16.ip q3, a5, 2\n"
+    "    esp.vmul.u16.ld.incp q4, a3, q0, q0, q6\n"   /* q4 = tr */
+    "    esp.vmul.u16.ld.incp q5, a3, q1, q1, q7\n"   /* q5 = F800 */
+    "    esp.vmul.u16 q2, q2, q6\n"
+    "    esp.vmul.u16 q3, q3, q7\n"
+    "    esp.vadd.u16 q0, q0, q1\n"
+    "    esp.vadd.u16 q0, q0, q4\n"
+    "    esp.vadd.u16.ld.incp q4, a3, q2, q2, q3\n"   /* q4 = tg */
+    "    esp.andq q0, q0, q5\n"
+    "    esp.vldbc.16.ip q1, a4, 2\n"
+    "    esp.vadd.u16.ld.incp q5, a3, q2, q2, q4\n"   /* q5 = 07E0 */
+    "    esp.vldbc.16.ip q3, a5, -4\n"
+    "    esp.vmul.u16.ld.incp q4, a3, q1, q1, q6\n"   /* q4 = tb */
+    "    esp.andq q2, q2, q5\n"
+    "    esp.vmul.u16 q3, q3, q7\n"
+    "    esp.vadd.u16.ld.incp q5, a3, q1, q1, q4\n"   /* q5 = 1 */
+    "    esp.orq q0, q0, q2\n"
+    "    esp.vadd.u16 q1, q1, q3\n"
+    "    esp.vmul.u16 q1, q1, q5\n"
+    "    mv a4, a5\n"
+    "    addi a3, a3, -96\n"
+    "    esp.orq q0, q0, q1\n"
+    "1:  esp.vst.128.ip q0, a0, 16\n"
+    "    ret\n"
+    ".align 4\n"
+    /* a0 dst, a1 blocks, a2 svg_mix_flat_t */
+    "svg_p4_mix_flat:\n"
+    "    li a4, 7\n"
+    "    esp.movx.w.sar a4\n"
+    "    esp.vld.128.ip q6, a2, 16\n"
+    "    esp.vld.128.ip q7, a2, 16\n"
+    "    esp.lp.setup 0, a1, 1f\n"
+    "    esp.vld.128.ip q0, a0, 0\n"
+    "    esp.vld.128.ip q1, a2, 16\n"                 /* q1 = F800 */
+    "    esp.vld.128.ip q4, a2, 16\n"                 /* q4 = 赤 */
+    "    esp.andq q2, q0, q1\n"
+    "    esp.vmul.u16 q2, q2, q6\n"
+    "    esp.vld.128.ip q5, a2, 16\n"                 /* q5 = 緑 */
+    "    esp.vadd.u16.ld.incp q3, a2, q2, q2, q4\n"   /* q3 = 07E0 */
+    "    esp.andq q2, q2, q1\n"
+    "    esp.andq q4, q0, q3\n"
+    "    esp.vmul.u16.ld.incp q1, a2, q4, q4, q6\n"   /* q1 = 001F */
+    "    nop\n"
+    "    esp.vadd.u16.ld.incp q5, a2, q4, q4, q5\n"   /* q5 = 青 */
+    "    esp.andq q0, q0, q1\n"
+    "    esp.vmul.u16.ld.incp q1, a2, q0, q0, q7\n"   /* q1 = 1 */
+    "    esp.andq q4, q4, q3\n"
+    "    esp.vadd.u16 q0, q0, q5\n"
+    "    esp.vmul.u16 q0, q0, q1\n"
+    "    esp.orq q2, q2, q4\n"
+    "    addi a2, a2, -112\n"
+    "    esp.orq q2, q2, q0\n"
+    "1:  esp.vst.128.ip q2, a0, 16\n"
+    "    ret\n"
+    ".align 4\n"
+    /* a0 dst, a1 blocks, a2 &color */
+    "svg_p4_fill:\n"
+    "    esp.vldbc.16.ip q0, a2, 0\n"
+    "    esp.lp.setup 0, a1, 1f\n"
+    "    nop\n"
+    "1:  esp.vst.128.ip q0, a0, 16\n"
+    "    ret\n"
+    ".previous\n"
+);
+
+extern void svg_p4_mix_line(uint16_t *dst, size_t blocks, const uint16_t *const *ends, const void *row);
+extern void svg_p4_mix_line_opaque(uint16_t *dst, size_t blocks, const uint16_t *const *ends, const void *row);
+extern void svg_p4_mix_flat(uint16_t *dst, size_t blocks, const void *f);
+extern void svg_p4_fill(uint16_t *dst, size_t blocks, const uint16_t *color);
+#endif
+
+void svg_pie_mix_line(uint16_t *dst, size_t blocks, const uint16_t *const *ends, uint32_t y, bool opaque) {
+    if (blocks == 0u) return;
+#if defined(SVG_PIE_P4)
+    if (((uintptr_t)dst & 15u) == 0u) {
+        (opaque ? svg_p4_mix_line_opaque : svg_p4_mix_line)(dst, blocks, ends, &k_mix_rows[y & 7u]);
+        return;
+    }
+#endif
+    svg_pie_mix_line_c(dst, blocks, ends, y, opaque);
+}
+
+void svg_pie_mix_flat(uint16_t *row, int32_t x0, int32_t x1, const svg_mix_flat_t *f) {
+    for (; x0 < x1 && (x0 & 7) != 0; ++x0) {
+        const int32_t i = x0 & 7;
+        row[x0] = mix_565(row[x0], f->v[0][i], f->v[3][i], f->v[4][i], f->v[7][i]);
+    }
+    const size_t blocks = (x1 > x0) ? (size_t)(x1 - x0) >> 3 : 0u;
+    if (blocks > 0u) {
+#if defined(SVG_PIE_P4)
+        if (((uintptr_t)(row + x0) & 15u) == 0u) svg_p4_mix_flat(row + x0, blocks, f);
+        else
+#endif
+            svg_pie_mix_flat_c(row + x0, blocks, f);
+        x0 += (int32_t)(blocks << 3);
+    }
+    for (; x0 < x1; ++x0) {
+        const int32_t i = x0 & 7;
+        row[x0] = mix_565(row[x0], f->v[0][i], f->v[3][i], f->v[4][i], f->v[7][i]);
+    }
+}
+
 void svg_pie_fill_u16(uint16_t *dst, size_t count, uint16_t val) {
     if (!dst || count == 0u) return;
 
@@ -561,6 +827,15 @@ void svg_pie_fill_u16(uint16_t *dst, size_t count, uint16_t val) {
     if (blocks > 0u) {
         pie_fill_u16_blocks(dst, blocks, val);
         dst += blocks << 3;
+        count &= 7u;
+    }
+#endif
+
+#if defined(SVG_PIE_P4)
+    if (count >= 24u) {
+        for (; ((uintptr_t)dst & 15u) != 0u; --count) *dst++ = val;
+        svg_p4_fill(dst, count >> 3, &val);
+        dst += count & ~(size_t)7u;
         count &= 7u;
     }
 #endif
