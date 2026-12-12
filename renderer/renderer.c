@@ -140,8 +140,11 @@ typedef struct {
     bool    in_dash;
 } path_dash_t;
 
+struct screen_grad;
+
 typedef struct {
     svg_renderer_ctx_t *ctx;
+    const struct screen_grad *stroke_sg; /* 線のグラデーション (NULL = 単色) */
     path_dash_t dash;
     size_t edge_count;
     size_t seg_count;
@@ -156,6 +159,7 @@ typedef struct {
 
 static void pb_reset(path_builder_t *pb, svg_renderer_ctx_t *ctx) {
     pb->ctx = ctx;
+    pb->stroke_sg = NULL;
     pb->edge_count = 0;
     pb->seg_count = 0;
     pb->min_x = 1e9f;
@@ -427,7 +431,7 @@ typedef struct {
     uint32_t stop_rgba[IR_MAX_GRAD_STOPS];
 } fill_grad_t;
 
-typedef struct {
+typedef struct screen_grad {
     bool            is_radial;
     uint8_t         spread;
     bool            degenerate;
@@ -443,6 +447,7 @@ typedef struct {
     float           inv_neg_c;
     const uint32_t *lut;
     const uint16_t *lut565;
+    const uint32_t *lut_frac; /* NULL = ディザなし */
 } screen_grad_t;
 
 static void build_screen_grad(
@@ -549,7 +554,14 @@ static void build_screen_grad(
                                    (((rgba >> 8)  & 0xFFu) >> 3));
         ctx->grad_lut565[i] = swap ? (uint16_t)((c565 >> 8) | (c565 << 8)) : c565;
         if ((rgba & 0xFFu) != 255u) all_opaque = false;
+        if (ctx->dither) {
+            uint32_t r = ((rgba >> 24) * 31u * 32u + 127u) / 255u;
+            uint32_t g = (((rgba >> 16) & 0xFFu) * 63u * 32u + 127u) / 255u;
+            uint32_t b = (((rgba >> 8) & 0xFFu) * 31u * 32u + 127u) / 255u;
+            ctx->grad_lut_frac[i] = (r << 22) | (g << 11) | b;
+        }
     }
+    out->lut_frac = ctx->dither ? ctx->grad_lut_frac : NULL;
     out->all_opaque = all_opaque;
     out->lut = ctx->grad_lut;
     out->lut565 = ctx->grad_lut565;
@@ -624,6 +636,85 @@ static inline void write_grad_idx_pixel(
     }
 }
 
+static const uint8_t k_bayer8[8][8] = {
+    {  0, 32,  8, 40,  2, 34, 10, 42 }, { 48, 16, 56, 24, 50, 18, 58, 26 },
+    { 12, 44,  4, 36, 14, 46,  6, 38 }, { 60, 28, 52, 20, 62, 30, 54, 22 },
+    {  3, 35, 11, 43,  1, 33,  9, 41 }, { 51, 19, 59, 27, 49, 17, 57, 25 },
+    { 15, 47,  7, 39, 13, 45,  5, 37 }, { 63, 31, 55, 23, 61, 29, 53, 21 }
+};
+
+/* x から n 画素 (n <= 8) の LUT 番号。8 画素の両端だけ厳密に解き、間は直線でつなぐ */
+static void grad_span_indices(const screen_grad_t *sg, int32_t x, int32_t n, int32_t y, uint8_t *out) {
+    float px = (float)x + 0.5f - sg->x0;
+    float py = (float)y + 0.5f - sg->y0;
+    if (sg->degenerate) {
+        memset(out, 255, (size_t)n);
+        return;
+    }
+    float t0, t1;
+    if (!sg->is_radial) {
+        t0 = px * sg->dx_norm + py * sg->dy_norm;
+        t1 = t0 + (float)(n - 1) * sg->dx_norm;
+    } else {
+        float u = sg->im00 * px + sg->im01 * py;
+        float v = sg->im10 * px + sg->im11 * py;
+        float ue = u + sg->im00 * (float)(n - 1);
+        float ve = v + sg->im10 * (float)(n - 1);
+        t0 = eval_radial_t(sg, u, v);
+        t1 = eval_radial_t(sg, ue, ve);
+        bool flat = (sg->spread == IR_GRAD_SPREAD_PAD && t0 >= 1.0f && t1 >= 1.0f) ||
+                    (t0 > 0.15f && t1 > 0.15f && fabsf(t1 - t0) < 0.25f &&
+                     (sg->spread == IR_GRAD_SPREAD_PAD || floorf(t0) == floorf(t1)));
+        if (!flat) {
+            for (int32_t i = 0; i < n; ++i, u += sg->im00, v += sg->im10) {
+                out[i] = (uint8_t)(apply_grad_spread(eval_radial_t(sg, u, v), sg->spread) * 255.0f + 0.5f);
+            }
+            return;
+        }
+    }
+    int64_t t_q = (int64_t)llroundf(t0 * 16777216.0f);
+    int64_t dt_q = (n > 1) ? (int64_t)llroundf((t1 - t0) / (float)(n - 1) * 16777216.0f) : 0;
+    for (int32_t i = 0; i < n; ++i, t_q += dt_q) out[i] = (uint8_t)grad_lut_idx_q24(t_q, sg->spread);
+}
+
+/* ディザつきの 1 行。8 の倍数の x で区切るので、帯・部分描画でも同じ番号になる */
+static void fill_grad_span_dither(
+    uint16_t *row, int32_t x0, int32_t x1, int32_t y, uint8_t cov8,
+    const screen_grad_t *sg, bool swap, const uint8_t *cm, const uint8_t *mm
+) {
+    const uint8_t *thr = k_bayer8[y & 7];
+    for (int32_t bx = x0 & ~7; bx <= x1; bx += 8) {
+        uint8_t idx[8];
+        grad_span_indices(sg, bx, 8, y, idx);
+        int32_t s = (bx < x0) ? x0 - bx : 0;
+        int32_t e = (bx + 7 > x1) ? x1 - bx : 7;
+        for (int32_t i = s; i <= e; ++i) {
+            int32_t x = bx + i;
+            if (cm && !cm[x]) continue;
+            uint32_t rgba = sg->lut[idx[i]];
+            uint32_t sa = rgba & 0xFFu;
+            if (cov8 != 255u) sa = div255_exact(sa * (uint32_t)cov8 + 127u);
+            if (mm) sa = div255_exact(sa * (uint32_t)mm[x] + 127u);
+            if (sa == 0u) continue;
+            uint16_t c;
+            if (sa == 255u) {
+                uint32_t w = sg->lut_frac[idx[i]] + (uint32_t)(thr[i] >> 1) * 0x00400801u;
+                c = (uint16_t)(((w >> 16) & 0xF800u) | ((w >> 11) & 0x07E0u) | ((w >> 5) & 0x001Fu));
+            } else {
+                /* 端数を残したまま混ぜ、最後に 1 度だけしきい値で丸める (sa が 0 に近ければ下地のまま) */
+                uint32_t d = swap ? bswap16(row[x]) : row[x];
+                uint32_t k = (255u - sa) * 255u;
+                uint32_t t = ((uint32_t)thr[i] * 2u + 1u) * 508u;
+                uint32_t r = ((rgba >> 24) * sa * 31u + (d >> 11) * k + t) / 65025u;
+                uint32_t g = (((rgba >> 16) & 0xFFu) * sa * 63u + ((d >> 5) & 63u) * k + t) / 65025u;
+                uint32_t b = (((rgba >> 8) & 0xFFu) * sa * 31u + (d & 31u) * k + t) / 65025u;
+                c = (uint16_t)((r << 11) | (g << 5) | b);
+            }
+            row[x] = swap ? bswap16(c) : c;
+        }
+    }
+}
+
 static void fill_grad_span(
     uint16_t *row,
     int32_t x0,
@@ -636,6 +727,10 @@ static void fill_grad_span(
     const uint8_t *mm
 ) {
     if (x0 > x1 || cov8 == 0u) return;
+    if (sg->lut_frac) {
+        fill_grad_span_dither(row, x0, x1, y, cov8, sg, swap, cm, mm);
+        return;
+    }
     if (!sg->is_radial) {
         /* Issue #55: 垂直 linearGradient (dx_norm == 0) は 1行 = 1定数色 */
         if (sg->is_vertical || sg->degenerate) {
@@ -1230,7 +1325,7 @@ static void stroke_poly_flush_if_needed(
     size_t needed_edges
 ) {
     if (pb->edge_count + needed_edges <= SVG_RENDER_MAX_EDGES) return;
-    rasterize_fill(pb, rt, stroke_rgba, IR_FILL_NONZERO, NULL);
+    rasterize_fill(pb, rt, stroke_rgba, IR_FILL_NONZERO, pb->stroke_sg);
     pb->edge_count = 0;
     pb->min_x = 1e9f; pb->max_x = -1e9f;
     pb->min_y = 1e9f; pb->max_y = -1e9f;
@@ -1447,7 +1542,7 @@ static void rasterize_stroke_poly(
     }
 
     if (pb->edge_count > 0) {
-        rasterize_fill(pb, rt, stroke_rgba, IR_FILL_NONZERO, NULL);
+        rasterize_fill(pb, rt, stroke_rgba, IR_FILL_NONZERO, pb->stroke_sg);
     }
 }
 
@@ -1462,7 +1557,8 @@ static void rasterize_stroke(
 ) {
     svg_renderer_ctx_t *ctx = pb->ctx;
     if ((stroke_rgba & 0xFFu) == 0u || stroke_width_px <= 0.0f || pb->seg_count == 0) return;
-    if (linecap != IR_LINECAP_ROUND || linejoin != IR_LINEJOIN_ROUND || rt->has_path_clip || rt->mask_buf != NULL) {
+    if (linecap != IR_LINECAP_ROUND || linejoin != IR_LINEJOIN_ROUND || rt->has_path_clip || rt->mask_buf != NULL ||
+        pb->stroke_sg != NULL) {
         rasterize_stroke_poly(pb, rt, stroke_rgba, stroke_width_px, linecap, linejoin, miter_limit);
         return;
     }
@@ -1586,6 +1682,14 @@ void svg_renderer_set_antialias(svg_renderer_ctx_t *ctx, bool enable) {
         ctx->antialias = enable;
         ctx->scene_gen++;
         ctx->band_cache_valid = false;
+    }
+}
+
+void svg_renderer_set_dither(svg_renderer_ctx_t *ctx, bool enable) {
+    if (!ctx) return;
+    if (ctx->dither != enable) {
+        ctx->dither = enable;
+        ctx->has_last_frame = false; /* 次の差分描画は全面を描き直す */
     }
 }
 
@@ -2307,8 +2411,9 @@ static bool render_ir_rect_core(
     viewport_xform_t vp = { 1.0f, 0.0f, 0.0f };
     if (init_vp) vp = *init_vp;
     uint32_t fill_rgba = 0xFFFFFFFFu;
-    fill_grad_t fill_grad;
+    fill_grad_t fill_grad, stroke_grad;
     memset(&fill_grad, 0, sizeof(fill_grad));
+    stroke_grad.active = false;
     uint8_t  fill_rule = IR_FILL_NONZERO;
     bool     fill_explicit = false;
     bool     stroke_explicit = false;
@@ -2627,37 +2732,41 @@ static bool render_ir_rect_core(
                 break;
             }
             case IR_OP_SET_FILL_GRAD:
-            case IR_OP_SET_FILL_RADIAL_GRAD: {
+            case IR_OP_SET_FILL_RADIAL_GRAD:
+            case IR_OP_SET_STROKE_GRAD:
+            case IR_OP_SET_STROKE_RADIAL_GRAD: {
+                const bool for_stroke = (op == IR_OP_SET_STROKE_GRAD || op == IR_OP_SET_STROKE_RADIAL_GRAD);
+                fill_grad_t *pg = for_stroke ? &stroke_grad : &fill_grad;
                 if (geom_active) geom_clean = false;
-                bool is_rad = (op == IR_OP_SET_FILL_RADIAL_GRAD);
+                bool is_rad = (op == IR_OP_SET_FILL_RADIAL_GRAD || op == IR_OP_SET_STROKE_RADIAL_GRAD);
                 size_t hdr_bytes = is_rad ? 34u : 18u;
                 if (pos + hdr_bytes > ir_len) return false;
                 uint8_t flags = ir_buf[pos++];
-                fill_rule = flags & 1u;
-                fill_grad.spread = (flags >> 1) & 3u;
-                fill_grad.is_radial = is_rad;
+                if (!for_stroke) fill_rule = flags & 1u;
+                pg->spread = (flags >> 1) & 3u;
+                pg->is_radial = is_rad;
                 q16_16_t qg[8];
                 memcpy(qg, ir_buf + pos, is_rad ? 32u : 16u);
                 pos += is_rad ? 32u : 16u;
                 uint8_t scnt = ir_buf[pos++];
                 if (scnt < 2u || scnt > IR_MAX_GRAD_STOPS || pos + (size_t)scnt * 8u > ir_len) return false;
-                fill_grad.x0 = qg[0]; fill_grad.y0 = qg[1];
-                fill_grad.x1 = qg[2]; fill_grad.y1 = qg[3];
+                pg->x0 = qg[0]; pg->y0 = qg[1];
+                pg->x1 = qg[2]; pg->y1 = qg[3];
                 if (is_rad) {
-                    fill_grad.ax = qg[4]; fill_grad.ay = qg[5];
-                    fill_grad.bx = qg[6]; fill_grad.by = qg[7];
+                    pg->ax = qg[4]; pg->ay = qg[5];
+                    pg->bx = qg[6]; pg->by = qg[7];
                 }
-                fill_grad.stop_count = scnt;
+                pg->stop_count = scnt;
                 for (uint8_t si = 0; si < scnt; ++si) {
                     q16_16_t qoff;
                     uint32_t srgba;
                     memcpy(&qoff, ir_buf + pos, 4u); pos += 4u;
                     memcpy(&srgba, ir_buf + pos, 4u); pos += 4u;
-                    fill_grad.stop_off[si] = Q16_16_TO_FLOAT(qoff);
-                    fill_grad.stop_rgba[si] = srgba;
+                    pg->stop_off[si] = Q16_16_TO_FLOAT(qoff);
+                    pg->stop_rgba[si] = srgba;
                 }
-                fill_grad.active = true;
-                fill_rgba = 0xFFFFFFFFu;
+                pg->active = true;
+                if (!for_stroke) fill_rgba = 0xFFFFFFFFu;
                 break;
             }
             case IR_OP_SET_STROKE: {
@@ -2669,6 +2778,7 @@ static bool render_ir_rect_core(
                 memcpy(&qw, ir_buf + pos, sizeof(q16_16_t));
                 pos += sizeof(q16_16_t);
                 stroke_width = Q16_16_TO_FLOAT(qw);
+                stroke_grad.active = false;
                 break;
             }
             case IR_OP_SET_STROKE_STYLE: {
@@ -2788,6 +2898,7 @@ static bool render_ir_rect_core(
                 uint32_t eff_stroke = stroke_rgba;
                 float    eff_sw = stroke_width;
                 bool     use_grad = fill_grad.active;
+                bool     use_stroke_grad = stroke_grad.active;
 
                 uint32_t eff_op = 255u;
                 bool     eff_vis = true;
@@ -2810,6 +2921,7 @@ static bool render_ir_rect_core(
                     if (ov->mask & IR_STYLE_MASK_STROKE) {
                         if (!(ov->mask & IR_STYLE_MASK_STROKE_INHERIT) || !stroke_explicit) {
                             eff_stroke = ov->stroke_rgba;
+                            use_stroke_grad = false;
                         }
                     }
                     if (ov->mask & IR_STYLE_MASK_STROKE_WIDTH) {
@@ -2829,8 +2941,8 @@ static bool render_ir_rect_core(
                     eff_stroke = (eff_stroke & 0xFFFFFF00u) | sa;
                 }
 
+                screen_grad_t sg;
                 if (use_grad) {
-                    screen_grad_t sg;
                     build_screen_grad(ctx, &fill_grad, active_xform, &vp, (uint8_t)eff_op, rt.swap, &sg);
                     rasterize_fill(&pb, &rt, eff_fill, fill_rule, &sg);
                 } else {
@@ -2838,6 +2950,11 @@ static bool render_ir_rect_core(
                 }
                 float eff_xform_scale = matrix_avg_scale(active_xform);
                 if ((eff_stroke & 0xFFu) != 0u && eff_sw > 0.0f) {
+                    if (use_stroke_grad) {
+                        build_screen_grad(ctx, &stroke_grad, active_xform, &vp, (uint8_t)eff_op, rt.swap, &sg);
+                        pb.stroke_sg = &sg;
+                        eff_stroke |= 0xFFu; /* 濃さはグラデーションの側にある */
+                    }
                     rasterize_stroke(&pb, &rt, eff_stroke, eff_sw * eff_xform_scale * vp.scale, stroke_cap, stroke_join, stroke_miter_limit);
                 }
 
@@ -3146,8 +3263,10 @@ static uint8_t collect_ir_node_ids(const uint8_t *ir, size_t len, uint16_t *out_
             }
             case IR_OP_SET_FILL: pos += 5u; break;
             case IR_OP_SET_FILL_GRAD:
-            case IR_OP_SET_FILL_RADIAL_GRAD: {
-                size_t hdr = (op == IR_OP_SET_FILL_RADIAL_GRAD) ? 34u : 18u;
+            case IR_OP_SET_FILL_RADIAL_GRAD:
+            case IR_OP_SET_STROKE_GRAD:
+            case IR_OP_SET_STROKE_RADIAL_GRAD: {
+                size_t hdr = (op == IR_OP_SET_FILL_RADIAL_GRAD || op == IR_OP_SET_STROKE_RADIAL_GRAD) ? 34u : 18u;
                 if (pos + hdr > len) return cnt;
                 uint8_t scnt = ir[pos + hdr - 1u];
                 pos += hdr + (size_t)scnt * 8u;
@@ -3309,13 +3428,15 @@ static bool compute_node_bboxes(
                 break;
             }
             case IR_OP_SET_FILL_GRAD:
-            case IR_OP_SET_FILL_RADIAL_GRAD: {
-                size_t hdr = (op == IR_OP_SET_FILL_RADIAL_GRAD) ? 34u : 18u;
+            case IR_OP_SET_FILL_RADIAL_GRAD:
+            case IR_OP_SET_STROKE_GRAD:
+            case IR_OP_SET_STROKE_RADIAL_GRAD: {
+                size_t hdr = (op == IR_OP_SET_FILL_RADIAL_GRAD || op == IR_OP_SET_STROKE_RADIAL_GRAD) ? 34u : 18u;
                 if (pos + hdr > ir_len) return false;
                 uint8_t scnt = ir_buf[pos + hdr - 1u];
                 if (scnt < 2u || scnt > IR_MAX_GRAD_STOPS || pos + hdr + (size_t)scnt * 8u > ir_len) return false;
                 pos += hdr + (size_t)scnt * 8u;
-                fill_rgba = 0xFFFFFFFFu;
+                if (op == IR_OP_SET_FILL_GRAD || op == IR_OP_SET_FILL_RADIAL_GRAD) fill_rgba = 0xFFFFFFFFu;
                 break;
             }
             case IR_OP_SET_STROKE: {

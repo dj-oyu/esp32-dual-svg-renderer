@@ -95,6 +95,8 @@ typedef struct {
     bool     arc_fixed_segs;
     float    vb_x; /* viewBox の原点 (transform-origin の % と語の基準) */
     float    vb_y;
+    size_t   stroke_grad_off; /* 直前の塗り設定で書いた IR_OP_SET_STROKE_*GRAD の位置 (0 = なし) */
+    float    text_box[4];     /* 今の文字のまとまりの範囲 (x, y, 幅, 高さ)。文字のグラデーションの基準 */
 } svg_interpreter_ctx_t;
 
 void svg_interpreter_init(svg_interpreter_ctx_t *ctx, uint8_t *out_buf, size_t out_cap);

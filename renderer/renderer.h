@@ -156,6 +156,8 @@ typedef struct {
     /* Issue #21/#55: 256-entry RGBA8888 & pre-packed RGB565 LUT (未使用時 0 オーバーヘッド) */
     uint32_t          grad_lut[256];
     uint16_t          grad_lut565[256];
+    bool              dither;            /* グラデーションを RGB565 に詰めるときにディザを掛ける */
+    uint32_t          grad_lut_frac[256]; /* ディザ用: r 5.5 | g 6.5 | b 5.5 bit の端数つきの色 */
 
     /* 任意図形マスク (<mask>) 用ゼロヒープ・ストリップバッファ (未使用時 0 オーバーヘッド) */
     uint16_t          mask_scratch_fb[SVG_RENDER_MASK_STRIP_H * SVG_RENDER_MAX_WIDTH];
@@ -170,6 +172,12 @@ void svg_renderer_init(svg_renderer_ctx_t *ctx, uint16_t *fb, uint16_t width, ui
  * clear_color 自体は常にネイティブ RGB565（例: 赤 0xF800）で渡す。
  */
 void svg_renderer_set_byte_swap(svg_renderer_ctx_t *ctx, bool swap_bytes);
+
+/**
+ * グラデーションの縞を目立たなくするディザ (8x8 の配列ディザ) の ON/OFF。既定は OFF。
+ * 模様は画面の座標で決まるので、帯描画・部分描画でもつながる。単色の塗りには掛からない。
+ */
+void svg_renderer_set_dither(svg_renderer_ctx_t *ctx, bool enable);
 
 /**
  * Issue #5: アンチエイリアスの有効/無効を切り替える（初期値 false）。
