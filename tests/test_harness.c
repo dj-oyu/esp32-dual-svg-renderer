@@ -3688,7 +3688,138 @@ static void test_stroke_text_gradient_and_dither(void) {
     printf("[PASS] 35. Stroke & text gradients, dithered gradients (Issue #65) verified.\n");
 }
 
+/* 差分描画の範囲を分けて返す入口 (Issue #33, #36)。
+ * 乱数で動く 24 個の部品を、2 つの作業場所・分けた範囲・逆の順で描き、全部描いた絵と画素まで比べる */
+static svg_rect_t lerp_rect_rows(svg_rect_t r, uint16_t from, uint16_t rows) {
+    r.y = (uint16_t)(r.y + from);
+    r.h = (uint16_t)((from + rows > r.h) ? r.h - from : rows);
+    return r;
+}
+
+static void test_changes_by_rects(void) {
+    enum { W = 320, H = 240, PARTS = 24 };
+    static svg_renderer_ctx_t inc, ref;
+    static svg_render_scratch_t other;
+    static uint8_t ir[16384], slots[4][16384], pkt[16500];
+    static uint16_t fb_inc[W * H], fb_ref[W * H];
+    static uint8_t painted[W * H];
+    static char svg[16384];
+    uint32_t rng = 0x2036u;
+    size_t n = (size_t)snprintf(svg, sizeof(svg),
+        "<svg viewBox='0 0 320 240'><defs><linearGradient id='g'><stop offset='0' stop-color='#f80'/>"
+        "<stop offset='1' stop-color='#08f' stop-opacity='.4'/></linearGradient>"
+        "<clipPath id='c'><circle cx='160' cy='120' r='100'/></clipPath>"
+        "<mask id='m'><rect width='320' height='240' fill='url(#g)'/></mask></defs>"
+        "<rect width='320' height='240' fill='#123'/><path d='M0 200 C80 150 240 250 320 180' stroke='#fff' fill='none'/>"
+        "<circle cx='60' cy='60' r='50' fill='url(#g)'/>");
+    for (int i = 0; i < PARTS; ++i) {
+        static const char *const SHAPE[4] = {
+            "<circle r='7' fill='url(#g)'/>", "<path d='M-9 0C-4 -9 4 9 9 0' stroke='#9f9' stroke-width='3' fill='none' stroke-dasharray='5 2'/>",
+            "<rect x='-6' y='-4' width='12' height='8' fill='#f48' opacity='.6'/>", "<path d='M0 -9L8 7H-8Z' fill='#ff8' stroke='#000'/>"
+        };
+        const char *wrap = (i % 8 == 5) ? " clip-path='url(#c)'" : (i == 11) ? " mask='url(#m)'" : "";
+        n += (size_t)snprintf(svg + n, sizeof(svg) - n, "<g%s><g id='p%d' transform='translate(%d %d)'>%s</g></g>",
+                              wrap, i, 20 + (i * 53) % 280, 20 + (i * 37) % 200, SHAPE[i % 4]);
+    }
+    snprintf(svg + n, sizeof(svg) - n, "</svg>");
+    svg_interpreter_ctx_t interp;
+    svg_interpreter_init(&interp, ir, sizeof(ir));
+    assert(svg_interpreter_compile_svg(&interp, svg, strlen(svg)));
+    uint16_t id[PARTS];
+    for (int i = 0; i < PARTS; ++i) {
+        char name[8];
+        snprintf(name, sizeof(name), "p%d", i);
+        id[i] = svg_interpreter_find_node_id(&interp, name);
+        assert(id[i] > 0);
+    }
+    for (int aa = 0; aa < 2; ++aa) {
+        svg_renderer_init(&inc, fb_inc, W, H);
+        svg_renderer_init(&ref, fb_ref, W, H);
+        svg_renderer_attach_ir_buffers(&inc, slots[0], slots[1], sizeof(slots[0]));
+        svg_renderer_attach_ir_buffers(&ref, slots[2], slots[3], sizeof(slots[0]));
+        svg_renderer_set_antialias(&inc, aa != 0);
+        svg_renderer_set_antialias(&ref, aa != 0);
+        svg_renderer_set_dither(&inc, aa != 0);
+        svg_renderer_set_dither(&ref, aa != 0);
+        size_t len = ir_packet_pack(pkt, sizeof(pkt), IR_PKT_SCENE_FULL, 1, ir, interp.out_len);
+        assert(len && svg_renderer_apply_packet(&inc, pkt, len) && svg_renderer_apply_packet(&ref, pkt, len));
+        len = ir_packet_pack(pkt, sizeof(pkt), IR_PKT_FRAME_COMMIT, 2, NULL, 0);
+        assert(len && svg_renderer_apply_packet(&inc, pkt, len) && svg_renderer_apply_packet(&ref, pkt, len));
+        size_t most = 0;
+        for (int step = 0; step < 120; ++step) {
+            const size_t cap = 1u + (size_t)step % 12u;
+            svg_rect_t rects[12];
+            size_t count = 99;
+            g_forbid_heap = true;
+            assert(svg_renderer_render_active(&ref, 0u));
+            assert(svg_renderer_begin_changes(&inc, 0u, rects, cap, &count));
+            assert(count <= cap);
+            if (count > most) most = count;
+            memset(painted, 0, sizeof(painted));
+            for (size_t k = 0; k < count; ++k) {
+                const svg_rect_t r = rects[count - 1u - k];
+                for (int y = r.y; y < r.y + r.h; ++y) for (int x = r.x; x < r.x + r.w; ++x) {
+                    assert(!painted[y * W + x]); /* 重ならない */
+                    painted[y * W + x] = 1;
+                }
+                for (uint16_t y = 0; y < r.h; y = (uint16_t)(y + 37)) {
+                    assert(svg_renderer_render_rect(&inc, (y / 37 + k) % 2u ? &other : NULL, lerp_rect_rows(r, y, 37)));
+                    if (step % 3 == 0) { /* 途中で届いた動きは、このフレームには出ない */
+                        ir_node_xform_payload_t late = { .node_id = id[step % PARTS], .transform = { Q16_16_ONE, 0, 0, Q16_16_ONE, FLOAT_TO_Q16_16(160.0f), FLOAT_TO_Q16_16(120.0f) } };
+                        len = ir_packet_pack(pkt, sizeof(pkt), IR_PKT_NODE_XFORM, 3, (const uint8_t *)&late, sizeof(late));
+                        assert(len && svg_renderer_apply_packet(&inc, pkt, len) && svg_renderer_apply_packet(&ref, pkt, len));
+                    }
+                }
+            }
+            g_forbid_heap = false;
+            if (memcmp(fb_inc, fb_ref, sizeof(fb_inc)) != 0) {
+                size_t at = 0;
+                while (fb_inc[at] == fb_ref[at]) at++;
+                printf("[FAIL] 36. aa %d step %d cap %u at %u,%u\n", aa, step, (unsigned)cap, (unsigned)(at % W), (unsigned)(at / W));
+                fflush(stdout);
+                assert(false);
+            }
+            if (step % 10 == 9) { /* 別の画面が上書きした */
+                memset(fb_inc, 0x55, sizeof(fb_inc));
+                svg_renderer_invalidate(&inc);
+            }
+            const int moves = (int)(rng >> 28) % 7;
+            for (int m = 0; m < moves; ++m) {
+                rng = rng * 1664525u + 1013904223u;
+                const float a = (float)(rng >> 24) * 0.0245f;
+                ir_node_xform_payload_t xf = { .node_id = id[(rng >> 8) % PARTS],
+                    .transform = { FLOAT_TO_Q16_16(cosf(a)), FLOAT_TO_Q16_16(sinf(a)), FLOAT_TO_Q16_16(-sinf(a)), FLOAT_TO_Q16_16(cosf(a)),
+                                   FLOAT_TO_Q16_16((float)((rng >> 3) % 360u) - 20.0f), FLOAT_TO_Q16_16((float)((rng >> 13) % 280u) - 20.0f) } };
+                len = ir_packet_pack(pkt, sizeof(pkt), IR_PKT_NODE_XFORM, 4, (const uint8_t *)&xf, sizeof(xf));
+                assert(len && svg_renderer_apply_packet(&inc, pkt, len) && svg_renderer_apply_packet(&ref, pkt, len));
+            }
+            rng = rng * 1664525u + 1013904223u;
+        }
+        assert(most >= 4);
+    }
+    /* 離れた小さな部品 2 つ: 描き直す広さは、前後の範囲の合計を超えない */
+    svg_rect_t rects[8];
+    size_t count;
+    assert(svg_renderer_begin_changes(&inc, 0u, rects, 8, &count));
+    for (size_t k = 0; k < count; ++k) assert(svg_renderer_render_rect(&inc, NULL, rects[k]));
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int m = 0; m < 2; ++m) {
+            ir_node_xform_payload_t xf = { .node_id = id[m * 4], .transform = { Q16_16_ONE, 0, 0, Q16_16_ONE,
+                FLOAT_TO_Q16_16((float)(m ? 290 : 20 + pass * 4)), FLOAT_TO_Q16_16((float)(m ? 210 + pass * 4 : 20)) } };
+            size_t len = ir_packet_pack(pkt, sizeof(pkt), IR_PKT_NODE_XFORM, 5, (const uint8_t *)&xf, sizeof(xf));
+            assert(len && svg_renderer_apply_packet(&inc, pkt, len));
+        }
+        assert(svg_renderer_begin_changes(&inc, 0u, rects, 8, &count));
+        for (size_t k = 0; k < count; ++k) assert(svg_renderer_render_rect(&inc, NULL, rects[k]));
+    }
+    size_t area = 0;
+    for (size_t k = 0; k < count; ++k) area += (size_t)rects[k].w * rects[k].h;
+    assert(count == 2 && area <= 2u * 24u * 24u);
+    printf("[PASS] 36. Changed regions as disjoint rects, two scratch areas, packets during a frame (Issue #33, #36) verified.\n");
+}
+
 int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
     test_double_buffering();
@@ -3725,6 +3856,7 @@ int main(void) {
     test_dashoffset_pathlength_use_animation();
     test_standard_svg_coverage();
     test_stroke_text_gradient_and_dither();
+    test_changes_by_rects();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }

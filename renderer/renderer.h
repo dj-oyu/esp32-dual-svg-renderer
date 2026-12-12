@@ -30,8 +30,9 @@ typedef struct {
 } svg_render_edge_t;
 
 typedef struct {
-    float  x;
-    int8_t dir;
+    float    x;
+    uint16_t edge; /* edges の番号 */
+    int8_t   dir;
 } svg_render_crossing_t;
 
 #define SVG_SEG_FLAG_SUBPATH_START (1u << 0)
@@ -44,11 +45,10 @@ typedef struct {
 } svg_render_seg_t;
 
 typedef struct {
-    uint32_t start_off;
-    uint32_t end_off;
-    int16_t  y_min;
-    int16_t  y_max;
-} svg_band_path_entry_t;
+    uint32_t start_off;      /* 最初の形の命令 */
+    uint32_t end_off;        /* DRAW_PATH の次 */
+    int16_t  x0, y0, x1, y1; /* 線幅と余白を含む画面の範囲 (半開)。空なら何も描かない */
+} svg_path_box_t;
 
 typedef struct {
     uint16_t x;
@@ -77,6 +77,84 @@ typedef struct {
 /* 任意のロックフック（FreeRTOS mutex 等）。NULL なら単一タスク前提でロックしない。 */
 typedef void (*svg_renderer_lock_fn)(void *arg);
 
+/* 辺を始まりの行で分ける表の行数。図形がこれより高ければ、この行数ずつ処理する */
+#define SVG_RENDER_EDGE_ROWS 256u
+
+/* グラデーションの色の表。作るのに 1 万命令ほどかかるので、同じ色・不透明度なら次の図形や次の帯でも使う */
+#ifndef SVG_RENDER_GRAD_LUTS
+#define SVG_RENDER_GRAD_LUTS 2u
+#endif
+
+typedef struct {
+    uint32_t used;        /* 0 = 空。大きいほど最近使った */
+    uint8_t  stop_count;
+    uint8_t  opacity;
+    bool     swap;
+    bool     dither;
+    bool     all_opaque;
+    float    stop_off[IR_MAX_GRAD_STOPS];
+    uint32_t stop_rgba[IR_MAX_GRAD_STOPS];
+    uint32_t rgba[256];
+    union {
+        uint16_t c565[256];   /* ディザなし */
+        uint32_t mix[256][2]; /* ディザあり: 不透明度を掛けた r 5.8 << 16 | b 5.8、g 6.8 << 16 | 下地の割合 (0..256) */
+    } out;
+} svg_render_grad_lut_t;
+
+/**
+ * 描画の作業場所。2 つのコアで同時に描くときは、コアごとに 1 つ用意して svg_renderer_render_rect に渡す。
+ * 使い始める前に 1 度だけ 0 で埋める。内蔵 RAM に置くと速い。
+ */
+typedef struct {
+    uint16_t width;
+    uint16_t height;
+    bool     swap_rgb565_bytes;
+    bool     antialias;
+    bool     dither;
+    const svg_path_box_t *path_boxes; /* NULL なら読み飛ばさない */
+    size_t                path_box_count;
+
+    /* ゼロヒープ・省スタック用スクラッチ領域 (スタック消費 < 1KB を保証) */
+    svg_render_edge_t     edges[SVG_RENDER_MAX_EDGES];
+    uint16_t              active_edges[SVG_RENDER_MAX_EDGES];
+    uint16_t              edge_next[SVG_RENDER_MAX_EDGES];      /* 同じ行から始まる辺のつながり */
+    uint16_t              edge_row[SVG_RENDER_EDGE_ROWS];       /* その行から始まる最初の辺 */
+    svg_render_crossing_t crossings[SVG_RENDER_MAX_CROSSINGS];
+    svg_render_seg_t      stroke_segs[SVG_RENDER_MAX_SEGMENTS];
+    union {
+        float   area[SVG_RENDER_MAX_WIDTH + 2u];
+        uint8_t cov[SVG_RENDER_MAX_WIDTH];
+    } SVG_PIE_ALIGN16 aa_row;
+    uint8_t SVG_PIE_ALIGN16 aa_alpha[SVG_RENDER_MAX_WIDTH];
+
+    /* Issue #19: clip-path 用のゼロヒープ・クリップスタック (未使用時 0 オーバーヘッド) */
+    svg_render_edge_t clip_edges[SVG_RENDER_MAX_CLIP_EDGES];
+    uint8_t           clip_row[SVG_RENDER_MAX_WIDTH];
+    int32_t           clip_row_y;
+    struct {
+        uint16_t edge_start;
+        uint16_t edge_count;
+        uint8_t  fill_rule;
+        bool     is_rect;
+        uint16_t prev_x0, prev_x1, prev_y0, prev_y1;
+        bool     prev_has_path_clip;
+    } clip_stack[SVG_RENDER_MAX_CLIP_DEPTH];
+    uint8_t           clip_depth;
+    uint16_t          clip_edge_used;
+
+    /* Issue #21/#55: 256-entry RGBA8888 & pre-packed RGB565 LUT (未使用時 0 オーバーヘッド) */
+    /* 半透明の単色: 下地の値ごとに混ぜた結果 (solid_key と同じ色のときだけ使える) */
+    uint32_t              solid_key;
+    uint16_t              solid_r[32], solid_g[64], solid_b[32];
+    svg_render_grad_lut_t grad_luts[SVG_RENDER_GRAD_LUTS];
+    uint32_t              grad_lut_clock;
+
+    /* 任意図形マスク (<mask>) 用ゼロヒープ・ストリップバッファ (未使用時 0 オーバーヘッド) */
+    uint16_t          mask_scratch_fb[SVG_RENDER_MASK_STRIP_H * SVG_RENDER_MAX_WIDTH];
+    uint8_t           mask_stack[SVG_RENDER_MAX_MASK_DEPTH][SVG_RENDER_MASK_STRIP_H * SVG_RENDER_MAX_WIDTH];
+    uint8_t           mask_depth;
+} svg_render_scratch_t;
+
 /**
  * 公理4: 描画ループ中に動的メモリ確保 (malloc/free) を一切行わない。
  * すべての作業領域・フレームバッファ・A/Bダブルバッファは呼び出し側が静的/PSRAM事前確保して渡す。
@@ -86,6 +164,7 @@ typedef struct {
     uint16_t  width;
     uint16_t  height;
     bool      swap_rgb565_bytes; /* true: SPI LCD 向け Big-Endian RGB565 出力 */
+    bool      dither;            /* グラデーションを RGB565 に詰めるときにディザを掛ける */
     bool      antialias;         /* true: 解析的面積被覆 AA (Fill) + 距離フェザリング AA (Stroke) */
 
     /* A/B ダブルバッファ (IR_PKT_SCENE_FULL / IR_PKT_FRAME_COMMIT 用) */
@@ -104,26 +183,15 @@ typedef struct {
     svg_renderer_lock_fn unlock;
     void                *lock_arg;
 
-    /* ゼロヒープ・省スタック用スクラッチ領域 (スタック消費 < 1KB を保証) */
-    svg_render_edge_t     edges[SVG_RENDER_MAX_EDGES];
-    uint16_t              active_edges[SVG_RENDER_MAX_EDGES];
-    svg_render_crossing_t crossings[SVG_RENDER_MAX_CROSSINGS];
-    svg_render_seg_t      stroke_segs[SVG_RENDER_MAX_SEGMENTS];
-    union {
-        float   area[SVG_RENDER_MAX_WIDTH + 2u];
-        uint8_t cov[SVG_RENDER_MAX_WIDTH];
-    } SVG_PIE_ALIGN16 aa_row;
-    uint8_t SVG_PIE_ALIGN16 aa_alpha[SVG_RENDER_MAX_WIDTH];
-
-    /* Issue #12: バンド描画用パス Y 範囲キャッシュ (band_y == 0 で構築、後続帯でスキップ) */
+    /* パスごとの画面の範囲。かからないパスを読み飛ばす (帯描画と差分描画で使う) */
     uint32_t                       scene_gen;
-    bool                           band_cache_valid;
-    const uint8_t                 *band_cache_ir;
-    size_t                         band_cache_len;
-    const svg_render_node_table_t *band_cache_nt;
-    uint32_t                       band_cache_gen;
-    size_t                         band_cache_count;
-    svg_band_path_entry_t          band_paths[SVG_RENDER_MAX_BAND_PATHS];
+    bool                           path_box_valid;
+    const uint8_t                 *path_box_ir;
+    size_t                         path_box_len;
+    const svg_render_node_table_t *path_box_nt;
+    uint32_t                       path_box_gen;
+    size_t                         path_box_count;
+    svg_path_box_t                 path_boxes[SVG_RENDER_MAX_BAND_PATHS];
 
     /* Issue #10: 差分ダーティ矩形描画 (svg_renderer_render_changes) 用状態 */
     uint32_t        slot_scene_id[2];
@@ -137,32 +205,13 @@ typedef struct {
     bool            last_byte_swap;
     svg_node_bbox_t last_node_bbox[IR_MAX_NODES];
     svg_node_bbox_t cur_node_bbox[IR_MAX_NODES];
+    /* begin_changes が取る上書き表の写し。描いている間に届いたパケットは、次のフレームに出る */
+    svg_render_node_table_t frame_nodes;
+    uint8_t         frame_slot;
+    uint16_t        frame_clear_color;
 
-    /* Issue #19: clip-path 用のゼロヒープ・クリップスタック (未使用時 0 オーバーヘッド) */
-    svg_render_edge_t clip_edges[SVG_RENDER_MAX_CLIP_EDGES];
-    uint8_t           clip_row[SVG_RENDER_MAX_WIDTH];
-    int32_t           clip_row_y;
-    struct {
-        uint16_t edge_start;
-        uint16_t edge_count;
-        uint8_t  fill_rule;
-        bool     is_rect;
-        uint16_t prev_x0, prev_x1, prev_y0, prev_y1;
-        bool     prev_has_path_clip;
-    } clip_stack[SVG_RENDER_MAX_CLIP_DEPTH];
-    uint8_t           clip_depth;
-    uint16_t          clip_edge_used;
+    svg_render_scratch_t scratch;
 
-    /* Issue #21/#55: 256-entry RGBA8888 & pre-packed RGB565 LUT (未使用時 0 オーバーヘッド) */
-    uint32_t          grad_lut[256];
-    uint16_t          grad_lut565[256];
-    bool              dither;            /* グラデーションを RGB565 に詰めるときにディザを掛ける */
-    uint32_t          grad_lut_frac[256]; /* ディザ用: r 5.5 | g 6.5 | b 5.5 bit の端数つきの色 */
-
-    /* 任意図形マスク (<mask>) 用ゼロヒープ・ストリップバッファ (未使用時 0 オーバーヘッド) */
-    uint16_t          mask_scratch_fb[SVG_RENDER_MASK_STRIP_H * SVG_RENDER_MAX_WIDTH];
-    uint8_t           mask_stack[SVG_RENDER_MAX_MASK_DEPTH][SVG_RENDER_MASK_STRIP_H * SVG_RENDER_MAX_WIDTH];
-    uint8_t           mask_depth;
 } svg_renderer_ctx_t;
 
 void svg_renderer_init(svg_renderer_ctx_t *ctx, uint16_t *fb, uint16_t width, uint16_t height);
@@ -253,7 +302,7 @@ bool svg_renderer_render_active(svg_renderer_ctx_t *ctx, uint16_t clear_color);
 
 /**
  * Issue #10: 前回描画後に変化したノードの前後バウンディングボックスのみを再描画し、
- * 変更領域を *changed に返す。シーン切替直後は全画面、変化がなければ w = h = 0。
+ * 変更領域 (離れていれば、全部を囲む四角) を *changed に返す。シーン切替直後は全画面、変化がなければ w = h = 0。
  * フレームバッファには前回の描画結果が残っている前提で、毎回 render_active した結果とビット完全一致する。
  */
 bool svg_renderer_render_changes(
@@ -261,6 +310,31 @@ bool svg_renderer_render_changes(
     uint16_t clear_color,
     svg_rect_t *changed
 );
+
+/**
+ * 差分描画を、離れた範囲ごと・複数のコアで描くための入口。svg_renderer_render_changes はこの 2 つを順に呼ぶ。
+ *
+ *   size_t n;
+ *   svg_rect_t r[8];
+ *   if (svg_renderer_begin_changes(&ctx, 0, r, 8, &n))
+ *       for (size_t i = 0; i < n; ++i) svg_renderer_render_rect(&ctx, NULL, r[i]);
+ *
+ * begin_changes は、予約済みの切替を済ませ、描き直す範囲を rects に書く (互いに重ならない。変化がなければ 0 個)。
+ * 返した範囲は、次の begin_changes までに全部描くこと。描けなかったら svg_renderer_invalidate を呼ぶ。
+ * render_rect は範囲をさらに分けて渡してもよく、scratch が別なら、重ならない範囲を同時に描ける
+ * (scratch が NULL なら ctx の中のものを使う)。途中で届いたパケットは、次の begin_changes から効く。
+ */
+bool svg_renderer_begin_changes(
+    svg_renderer_ctx_t *ctx,
+    uint16_t clear_color,
+    svg_rect_t *rects,
+    size_t cap,
+    size_t *count
+);
+bool svg_renderer_render_rect(svg_renderer_ctx_t *ctx, svg_render_scratch_t *scratch, svg_rect_t rect);
+
+/** framebuffer の中身が前の絵でなくなったことを伝える。次の差分描画は全画面を描く。 */
+void svg_renderer_invalidate(svg_renderer_ctx_t *ctx);
 
 /**
  * アクティブスロットの帯（バンド）描画版。
