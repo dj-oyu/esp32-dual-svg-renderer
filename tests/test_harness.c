@@ -3238,6 +3238,234 @@ static void test_issue_55_gradient_fastpath(void) {
     printf("[PASS] 31. Issue #55 (vertical/opaque/radial gradient fast paths, AA & bands) verified.\n");
 }
 
+/* 動く SVG を時刻 t_ms で描いた絵が、その瞬間の値を直接書いた静止 SVG と同じになることを確かめる。
+ * 補間・16 bit への丸め・破線の刻み方の差だけを許すので、大きくずれた画素の数で判定する。 */
+static svg_anim_timeline_t g_mtl;
+
+static void render_moment(const char *svg, float t_ms, uint16_t *fb, uint16_t w, uint16_t h) {
+    static uint8_t ir[IR_MAX_BUFFER_BYTES];
+    uint8_t scratch[128];
+    svg_interpreter_ctx_t ic;
+    svg_interpreter_init(&ic, ir, sizeof(ir));
+    svg_interpreter_set_anim_timeline(&ic, &g_mtl);
+    g_forbid_heap = true;
+    assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+    svg_renderer_init(&g_rend, fb, w, h);
+    svg_renderer_set_antialias(&g_rend, true);
+    load_scene_into_renderer(&g_rend, g_slot_a, g_slot_b, sizeof(g_slot_a), ir, ic.out_len);
+    assert(svg_anim_step(&g_mtl, t_ms, true, true, scratch, sizeof(scratch), single_anim_sink, &g_rend) >= 0);
+    assert(svg_renderer_render_active(&g_rend, 0x0000u));
+    g_forbid_heap = false;
+}
+
+static size_t count_far_pixels(const uint16_t *a, const uint16_t *b, size_t n, int tol) {
+    size_t far = 0;
+    for (size_t i = 0; i < n; ++i) {
+        uint8_t ar, ag, ab, br, bg, bb;
+        rgb565_to_rgb888(a[i], &ar, &ag, &ab);
+        rgb565_to_rgb888(b[i], &br, &bg, &bb);
+        if (abs(ar - br) > tol || abs(ag - bg) > tol || abs(ab - bb) > tol) far++;
+    }
+    return far;
+}
+
+static size_t count_lit(const uint16_t *a, size_t n) {
+    size_t lit = 0;
+    for (size_t i = 0; i < n; ++i) lit += (a[i] != 0u);
+    return lit;
+}
+
+static void expect_moment(const char *what, const char *moving, float t_ms, const char *still, int tol, size_t max_far) {
+    static uint16_t fb_still[320 * 240];
+    const size_t n = 320u * 240u;
+    render_moment(still, 0.0f, fb_still, 320, 240);
+    render_moment(moving, t_ms, g_fb_320, 320, 240);
+    size_t far = count_far_pixels(g_fb_320, fb_still, n, tol);
+    if (far > max_far || count_lit(fb_still, n) < 40u) {
+        fprintf(stderr, "[FAIL] %s at %.0f ms: %zu pixels differ (lit %zu)\n", what, (double)t_ms, far, count_lit(fb_still, n));
+        assert(0 && "moving SVG does not match the still SVG");
+    }
+}
+
+#define SVG320(body) "<svg viewBox='0 0 320 240'>" body "</svg>"
+
+static void test_path_shape_animation(void) {
+    /* d: 直線と曲線。値 3 つ、keyTimes つき */
+    const char *d_anim = SVG320(
+        "<path d='M20 120 L100 120 C140 120 180 120 220 120 Z' fill='#F80' stroke='#FFF' stroke-width='3'>"
+        "<animate attributeName='d' dur='4s' keyTimes='0;0.25;1' values='"
+        "M20 120 L100 120 C140 120 180 120 220 120 Z;"
+        "M20 40 l80 160 c40 -80 80 -160 120 0 z;"
+        "M60 40 L100 200 C140 220 180 20 300 200 Z'/></path>");
+    expect_moment("d, first key", d_anim, 0.0f, SVG320("<path d='M20 120 L100 120 C140 120 180 120 220 120 Z' fill='#F80' stroke='#FFF' stroke-width='3'/>"), 8, 0);
+    assert(g_mtl.track_count == 1u && g_mtl.dropped_tracks == 0u);
+    expect_moment("d, halfway 1-2", d_anim, 500.0f, SVG320("<path d='M20 80 L100 160 C140 120 180 80 220 160 Z' fill='#F80' stroke='#FFF' stroke-width='3'/>"), 12, 2);
+    expect_moment("d, on key 2", d_anim, 1000.0f, SVG320("<path d='M20 40 L100 200 C140 120 180 40 220 200 Z' fill='#F80' stroke='#FFF' stroke-width='3'/>"), 12, 2);
+    expect_moment("d, halfway 2-3", d_anim, 2500.0f, SVG320("<path d='M40 40 L100 200 C140 170 180 30 260 200 Z' fill='#F80' stroke='#FFF' stroke-width='3'/>"), 12, 2);
+    /* fill='remove': 終わったら元の形へ戻る */
+    expect_moment("d, after the end", d_anim, 5000.0f, SVG320("<path d='M20 120 L100 120 C140 120 180 120 220 120 Z' fill='#F80' stroke='#FFF' stroke-width='3'/>"), 8, 0);
+
+    /* 波形の合成: 1 次の波に 3 次の波を足していく途中 (0.4 倍) は、点どうしの足し算と同じ */
+    {
+        static char a[6000], b[6000];
+        char w1[1200], w13[1200], mid[1200];
+        size_t p1 = 0, p3 = 0, pm = 0;
+        for (int i = 0; i <= 60; ++i) {
+            double t = 6.283185307 * i / 60.0, s1 = 60.0 * sin(t), s3 = 20.0 * sin(3.0 * t);
+            const char *c = i ? "L" : "M";
+            p1 += (size_t)snprintf(w1 + p1, sizeof(w1) - p1, "%s%d %.2f", c, 10 + i * 5, 120.0 - s1);
+            p3 += (size_t)snprintf(w13 + p3, sizeof(w13) - p3, "%s%d %.2f", c, 10 + i * 5, 120.0 - s1 - s3);
+            pm += (size_t)snprintf(mid + pm, sizeof(mid) - pm, "%s%d %.2f", c, 10 + i * 5, 120.0 - s1 - 0.4 * s3);
+        }
+        snprintf(a, sizeof(a), "<svg viewBox='0 0 320 240'><path d='%s' fill='none' stroke='#0F0' stroke-width='4'>"
+                 "<animate attributeName='d' from='%s' to='%s' dur='1s' fill='freeze'/></path></svg>", w1, w1, w13);
+        snprintf(b, sizeof(b), "<svg viewBox='0 0 320 240'><path d='%s' fill='none' stroke='#0F0' stroke-width='4'/></svg>", mid);
+        expect_moment("wave synthesis", a, 400.0f, b, 16, 4);
+    }
+
+    /* to だけ / set / discrete / 別要素から href で指定 / transform つきグループの中 */
+    const char *tri0 = SVG320("<polygon points='20,200 160,200 160,100' fill='#0FF'/>");
+    const char *tri_half = SVG320("<polygon points='20,200 160,200 190,60' fill='#0FF'/>");
+    const char *tri1 = SVG320("<polygon points='20,200 160,200 220,20' fill='#0FF'/>");
+    expect_moment("points, to only", SVG320("<polygon points='20,200 160,200 160,100' fill='#0FF'><animate attributeName='points' to='20,200 160,200 220,20' dur='2s' fill='freeze'/></polygon>"), 1000.0f, tri_half, 12, 2);
+    expect_moment("points, set", SVG320("<polygon points='20,200 160,200 160,100' fill='#0FF'><set attributeName='points' to='20,200 160,200 220,20' begin='1s'/></polygon>"), 1500.0f, tri1, 12, 2);
+    expect_moment("points, before set", SVG320("<polygon points='20,200 160,200 160,100' fill='#0FF'><set attributeName='points' to='20,200 160,200 220,20' begin='1s'/></polygon>"), 500.0f, tri0, 8, 0);
+    expect_moment("points, discrete", SVG320("<polygon points='0,0 1,0 1,1' fill='#0FF'><animate attributeName='points' calcMode='discrete' values='20,200 160,200 160,100;20,200 160,200 220,20' dur='2s'/></polygon>"), 1900.0f, tri1, 12, 2);
+    expect_moment("points, href", SVG320("<polygon id='t' points='20,200 160,200 160,100' fill='#0FF'/><animate href='#t' attributeName='points' to='20,200 160,200 220,20' dur='2s'/>"), 1000.0f, tri_half, 12, 2);
+    expect_moment("points, in a group", SVG320("<g transform='translate(20 100) scale(2)'><polygon points='0,50 70,50 70,0' fill='#0FF'><animate attributeName='points' to='0,50 70,50 100,-40' dur='2s'/></polygon></g>"), 1000.0f, tri_half, 12, 2);
+    expect_moment("points, two animations, later wins", SVG320("<polygon points='0,0 9,0 9,9' fill='#0FF'><animate attributeName='points' to='20,200 160,200 160,100' dur='1ms' fill='freeze'/><animate attributeName='points' begin='1s' from='20,200 160,200 160,100' to='20,200 160,200 220,20' dur='2s'/></polygon>"), 2000.0f, tri_half, 12, 2);
+
+    /* 円弧は角度が変わってもつながったまま動く。90 度 <-> 270 度で命令の並びが変わらないこと */
+    const char *arc = SVG320("<path d='M160 40 A80 80 0 0 1 240 120' fill='none' stroke='#FF0' stroke-width='6'><animate attributeName='d' values='M160 40 A80 80 0 0 1 240 120;M160 40 A80 80 0 1 1 80 120' dur='2s' fill='freeze'/></path>");
+    expect_moment("arc, end", arc, 2000.0f, SVG320("<path d='M160 40 A80 80 0 1 1 80 120' fill='none' stroke='#FF0' stroke-width='6'/>"), 60, 0); /* 折れ線への分け方だけが違う。真円との差は両方とも平均 0.005 未満 */
+    assert(g_mtl.track_count == 1u && g_mtl.dropped_tracks == 0u);
+
+    /* 命令の並びが違う形へは動かせない (SVG 1.1)。元の形のまま残り、捨てた数に出る */
+    expect_moment("d, different commands", SVG320("<path d='M20 200 L160 200 L160 100 Z' fill='#0FF'><animate attributeName='d' to='M20 200 L160 200 Z' dur='2s'/></path>"), 1000.0f, tri0, 8, 0);
+    assert(g_mtl.track_count == 0u && g_mtl.dropped_tracks == 1u);
+
+    /* x1..y2 は別々の長さで同時に動く。rx / ry も */
+    expect_moment("line ends", SVG320("<line x1='20' y1='20' x2='20' y2='200' stroke='#FFF' stroke-width='4'><animate attributeName='x2' from='20' to='220' dur='4s'/><animate attributeName='y2' values='200;100' dur='2s'/><animate attributeName='x1' by='40' dur='2s'/></line>"), 1000.0f,
+                  SVG320("<line x1='40' y1='20' x2='70' y2='150' stroke='#FFF' stroke-width='4'/>"), 12, 2);
+    expect_moment("ellipse radii", SVG320("<ellipse cx='160' cy='120' rx='20' ry='60' fill='#F0F'><animate attributeName='rx' values='20;120' dur='2s'/><animate attributeName='ry' values='60;20' dur='4s'/></ellipse>"), 1000.0f,
+                  SVG320("<ellipse cx='160' cy='120' rx='70' ry='50' fill='#F0F'/>"), 12, 2);
+    expect_moment("ellipse from zero", SVG320("<ellipse cx='160' cy='120' rx='0' ry='0' fill='#F0F'><animate attributeName='rx' to='140' dur='2s'/><animate attributeName='ry' to='100' dur='2s'/></ellipse>"), 1000.0f,
+                  SVG320("<ellipse cx='160' cy='120' rx='70' ry='50' fill='#F0F'/>"), 12, 2);
+
+    /* 円の r を動かしても線の太さは変わらない。半径 0 からでも同じ */
+    const char *ring = SVG320("<circle cx='160' cy='120' r='60' fill='#024' stroke='#FF0' stroke-width='6'/>");
+    expect_moment("ring radius", SVG320("<circle cx='160' cy='120' r='20' fill='#024' stroke='#FF0' stroke-width='6'><animate attributeName='r' to='100' dur='2s'/></circle>"), 1000.0f, ring, 12, 2);
+    expect_moment("ring from zero", SVG320("<circle cx='160' cy='120' r='0' fill='#024' stroke='#FF0' stroke-width='6'><animate attributeName='r' values='0;120' dur='2s'/></circle>"), 1000.0f, ring, 12, 2);
+    expect_moment("ring from zero, href", SVG320("<circle id='c' cx='160' cy='120' r='0' fill='#024' stroke='#FF0' stroke-width='6'/><animate href='#c' attributeName='r' values='0;120' dur='2s'/>"), 1000.0f, ring, 12, 2);
+    expect_moment("still zero circle in a moving group", SVG320("<circle cx='160' cy='120' r='60' fill='#024' stroke='#FF0' stroke-width='6'/><g><animate attributeName='opacity' values='1;1' dur='2s'/><circle cx='30' cy='30' r='0' stroke='#FFF' stroke-width='9'/><circle cx='30' cy='30' r='0' fill='#FFF'/></g>"), 1000.0f, ring, 12, 2);
+    expect_moment("ring, centre and radius", SVG320("<circle cx='100' cy='120' r='0' fill='#024' stroke='#FF0' stroke-width='6'><animate attributeName='cx' to='220' dur='2s'/><animate attributeName='r' values='0;120' dur='2s'/></circle>"), 1000.0f, ring, 12, 2);
+    expect_moment("disc from zero", SVG320("<circle cx='160' cy='120' r='0' fill='#FF0'><animate attributeName='r' values='0;120' dur='2s'/></circle>"), 1000.0f, SVG320("<circle cx='160' cy='120' r='60' fill='#FF0'/>"), 12, 2);
+
+    /* 差分再描画・帯描画でも全画面描画と同じ絵 */
+    {
+        static uint16_t fb_full[320 * 240], band[320 * 16];
+        uint8_t scratch[128];
+        const char *scene = SVG320("<rect width='320' height='240' fill='#123'/><path d='M20 200 C60 20 120 20 160 200' fill='none' stroke='#0F0' stroke-width='8' stroke-dasharray='20 12'>"
+                                   "<animate attributeName='d' to='M20 40 C60 220 120 220 300 60' dur='2s'/><animate attributeName='stroke-dashoffset' to='64' dur='2s'/></path><circle cx='200' cy='100' r='30' fill='#F00'/>");
+        render_moment(scene, 0.0f, g_fb_320, 320, 240);
+        svg_rect_t ch;
+        assert(svg_renderer_render_changes(&g_rend, 0u, &ch));
+        for (int i = 1; i <= 8; ++i) {
+            assert(svg_anim_step(&g_mtl, (float)i * 230.0f, false, true, scratch, sizeof(scratch), single_anim_sink, &g_rend) == 2);
+            g_forbid_heap = true;
+            assert(svg_renderer_render_changes(&g_rend, 0u, &ch));
+            g_forbid_heap = false;
+            assert(ch.w > 0u && ch.h > 0u);
+            g_rend.framebuffer = fb_full;
+            assert(svg_renderer_render_active(&g_rend, 0u));
+            g_rend.framebuffer = g_fb_320;
+            assert(memcmp(fb_full, g_fb_320, sizeof(fb_full)) == 0);
+            for (uint16_t y = 0; y < 240u; y = (uint16_t)(y + 16u)) {
+                assert(svg_renderer_render_active_band(&g_rend, band, y, 16, 320, 0u));
+                assert(memcmp(band, fb_full + (size_t)y * 320u, sizeof(band)) == 0);
+            }
+        }
+    }
+    printf("[PASS] 32. Shape animation (d / points / x1..y2 / rx,ry): interpolation, timing, dirty rect & bands verified.\n");
+}
+
+static void test_dashoffset_pathlength_use_animation(void) {
+    /* Issue #68: 線が描かれていく動き */
+    const char *draw = SVG320("<path d='M20 120 H300' fill='none' stroke='#FFF' stroke-width='6' stroke-dasharray='280' stroke-dashoffset='280'><animate attributeName='stroke-dashoffset' from='280' to='0' dur='4s' fill='freeze'/></path>");
+    expect_moment("draw-on, quarter", draw, 1000.0f, SVG320("<path d='M20 120 H90' fill='none' stroke='#FFF' stroke-width='6'/>"), 12, 2);
+    expect_moment("draw-on, end", draw, 4000.0f, SVG320("<path d='M20 120 H300' fill='none' stroke='#FFF' stroke-width='6'/>"), 12, 2);
+    /* 曲線と閉じた図形: 動かした途中が、その位相の静止した破線と同じ */
+    expect_moment("dash phase on a curve", SVG320("<path d='M20 200 C60 0 260 0 300 200 Z' fill='#024' stroke='#FF0' stroke-width='5' stroke-dasharray='30 10 5'><animate attributeName='stroke-dashoffset' values='0;90' dur='3s'/></path>"), 1000.0f,
+                  SVG320("<path d='M20 200 C60 0 260 0 300 200 Z' fill='#024' stroke='#FF0' stroke-width='5' stroke-dasharray='30 10 5' stroke-dashoffset='30'/>"), 60, 60);
+    /* 次の図形に破線が漏れない */
+    expect_moment("dash does not leak", SVG320("<path d='M20 60 H300' fill='none' stroke='#FFF' stroke-width='6' stroke-dasharray='9'><animate attributeName='stroke-dashoffset' values='0;0' dur='3s'/></path><path d='M20 120 H300' fill='none' stroke='#FFF' stroke-width='6'/>"), 1000.0f,
+                  SVG320("<path d='M20 60 H300' fill='none' stroke='#FFF' stroke-width='6' stroke-dasharray='9'/><path d='M20 120 H300' fill='none' stroke='#FFF' stroke-width='6'/>"), 24, 4);
+    /* pathLength: 長さを測らずに「全長 = 1」で書ける。静止した破線でも同じ */
+    expect_moment("pathLength, still", SVG320("<path d='M20 120 H300' fill='none' stroke='#FFF' stroke-width='6' pathLength='4' stroke-dasharray='1 1'/>"), 0.0f,
+                  SVG320("<path d='M20 120 H90 M160 120 H230' fill='none' stroke='#FFF' stroke-width='6'/>"), 12, 2);
+    expect_moment("pathLength, animated", SVG320("<g transform='scale(2)'><path d='M10 60 H150' fill='none' stroke='#FFF' stroke-width='3' pathLength='1' stroke-dasharray='1' stroke-dashoffset='1'><animate attributeName='stroke-dashoffset' to='0' dur='4s'/></path></g>"), 1000.0f,
+                  SVG320("<path d='M20 120 H90' fill='none' stroke='#FFF' stroke-width='6'/>"), 12, 2);
+
+    /* Issue #69: defs の中の動きが写しごとに動き、<use> の x/y は animateTransform で消えない */
+    const char *uses = SVG320("<defs><path id='w' d='M0 0 H60 V40 Z' fill='#0F0'><animate attributeName='d' to='M0 0 H60 V80 Z' dur='2s'/></path></defs><use href='#w' x='20' y='20'/><use href='#w' x='200' y='120'/>");
+    expect_moment("animated use copies", uses, 1000.0f, SVG320("<path d='M20 20 H80 V80 Z M200 120 H260 V180 Z' fill='#0F0'/>"), 12, 2);
+    assert(g_mtl.node_count == 2u && g_mtl.track_count == 2u);
+    expect_moment("use x/y with animateTransform", SVG320("<defs><rect id='r' width='40' height='30' fill='#0FF'/></defs><use href='#r' x='100' y='60'><animateTransform attributeName='transform' type='translate' values='0 0;80 40' dur='2s'/></use>"), 1000.0f,
+                  SVG320("<rect x='140' y='80' width='40' height='30' fill='#0FF'/>"), 8, 0);
+
+    /* Issue #70: 回転した図形の objectBoundingBox グラデーション。原点から離れていても位置がずれない */
+    expect_moment("gradient on a rotated shape", SVG320("<defs><linearGradient id='g'><stop offset='0' stop-color='#F00'/><stop offset='1' stop-color='#00F'/></linearGradient></defs><rect x='200' y='-200' width='80' height='100' fill='url(#g)' transform='rotate(90)'/>"), 0.0f,
+                  SVG320("<defs><linearGradient id='g' x2='0' y2='1'><stop offset='0' stop-color='#F00'/><stop offset='1' stop-color='#00F'/></linearGradient></defs><rect x='100' y='200' width='100' height='80' fill='url(#g)'/>"), 12, 0);
+
+    /* 壊れた修飾命令・パケットは拒否する */
+    {
+        static uint16_t fb[64 * 64];
+        uint8_t bad1[] = { IR_OP_PATH_MORPH, 2u, 0u, 0xFFu, 0xFFu, 1u, 2u };
+        uint8_t bad2[] = { IR_OP_PATH_MORPH, 1u, 17u, 0u, 0u };
+        uint8_t bad3[] = { IR_OP_PATH_DASH, 3u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+        uint8_t bad4[] = { IR_OP_PATH_DASH, 2u, 0u, 0u, 0u, 0u, 0u };
+        svg_renderer_init(&g_rend, fb, 64, 64);
+        assert(!svg_renderer_render_ir(&g_rend, bad1, sizeof(bad1), 0u));
+        assert(!svg_renderer_render_ir(&g_rend, bad2, sizeof(bad2), 0u));
+        assert(!svg_renderer_render_ir(&g_rend, bad3, sizeof(bad3), 0u));
+        assert(!svg_renderer_render_ir(&g_rend, bad4, sizeof(bad4), 0u));
+        uint8_t endless[64];
+        {
+            /* 線 0・隙間 1/65536 の破線で 30000 の直線を引く: 描く物はないが、必ず終わること */
+            q16_16_t gap[3] = { 0, 0, 1 }, xy[4] = { 0, 0, FLOAT_TO_Q16_16(30000.0f), FLOAT_TO_Q16_16(9.0f) };
+            size_t n = 0;
+            const uint32_t white = 0xFFFFFFFFu;
+            const q16_16_t sw = Q16_16_ONE;
+            endless[n++] = IR_OP_SET_STROKE;
+            memcpy(endless + n, &white, 4); n += 4;
+            memcpy(endless + n, &sw, 4); n += 4;
+            endless[n++] = IR_OP_PATH_DASH;
+            endless[n++] = 2u;
+            memcpy(endless + n, gap, 12); n += 12;
+            endless[n++] = IR_OP_MOVE_TO;
+            memcpy(endless + n, xy, 8); n += 8;
+            endless[n++] = IR_OP_LINE_TO;
+            memcpy(endless + n, xy + 2, 8); n += 8;
+            endless[n++] = IR_OP_DRAW_PATH;
+            assert(n <= sizeof(endless));
+            assert(svg_renderer_render_ir(&g_rend, endless, n, 0u));
+        }
+        uint8_t pkt[64];
+        ir_node_path_payload_t pp;
+        memset(&pp, 0, sizeof(pp));
+        pp.node_id = 3u;
+        pp.term_count = IR_MORPH_MAX_TERMS + 1u;
+        assert(!svg_renderer_apply_packet(&g_rend, pkt, ir_packet_pack(pkt, sizeof(pkt), IR_PKT_NODE_PATH, 0u, (const uint8_t *)&pp, sizeof(pp))));
+        pp.term_count = 0u;
+        for (uint16_t i = 1u; i <= SVG_RENDER_MAX_PATH_NODES + 1u; ++i) {
+            pp.node_id = i;
+            bool ok = svg_renderer_apply_packet(&g_rend, pkt, ir_packet_pack(pkt, sizeof(pkt), IR_PKT_NODE_PATH, 0u, (const uint8_t *)&pp, sizeof(pp)));
+            assert(ok == (i <= SVG_RENDER_MAX_PATH_NODES));
+        }
+    }
+    printf("[PASS] 33. Issues #68/#69/#70 (dashoffset, pathLength, animated <use>, rotated gradient) verified.\n");
+}
+
 int main(void) {
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
@@ -3271,6 +3499,8 @@ int main(void) {
     test_issue_51_svg_marker();
     test_issue_56_text_inline_size();
     test_issue_55_gradient_fastpath();
+    test_path_shape_animation();
+    test_dashoffset_pathlength_use_animation();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }

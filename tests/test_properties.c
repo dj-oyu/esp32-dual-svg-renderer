@@ -153,6 +153,15 @@ static void prop_single_bit_errors_rejected(void) {
     n = svg_interpreter_build_node_style_packet(g_pkt, sizeof(g_pkt), 1, IR_STYLE_MASK_FILL, 0xFF0000FFu, 0, 0);
     check_all_bitflips("NODE_STYLE", g_pkt, n);
 
+    ir_node_path_payload_t path;
+    memset(&path, 0, sizeof(path));
+    path.node_id = 1u;
+    path.term_count = 2u;
+    path.key[0] = 1u; path.key[1] = 2u;
+    path.weight[0] = path.weight[1] = Q16_16_ONE / 2;
+    n = ir_packet_pack(g_pkt, sizeof(g_pkt), IR_PKT_NODE_PATH, 0u, (const uint8_t *)&path, sizeof(path));
+    check_all_bitflips("NODE_PATH", g_pkt, n);
+
     n = svg_interpreter_build_frame_commit_packet(g_pkt, sizeof(g_pkt));
     check_all_bitflips("FRAME_COMMIT", g_pkt, n);
 
@@ -370,6 +379,62 @@ static void prop_cobs_streaming_rx(void) {
     section_end("P6. Streaming COBS RX: arbitrary chunking, leading delimiters & overflow resync");
 }
 
+/* ============================================================================
+ * P7. 形・破線のアニメーションを含む IR を壊しても、描画は範囲外に書かず有限の手間で終わる。
+ *     混合係数・破線位相も任意の値を流し込む。
+ * ========================================================================= */
+static bool apply_anim_packet(const uint8_t *pkt, size_t len, void *arg) {
+    return svg_renderer_apply_packet((svg_renderer_ctx_t *)arg, pkt, len);
+}
+
+static void prop_mutated_path_animation_ir(void) {
+    static uint8_t ir[4096], mut[4096];
+    static uint16_t fb[32 * 32 + 64];
+    static svg_anim_timeline_t tl;
+    static const char svg[] =
+        "<svg viewBox='0 0 32 32'><path d='M2 2 C8 30 20 30 30 4 A6 6 0 0 1 4 20 Z' fill='#0F0' stroke='#FFF' stroke-dasharray='3 2 1'>"
+        "<animate attributeName='d' values='M2 2 C8 30 20 30 30 4 A6 6 0 0 1 4 20 Z;M4 2 C8 0 20 0 30 14 A9 6 0 1 1 4 20 Z;M9 2 C8 30 20 30 3 4 A6 6 0 0 0 4 2 Z' dur='1s'/>"
+        "<animate attributeName='stroke-dashoffset' to='12' dur='1s'/></path>"
+        "<line x1='0' y1='0' x2='9' y2='30' stroke='#F00' stroke-dasharray='1'><animate attributeName='x2' to='30' dur='1s'/></line></svg>";
+    section_begin();
+    svg_interpreter_ctx_t ic;
+    svg_interpreter_init(&ic, ir, sizeof(ir));
+    svg_interpreter_set_anim_timeline(&ic, &tl);
+    CHECK(svg_interpreter_compile_svg(&ic, svg, sizeof(svg) - 1u), "compile failed");
+    CHECK(tl.track_count == 3u && tl.dropped_tracks == 0u, "tracks=%u dropped=%u", (unsigned)tl.track_count, (unsigned)tl.dropped_tracks);
+
+    for (unsigned t = 0; t < 3000u * g_scale && g_failures == g_section_base; ++t) {
+        size_t len = ic.out_len;
+        memcpy(mut, ir, len);
+        unsigned hits = rnd() % 4u;
+        for (unsigned i = 0; i < hits; ++i) mut[rnd() % len] = (uint8_t)rnd();
+        if ((rnd() % 8u) == 0u) len = 1u + rnd() % (uint32_t)len;
+        for (size_t i = 0; i < 64u; ++i) fb[32u * 32u + i] = 0xA5A5u;
+        svg_renderer_init(&g_rend, fb, 32, 32);
+        svg_renderer_attach_ir_buffers(&g_rend, g_slot_a, g_slot_b, sizeof(g_slot_a));
+        svg_renderer_set_antialias(&g_rend, (t & 1u) != 0u);
+        size_t n = svg_interpreter_build_scene_packet(g_pkt, sizeof(g_pkt), mut, len);
+        if (n == 0u) continue;
+        (void)svg_renderer_apply_packet(&g_rend, g_pkt, n);
+        (void)send_commit();
+        (void)svg_anim_step(&tl, (float)(rnd() % 1200u), true, true, g_pkt, sizeof(g_pkt), apply_anim_packet, &g_rend);
+        if (t % 3u == 0u) {
+            ir_node_path_payload_t pp;
+            for (size_t i = 0; i < sizeof(pp); ++i) ((uint8_t *)&pp)[i] = (uint8_t)rnd();
+            pp.node_id = (uint16_t)(1u + rnd() % 2u);
+            pp.term_count = (uint8_t)(rnd() % (IR_MORPH_MAX_TERMS + 2u));
+            n = ir_packet_pack(g_pkt, sizeof(g_pkt), IR_PKT_NODE_PATH, 0u, (const uint8_t *)&pp, sizeof(pp));
+            bool ok = svg_renderer_apply_packet(&g_rend, g_pkt, n);
+            CHECK(ok || pp.term_count > IR_MORPH_MAX_TERMS, "valid NODE_PATH refused (terms=%u)", pp.term_count);
+        }
+        (void)svg_renderer_render_active(&g_rend, 0u);
+        svg_rect_t ch;
+        (void)svg_renderer_render_changes(&g_rend, 0u, &ch);
+        for (size_t i = 0; i < 64u; ++i) CHECK(fb[32u * 32u + i] == 0xA5A5u, "wrote past the framebuffer (t=%u)", t);
+    }
+    section_end("P7. Mutated shape/dash animation IR renders in bounds and terminates");
+}
+
 int main(int argc, char **argv) {
     if (argc > 1) g_rng = (uint32_t)strtoul(argv[1], NULL, 0);
     if (argc > 2) g_scale = (unsigned)strtoul(argv[2], NULL, 0);
@@ -383,6 +448,7 @@ int main(int argc, char **argv) {
     prop_model_replay();
     regress_quint_counterexamples();
     prop_cobs_streaming_rx();
+    prop_mutated_path_animation_ir();
     if (g_failures) {
         printf("=== %d PROPERTY FAILURE(S) — reproduce: %s 0x%08X %u ===\n", g_failures, argv[0], (unsigned)seed, g_scale);
         return 1;

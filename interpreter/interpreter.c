@@ -1163,16 +1163,31 @@ static bool emit_cubic_to(
            emit_q16(ctx, clamp_f_to_q16(tx))  && emit_q16(ctx, clamp_f_to_q16(ty));
 }
 
+#define ARC_FIXED_SEGS 4
+
+static bool emit_line_as_arc_cubics(svg_interpreter_ctx_t *ctx, const fmat2d_t *m, float x1, float y1, float x2, float y2) {
+    float dx = (x2 - x1) / (3.0f * ARC_FIXED_SEGS), dy = (y2 - y1) / (3.0f * ARC_FIXED_SEGS);
+    for (int i = 0; i < ARC_FIXED_SEGS; ++i) {
+        float t = 3.0f * (float)i;
+        if (!emit_cubic_to(ctx, m, x1 + dx * (t + 1.0f), y1 + dy * (t + 1.0f),
+                           x1 + dx * (t + 2.0f), y1 + dy * (t + 2.0f),
+                           x1 + dx * (t + 3.0f), y1 + dy * (t + 3.0f))) return false;
+    }
+    return true;
+}
+
 static bool emit_arc_as_cubics(
     svg_interpreter_ctx_t *ctx, const fmat2d_t *m,
     float x1, float y1, float rx, float ry, float phi_deg,
     int large_arc, int sweep, float x2, float y2
 ) {
-    if (fabsf(x1 - x2) < 1e-6f && fabsf(y1 - y2) < 1e-6f) return true;
+    bool same_pt = fabsf(x1 - x2) < 1e-6f && fabsf(y1 - y2) < 1e-6f;
+    if (same_pt && !ctx->arc_fixed_segs) return true;
     rx = fabsf(rx);
     ry = fabsf(ry);
-    if (rx < 1e-6f || ry < 1e-6f) {
-        return emit_line_to(ctx, m, x2, y2);
+    if (same_pt || rx < 1e-6f || ry < 1e-6f) {
+        return ctx->arc_fixed_segs ? emit_line_as_arc_cubics(ctx, m, x1, y1, x2, y2)
+                                   : emit_line_to(ctx, m, x2, y2);
     }
 
     double phi = (double)phi_deg * (M_PI / 180.0);
@@ -1199,7 +1214,10 @@ static bool emit_arc_as_cubics(
 
     double num = rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2;
     double den = rx2 * y1p2 + ry2 * x1p2;
-    if (den < 1e-12) return emit_line_to(ctx, m, x2, y2);
+    if (den < 1e-12) {
+        return ctx->arc_fixed_segs ? emit_line_as_arc_cubics(ctx, m, x1, y1, x2, y2)
+                                   : emit_line_to(ctx, m, x2, y2);
+    }
     double sq = (num > 0.0) ? sqrt(num / den) : 0.0;
     if (large_arc == sweep) sq = -sq;
 
@@ -1222,6 +1240,7 @@ static bool emit_arc_as_cubics(
     int segs = (int)ceil(fabs(dtheta) / (M_PI * 0.5));
     if (segs < 1) segs = 1;
     if (segs > 8) segs = 8;
+    if (ctx->arc_fixed_segs) segs = ARC_FIXED_SEGS;
 
     double delta = dtheta / (double)segs;
     double alpha = (4.0 / 3.0) * tan(delta * 0.25);
@@ -1690,6 +1709,7 @@ typedef struct {
     float    stroke_miterlimit;
     float    dash_array[SVG_MAX_DASH_SEGMENTS];
     float    dash_offset;
+    float    path_length; /* pathLength (0 = 指定なし)。図形ごとに入れ直す */
     float    opacity;
     float    fill_opacity;
     float    stroke_opacity;
@@ -2215,8 +2235,9 @@ static void patch_grad_endpoints_from_geom(
                 if (has_inv) {
                     float dx = wx - st->xform.tx;
                     float dy = wy - st->xform.ty;
-                    lx = ( st->xform.d * dx - st->xform.b * dy) * inv_det;
-                    ly = (-st->xform.c * dx + st->xform.a * dy) * inv_det;
+                    /* Issue #70: 逆行列は [d -c; -b a] / det (b と c を取り違えると回転時にずれる) */
+                    lx = ( st->xform.d * dx - st->xform.c * dy) * inv_det;
+                    ly = (-st->xform.b * dx + st->xform.a * dy) * inv_det;
                 }
                 if (lx < lx0) lx0 = lx;
                 if (lx > lx1) lx1 = lx;
@@ -2275,6 +2296,123 @@ static void patch_grad_endpoints_from_geom(
     }
 }
 
+
+/* =========================================================================
+ * 形のアニメーション (d / points / x1..y2 / rx,ry) と stroke-dashoffset
+ *
+ * 公理3 のとおり再コンパイルせずに形を動かすため、値ごとの形を「元の形との差分」として
+ * IR_OP_PATH_MORPH に並べておき、再生時は混合係数だけを IR_PKT_NODE_PATH で送る。
+ * ========================================================================= */
+typedef enum {
+    GEOM_PATH,
+    GEOM_POLYLINE,
+    GEOM_POLYGON,
+    GEOM_LINE,
+    GEOM_ELLIPSE,
+    GEOM_CIRCLE                         /* g[4] (rx) が r。ry は見ない */
+} geom_kind_t;
+
+typedef struct {
+    geom_kind_t kind;
+    const char *str;                    /* d / points */
+    size_t      len;
+    float       cx, cy;                 /* ellipse の中心 */
+    float       g[SVG_ANIM_GEOM_ATTRS]; /* x1, y1, x2, y2, rx, ry */
+} shape_geom_t;
+
+static bool emit_shape_geom(svg_interpreter_ctx_t *ctx, const fmat2d_t *m, const shape_geom_t *sg) {
+    switch (sg->kind) {
+        case GEOM_PATH:
+            return compile_path_d(ctx, m, sg->str, sg->len);
+        case GEOM_POLYLINE:
+        case GEOM_POLYGON: {
+            const char *p = sg->str, *e = sg->str + sg->len;
+            float x, y;
+            bool first = true;
+            while (parse_float_token(&p, e, &x) && parse_float_token(&p, e, &y)) {
+                if (!(first ? emit_move_to(ctx, m, x, y) : emit_line_to(ctx, m, x, y))) return false;
+                first = false;
+            }
+            return first || sg->kind == GEOM_POLYLINE || emit_u8(ctx, IR_OP_CLOSE_PATH);
+        }
+        case GEOM_LINE:
+            return emit_move_to(ctx, m, sg->g[0], sg->g[1]) && emit_line_to(ctx, m, sg->g[2], sg->g[3]);
+        case GEOM_ELLIPSE:
+        case GEOM_CIRCLE: {
+            float cx = sg->cx, cy = sg->cy, rx = sg->g[4];
+            float ry = (sg->kind == GEOM_CIRCLE) ? rx : sg->g[5];
+            float kx = rx * 0.5522847498f, ky = ry * 0.5522847498f;
+            return emit_move_to(ctx, m, cx + rx, cy) &&
+                   emit_cubic_to(ctx, m, cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry) &&
+                   emit_cubic_to(ctx, m, cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy) &&
+                   emit_cubic_to(ctx, m, cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry) &&
+                   emit_cubic_to(ctx, m, cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy) &&
+                   emit_u8(ctx, IR_OP_CLOSE_PATH);
+        }
+    }
+    return false;
+}
+
+/* 出力済みの絶対座標ジオメトリ 1 命令の点数。ジオメトリ以外は -1 */
+static int geom_op_points(uint8_t op) {
+    switch (op) {
+        case IR_OP_MOVE_TO:
+        case IR_OP_LINE_TO:    return 1;
+        case IR_OP_CUBIC_TO:   return 3;
+        case IR_OP_CLOSE_PATH: return 0;
+        default:               return -1;
+    }
+}
+
+static void read_geom_pts(const uint8_t *ir, size_t pos, int n, float out[6]) {
+    for (int i = 0; i < n * 2; ++i) {
+        q16_16_t q;
+        memcpy(&q, ir + pos + (size_t)i * 4u, 4u);
+        out[i] = Q16_16_TO_FLOAT(q);
+    }
+}
+
+/* pathLength 用: 出力済みジオメトリの全長 (三次ベジェは 16 分割の折れ線) */
+static float measure_geom_length(const uint8_t *ir, size_t pos, size_t end) {
+    float cx = 0.0f, cy = 0.0f, sx = 0.0f, sy = 0.0f, total = 0.0f;
+    while (pos < end) {
+        uint8_t op = ir[pos++];
+        int n = geom_op_points(op);
+        if (n < 0 || pos + (size_t)n * 8u > end) break;
+        float v[6];
+        read_geom_pts(ir, pos, n, v);
+        pos += (size_t)n * 8u;
+        if (op == IR_OP_MOVE_TO) {
+            cx = sx = v[0]; cy = sy = v[1];
+        } else if (op == IR_OP_CUBIC_TO) {
+            float px = cx, py = cy;
+            for (int i = 1; i <= 16; ++i) {
+                float t = (float)i / 16.0f, u = 1.0f - t;
+                float b0 = u * u * u, b1 = 3.0f * u * u * t, b2 = 3.0f * u * t * t, b3 = t * t * t;
+                float x = b0 * cx + b1 * v[0] + b2 * v[2] + b3 * v[4];
+                float y = b0 * cy + b1 * v[1] + b2 * v[3] + b3 * v[5];
+                total += sqrtf((x - px) * (x - px) + (y - py) * (y - py));
+                px = x; py = y;
+            }
+            cx = v[4]; cy = v[5];
+        } else {
+            float x = (op == IR_OP_CLOSE_PATH) ? sx : v[0];
+            float y = (op == IR_OP_CLOSE_PATH) ? sy : v[1];
+            total += sqrtf((x - cx) * (x - cx) + (y - cy) * (y - cy));
+            cx = x; cy = y;
+        }
+    }
+    return total;
+}
+
+/* stroke-dasharray / stroke-dashoffset の 1 が、パス座標系でいくつになるか */
+static float dash_unit_scale(const svg_interpreter_ctx_t *ctx, const svg_state_t *st, float stroke_scale,
+                             size_t geom_start, size_t geom_end) {
+    if (st->path_length <= 0.0f) return stroke_scale;
+    float len = measure_geom_length(ctx->out_buf, geom_start, geom_end);
+    return (len > 0.0f) ? (len / st->path_length) : stroke_scale;
+}
+
 static bool finalize_shape_path(
     svg_interpreter_ctx_t *ctx,
     const svg_grad_table_t *grads,
@@ -2318,7 +2456,7 @@ static bool finalize_shape_path(
     if (!emit_paint_state(ctx, grads, &st_stroke_only, stroke_scale)) return false;
 
     dash_walker_t dw;
-    dash_walker_init(&dw, ctx, st, stroke_scale);
+    dash_walker_init(&dw, ctx, st, dash_unit_scale(ctx, st, stroke_scale, geom_start, geom_end));
 
     float cx = 0.0f, cy = 0.0f, sx = 0.0f, sy = 0.0f;
     bool has_sub = false;
@@ -2690,6 +2828,7 @@ void svg_interpreter_init(svg_interpreter_ctx_t *ctx, uint8_t *out_buf, size_t o
     ctx->id_count = 0;
     ctx->glyph_cache_count = 0;
     ctx->anim_timeline = NULL;
+    ctx->arc_fixed_segs = false;
     ctx->last_stroke_cap = IR_LINECAP_BUTT;
     ctx->last_stroke_join = IR_LINEJOIN_MITER;
     ctx->last_miter_limit = FLOAT_TO_Q16_16(4.0f);
@@ -2959,6 +3098,13 @@ static void get_anim_base_value(
         case SVG_ANIM_ATTR_FILL_OPACITY:   out[0] = nd->base_fill_opacity; break;
         case SVG_ANIM_ATTR_STROKE_OPACITY: out[0] = nd->base_stroke_opacity; break;
         case SVG_ANIM_ATTR_VISIBILITY:     out[0] = nd->base_visible ? 1.0f : 0.0f; break;
+        case SVG_ANIM_PATH_X1:
+        case SVG_ANIM_PATH_Y1:
+        case SVG_ANIM_PATH_X2:
+        case SVG_ANIM_PATH_Y2:
+        case SVG_ANIM_PATH_RX:
+        case SVG_ANIM_PATH_RY:             out[0] = nd->base_geom[prop - SVG_ANIM_PATH_X1]; break;
+        case SVG_ANIM_PATH_DASHOFFSET:     out[0] = nd->base_dash_offset; break;
         default: break;
     }
 }
@@ -2972,9 +3118,9 @@ static bool svg_has_anim_href_for_id(const char *xml, size_t xml_len, const char
     const char *end = xml + xml_len;
     while (p < end) {
         const char *h = (const char *)memchr(p, '#', (size_t)(end - p));
-        if (!h) return false;
+        if (!h) return found; /* 最後の参照のあとに # がなくても、見つけたことは忘れない */
         p = h + 1;
-        if ((size_t)(end - p) < id_len) return false;
+        if ((size_t)(end - p) < id_len) return found;
         if (memcmp(p, id, id_len) != 0) continue;
         char after = (p + id_len < end) ? p[id_len] : '\0';
         if (after != '\"' && after != '\'') continue;
@@ -3401,6 +3547,346 @@ static SVG_NOINLINE bool extract_path_d_from_def(
     return false;
 }
 
+typedef struct {
+    const char *s;
+    size_t      len;
+} str_span_t;
+
+static str_span_t span_trim(const char *s, size_t len) {
+    while (len > 0u && cc_is_ws(*s)) { s++; len--; }
+    while (len > 0u && cc_is_ws(s[len - 1u])) len--;
+    str_span_t r = { s, len };
+    return r;
+}
+
+/* d / points のアニメーションが書いている値を順に取り出す。戻り値は個数 (0 = 使えない書き方)。
+ * from を省いた to は、最初の値が元の形なので s = NULL で表す。 */
+static uint8_t collect_shape_values(const xml_attr_t *attrs, size_t n, bool is_set, str_span_t out[SVG_ANIM_MAX_KEYS]) {
+    const xml_attr_t *vals = find_attr(attrs, n, "values");
+    const xml_attr_t *from = find_attr(attrs, n, "from");
+    const xml_attr_t *to   = find_attr(attrs, n, "to");
+    if (!is_set && vals && vals->val_len > 0u) {
+        uint8_t cnt = 0u;
+        const char *p = vals->val, *e = vals->val + vals->val_len;
+        while (p < e) {
+            const char *semi = (const char *)memchr(p, ';', (size_t)(e - p));
+            str_span_t v = span_trim(p, (size_t)((semi ? semi : e) - p));
+            if (v.len > 0u) {
+                if (cnt >= SVG_ANIM_MAX_KEYS) return 0u;
+                out[cnt++] = v;
+            }
+            p = semi ? (semi + 1) : e;
+        }
+        return cnt;
+    }
+    if (!to) return 0u;
+    str_span_t vt = span_trim(to->val, to->val_len);
+    if (vt.len == 0u) return 0u;
+    if (is_set) {
+        out[0] = vt;
+        return 1u;
+    }
+    out[0].s = NULL;
+    out[0].len = 0u;
+    if (from) out[0] = span_trim(from->val, from->val_len);
+    out[1] = vt;
+    return 2u;
+}
+
+static int geom_attr_index(const char *s, size_t len) {
+    static const char *const k_names[SVG_ANIM_GEOM_ATTRS] = { "x1", "y1", "x2", "y2", "rx", "ry" };
+    if (len != 2u) return -1;
+    for (int i = 0; i < (int)SVG_ANIM_GEOM_ATTRS; ++i) {
+        if (streq_ci(s, len, k_names[i])) return i;
+    }
+    return -1;
+}
+
+/* この図形を動かす <animate>/<set> を、直下の子、続いて後方の href="#id" の順に 1 つずつ返す */
+typedef struct {
+    const char *p;
+    const char *end;
+    const char *id;     /* NULL なら href は見ない */
+    size_t      id_len;
+    int         depth;
+    bool        children;
+} shape_anim_iter_t;
+
+static bool next_shape_anim(shape_anim_iter_t *it, xml_attr_t *attrs, size_t *out_n, bool *out_is_set) {
+    while (it->p < it->end) {
+        if (!it->children && !it->id) return false;
+        const char *p = scan_char(it->p, it->end, '<');
+        if (p + 1 >= it->end) return false;
+        p++;
+        if (*p == '!' || *p == '?') {
+            if (it->end - p > 2 && p[0] == '!' && p[1] == '-' && p[2] == '-') {
+                it->p = scan_comment_end(p + 3, it->end);
+            } else {
+                it->p = scan_char(p, it->end, '>');
+            }
+            continue;
+        }
+        if (*p == '/') {
+            it->p = scan_char(p, it->end, '>');
+            if (it->children && --it->depth < 0) it->children = false;
+            continue;
+        }
+        const char *ts = p;
+        while (p < it->end && !cc_is_tag_end(*p)) p++;
+        size_t tl = (size_t)(p - ts);
+        bool self_closing = false;
+        size_t n = parse_tag_attrs(&p, it->end, attrs, &self_closing);
+        it->p = p;
+        bool is_set = STREQ_CI_LIT(ts, tl, "set");
+        bool hit = is_set || STREQ_CI_LIT(ts, tl, "animate");
+        const xml_attr_t *href = find_attr(attrs, n, "href");
+        if (!href) href = find_attr(attrs, n, "xlink:href");
+        if (it->children) {
+            hit = hit && it->depth == 0 && !href;
+            if (!self_closing) it->depth++;
+        } else {
+            hit = hit && href && href->val_len == it->id_len + 1u && href->val[0] == '#' &&
+                  memcmp(href->val + 1, it->id, it->id_len) == 0;
+        }
+        if (hit) {
+            *out_n = n;
+            *out_is_set = is_set;
+            return true;
+        }
+    }
+    return false;
+}
+
+typedef struct {
+    str_span_t uniq[SVG_ANIM_MAX_MORPH_KEYS];      /* 元の形とも互いとも違う d / points */
+    uint8_t    uniq_key[SVG_ANIM_MAX_MORPH_KEYS];  /* 差分の番号 (0xFF = 命令の並びが元と違う) */
+    uint8_t    uniq_count;
+    uint8_t    map[SVG_ANIM_MAX_MORPH_KEYS];       /* 出現順の値 -> uniq の番号 + 1 (0 = 元の形) */
+    uint16_t   src[SVG_ANIM_MAX_MORPH_KEYS];
+    uint8_t    map_count;
+    uint8_t    attr_mask;                          /* geom_attr_index のビット */
+    bool       dash_offset;
+} shape_anim_plan_t;
+
+static SVG_NOINLINE void plan_shape_anims(shape_anim_iter_t it, const shape_geom_t *sg, shape_anim_plan_t *plan) {
+    xml_attr_t attrs[MAX_TAG_ATTRS];
+    str_span_t vals[SVG_ANIM_MAX_KEYS];
+    size_t n = 0u;
+    bool is_set = false;
+    memset(plan, 0, sizeof(*plan));
+    str_span_t base = { NULL, 0u };
+    if (sg->str) base = span_trim(sg->str, sg->len);
+    while (next_shape_anim(&it, attrs, &n, &is_set)) {
+        const xml_attr_t *an = find_attr(attrs, n, "attributeName");
+        if (!an) continue;
+        if (STREQ_CI_LIT(an->val, an->val_len, "stroke-dashoffset")) {
+            plan->dash_offset = true;
+            continue;
+        }
+        int gi = geom_attr_index(an->val, an->val_len);
+        if ((sg->kind == GEOM_LINE && gi >= 0 && gi < 4) || (sg->kind == GEOM_ELLIPSE && gi >= 4)) {
+            plan->attr_mask |= (uint8_t)(1u << gi);
+            continue;
+        }
+        if (sg->kind == GEOM_CIRCLE && STREQ_CI_LIT(an->val, an->val_len, "r")) {
+            plan->attr_mask |= (uint8_t)(1u << 4);
+            continue;
+        }
+        bool is_shape = (sg->kind == GEOM_PATH && STREQ_CI_LIT(an->val, an->val_len, "d")) ||
+                        ((sg->kind == GEOM_POLYLINE || sg->kind == GEOM_POLYGON) &&
+                         STREQ_CI_LIT(an->val, an->val_len, "points"));
+        if (!is_shape) continue;
+        uint8_t vc = collect_shape_values(attrs, n, is_set, vals);
+        if ((size_t)plan->map_count + vc > SVG_ANIM_MAX_MORPH_KEYS) continue;
+        for (uint8_t i = 0u; i < vc; ++i) {
+            if (!vals[i].s) continue;
+            uint8_t u = 0u;
+            if (!(vals[i].len == base.len && memcmp(vals[i].s, base.s, base.len) == 0)) {
+                for (u = 1u; u <= plan->uniq_count; ++u) {
+                    const str_span_t *q = &plan->uniq[u - 1u];
+                    if (q->len == vals[i].len && memcmp(q->s, vals[i].s, q->len) == 0) break;
+                }
+                if (u > plan->uniq_count) plan->uniq[plan->uniq_count++] = vals[i];
+            }
+            plan->src[plan->map_count] = (uint16_t)(uintptr_t)vals[i].s;
+            plan->map[plan->map_count++] = u;
+        }
+    }
+}
+
+/* [a, a_end) と [b, b_end) の命令の並びが同じなら、点の差の最大 (Q16.16) を *io_max に畳み込む。
+ * out があれば差分を shift だけ落として書く。 */
+static bool diff_geom(const uint8_t *ir, size_t a, size_t a_end, size_t b, size_t b_end,
+                      int64_t *io_max, uint8_t shift, uint8_t *out) {
+    if (a_end - a != b_end - b) return false;
+    while (a < a_end) {
+        uint8_t op = ir[a++];
+        int n = geom_op_points(op);
+        if (ir[b++] != op || n < 0) return false;
+        for (int i = 0; i < n * 2; ++i, a += 4u, b += 4u) {
+            q16_16_t qa, qb;
+            memcpy(&qa, ir + a, 4u);
+            memcpy(&qb, ir + b, 4u);
+            int64_t d = (int64_t)qb - (int64_t)qa;
+            int64_t ad = (d < 0) ? -d : d;
+            if (io_max && ad > *io_max) *io_max = ad;
+            if (out) {
+                int64_t half = (shift > 0u) ? ((int64_t)1 << (shift - 1u)) : 0;
+                int64_t q = (ad + half) / ((int64_t)1 << shift);
+                if (q > 32767) q = 32767;
+                int16_t v = (int16_t)((d < 0) ? -q : q);
+                memcpy(out, &v, 2u);
+                out += 2;
+            }
+        }
+    }
+    return true;
+}
+
+/* 差分の表を出力する。後に続く元の形も IR に入りきることまで確かめ、だめなら何も出さずに 0 を返す。 */
+static SVG_NOINLINE uint8_t emit_morph_table(
+    svg_interpreter_ctx_t *ctx, const fmat2d_t *m, const shape_geom_t *sg,
+    shape_anim_plan_t *plan, uint8_t geom_key[SVG_ANIM_GEOM_ATTRS]
+) {
+    const size_t start = ctx->out_len;
+    const size_t total = (size_t)plan->uniq_count + SVG_ANIM_GEOM_ATTRS;
+    size_t base_len = 0u, table = 0u;
+    uint32_t pts = 0u;
+    uint8_t keys = 0u, shift = 0u;
+    int64_t max_d = 0;
+    svg_compile_error_t saved_err = ctx->last_error;
+
+    /* 1 周目: 命令の並びを確かめ、共通の桁落としを決める。2 周目: 表の後ろを作業場所にして書き込む */
+    for (int pass = 0; pass < 2; ++pass) {
+        size_t base = start + table;
+        ctx->out_len = base;
+        if (base > ctx->out_cap || !emit_shape_geom(ctx, m, sg)) goto fail;
+        size_t base_end = ctx->out_len;
+        if (pass == 0) {
+            base_len = base_end - base;
+            for (size_t q = base; q < base_end;) {
+                int n = geom_op_points(ctx->out_buf[q]);
+                if (n < 0) goto fail;
+                pts += (uint32_t)n;
+                q += 1u + (size_t)n * 8u;
+            }
+            if (pts == 0u || pts > 0xFFFFu) goto fail;
+        }
+        for (size_t k = 0u; k < total; ++k) {
+            shape_geom_t sk = *sg;
+            uint8_t *slot;
+            if (k < plan->uniq_count) {
+                sk.str = plan->uniq[k].s;
+                sk.len = plan->uniq[k].len;
+                slot = &plan->uniq_key[k];
+            } else {
+                size_t gi = k - plan->uniq_count;
+                if (!(plan->attr_mask & (1u << gi))) continue;
+                sk.g[gi] += 1.0f;
+                slot = &geom_key[gi];
+            }
+            if (pass == 1 && *slot == 0xFFu) continue;
+            ctx->out_len = base_end;
+            if (!emit_shape_geom(ctx, m, &sk)) goto fail;
+            if (pass == 0) {
+                *slot = diff_geom(ctx->out_buf, base, base_end, base_end, ctx->out_len, &max_d, 0u, NULL)
+                        ? ++keys : 0xFFu;
+            } else {
+                (void)diff_geom(ctx->out_buf, base, base_end, base_end, ctx->out_len, NULL, shift,
+                                ctx->out_buf + start + 5u + (size_t)(*slot - 1u) * pts * 4u);
+            }
+        }
+        if (keys == 0u) {
+            ctx->out_len = start;
+            return 0u;
+        }
+        while (shift < 16u && (max_d >> shift) > 32767) shift++;
+        table = 5u + (size_t)keys * pts * 4u;
+    }
+    ctx->out_buf[start] = IR_OP_PATH_MORPH;
+    ctx->out_buf[start + 1u] = keys;
+    ctx->out_buf[start + 2u] = shift;
+    {
+        uint16_t p16 = (uint16_t)pts;
+        memcpy(ctx->out_buf + start + 3u, &p16, 2u);
+    }
+    ctx->out_len = start + table;
+    (void)base_len;
+    return keys;
+
+fail:
+    ctx->out_len = start;
+    ctx->last_error = saved_err;
+    for (uint8_t k = 0u; k < plan->uniq_count; ++k) plan->uniq_key[k] = 0xFFu;
+    memset(geom_key, 0, SVG_ANIM_GEOM_ATTRS);
+    return 0u;
+}
+
+/* 図形の色の後・ジオメトリの前に呼ぶ。アニメーションが形や破線位相を動かす場合だけ修飾命令を出す。 */
+static SVG_NOINLINE bool emit_path_modifiers(
+    svg_interpreter_ctx_t *ctx, svg_state_t *cur, const shape_geom_t *sg, float stroke_scale,
+    const char *after_tag, const char *frag_end, bool self_closing,
+    const xml_attr_t *id_attr, const char *root_xml, size_t root_xml_len
+) {
+    svg_anim_timeline_t *tl = ctx->anim_timeline;
+    svg_anim_node_t *nd = NULL;
+    for (size_t i = 0u; tl && cur->emitted_begin_node && i < tl->node_count; ++i) {
+        if (tl->nodes[i].node_id == cur->node_id) { nd = &tl->nodes[i]; break; }
+    }
+    if (!nd) return true;
+
+    shape_anim_plan_t plan;
+    shape_anim_iter_t it;
+    memset(&it, 0, sizeof(it));
+    it.p = after_tag;
+    it.children = !self_closing;
+    it.end = frag_end;
+    if (id_attr && id_attr->val_len > 0u) {
+        it.id = id_attr->val;
+        it.id_len = id_attr->val_len;
+        it.end = root_xml + root_xml_len;
+    }
+    plan_shape_anims(it, sg, &plan);
+
+    uint8_t geom_key[SVG_ANIM_GEOM_ATTRS];
+    memset(geom_key, 0, sizeof(geom_key));
+    uint8_t keys = 0u;
+    if (plan.uniq_count > 0u || plan.attr_mask != 0u) {
+        ctx->arc_fixed_segs = true; /* 呼び出し側が元の形を出し終えたら戻す */
+        keys = emit_morph_table(ctx, &cur->xform, sg, &plan, geom_key);
+    }
+    /* 同じノードが二度出力される場合 (clipPath の共用など) も内容は同じなので、そのまま書き直してよい */
+    for (uint8_t i = 0u; i < plan.map_count; ++i) {
+        nd->morph_src[i] = plan.src[i];
+        nd->morph_map[i] = (plan.map[i] == 0u) ? 0u : plan.uniq_key[plan.map[i] - 1u];
+    }
+    nd->morph_count = plan.map_count;
+    for (size_t i = 0u; i < SVG_ANIM_GEOM_ATTRS; ++i) {
+        nd->geom_key[i] = (geom_key[i] == 0xFFu) ? 0u : geom_key[i];
+    }
+    memcpy(nd->base_geom, sg->g, sizeof(nd->base_geom));
+
+    if (cur->has_stroke && cur->dash_count > 0u && !cur->clip_geom_only && (plan.dash_offset || keys > 0u)) {
+        /* 破線の切れ目が動くので、コンパイル時に刻まず描画側で刻む */
+        size_t at = ctx->out_len;
+        if (cur->path_length > 0.0f && !emit_shape_geom(ctx, &cur->xform, sg)) return false;
+        float ds = dash_unit_scale(ctx, cur, stroke_scale, at, ctx->out_len);
+        ctx->out_len = at;
+        uint8_t n = cur->dash_count;
+        uint8_t eff = (n & 1u) ? (uint8_t)(n * 2u) : n;
+        if (!emit_u8(ctx, IR_OP_PATH_DASH) || !emit_u8(ctx, eff) ||
+            !emit_q16(ctx, clamp_f_to_q16(cur->dash_offset * ds))) return false;
+        for (uint8_t i = 0u; i < eff; ++i) {
+            if (!emit_q16(ctx, clamp_f_to_q16(cur->dash_array[i % n] * ds))) return false;
+        }
+        nd->has_dash = plan.dash_offset;
+        nd->base_dash_offset = cur->dash_offset;
+        nd->dash_scale = ds;
+        cur->dash_count = 0u;
+    }
+    return true;
+}
+
 static SVG_NOINLINE void parse_anim_element(
     svg_interpreter_ctx_t *ctx,
     const svg_state_t *parent_st,
@@ -3485,7 +3971,9 @@ static SVG_NOINLINE void parse_anim_element(
         } else if (STREQ_CI_LIT(an->val, an->val_len, "y") || STREQ_CI_LIT(an->val, an->val_len, "cy")) {
             prop = SVG_ANIM_ATTR_Y; vb_ref = vb_h;
         } else if (STREQ_CI_LIT(an->val, an->val_len, "r")) {
-            prop = SVG_ANIM_ATTR_R; vb_ref = vb_diag;
+            /* 線のある円は形を動かす (拡大縮小では線の太さまで変わってしまう) */
+            prop = (nd->geom_key[4] != 0u) ? SVG_ANIM_PATH_RX : SVG_ANIM_ATTR_R;
+            vb_ref = vb_diag;
         } else if (STREQ_CI_LIT(an->val, an->val_len, "width")) {
             prop = SVG_ANIM_ATTR_WIDTH; vb_ref = vb_w;
         } else if (STREQ_CI_LIT(an->val, an->val_len, "height")) {
@@ -3504,9 +3992,26 @@ static SVG_NOINLINE void parse_anim_element(
             prop = SVG_ANIM_ATTR_STROKE_OPACITY;
         } else if (STREQ_CI_LIT(an->val, an->val_len, "visibility") || STREQ_CI_LIT(an->val, an->val_len, "display")) {
             prop = SVG_ANIM_ATTR_VISIBILITY;
+        } else if (STREQ_CI_LIT(an->val, an->val_len, "d") || STREQ_CI_LIT(an->val, an->val_len, "points")) {
+            prop = SVG_ANIM_PATH_SHAPE;
+        } else if (STREQ_CI_LIT(an->val, an->val_len, "stroke-dashoffset")) {
+            prop = SVG_ANIM_PATH_DASHOFFSET; vb_ref = vb_diag;
+        } else {
+            int gi = geom_attr_index(an->val, an->val_len);
+            if (gi >= 0) {
+                prop = (svg_anim_prop_t)(SVG_ANIM_PATH_X1 + gi);
+                vb_ref = (gi & 1) ? vb_h : vb_w;
+            }
         }
     }
     if (prop == SVG_ANIM_PROP_NONE) return;
+    /* 図形の出力時に用意した形・破線がなければ動かしようがない (要素が違う、命令の並びが違う、IR 不足) */
+    if ((prop == SVG_ANIM_PATH_SHAPE && nd->morph_count == 0u) ||
+        (prop == SVG_ANIM_PATH_DASHOFFSET && !nd->has_dash) ||
+        (prop >= SVG_ANIM_PATH_X1 && prop <= SVG_ANIM_PATH_RY && nd->geom_key[prop - SVG_ANIM_PATH_X1] == 0u)) {
+        tl->dropped_tracks++;
+        return;
+    }
 
     svg_anim_track_t tr;
     memset(&tr, 0, sizeof(tr));
@@ -3717,6 +4222,25 @@ static SVG_NOINLINE void parse_anim_element(
             tr.key_count = 2u;
             tr.val_arity = 1u;
         }
+    } else if (prop == SVG_ANIM_PATH_SHAPE) {
+        str_span_t sv[SVG_ANIM_MAX_KEYS];
+        tr.key_count = collect_shape_values(attrs, attr_count, is_set_tag, sv);
+        for (uint8_t i = 0u; i < tr.key_count; ++i) {
+            uint8_t key = sv[i].s ? 0xFFu : 0u;
+            for (uint8_t k = 0u; sv[i].s && k < nd->morph_count; ++k) {
+                if (nd->morph_src[k] == (uint16_t)(uintptr_t)sv[i].s) { key = nd->morph_map[k]; break; }
+            }
+            if (key == 0xFFu) tr.key_count = 0u; /* 形が使えない値が 1 つでもあればトラックごと破棄 */
+            tr.vals[i][0] = (float)i;
+            tr.vals[i][1] = (float)key;
+        }
+        if (tr.key_count == 0u) {
+            tl->dropped_tracks++;
+            return;
+        }
+        tr.val_arity = 2u;
+        tr.additive_sum = false;    /* SVG 1.1: パスデータは加算できない */
+        tr.accumulate_sum = false;
     } else if (is_set_tag) {
         if (!a_to) return;
         uint8_t ar = 1u;
@@ -3835,6 +4359,8 @@ static SVG_NOINLINE void parse_anim_element(
 
     if (prop >= SVG_ANIM_XFORM_TRANSLATE && prop <= SVG_ANIM_MOTION) {
         nd->has_xform_anim = true;
+    } else if (prop >= SVG_ANIM_PATH_SHAPE) {
+        nd->has_path_anim = true;
     } else {
         nd->has_style_anim = true;
         switch (prop) {
@@ -4511,6 +5037,7 @@ static SVG_NOINLINE bool emit_markers_for_path(
                                    use_depth, active_use_ids, active_use_count);
 }
 
+
 static bool compile_xml_fragment(
     svg_interpreter_ctx_t *ctx,
     const svg_grad_table_t *grads,
@@ -4636,7 +5163,8 @@ static bool compile_xml_fragment(
             (cur.clip_geom_only && STREQ_CI_LIT(tag_start, tag_len, "clipPath")) ||
             (cur.in_mask_def && STREQ_CI_LIT(tag_start, tag_len, "mask"));
         bool has_opacity_anim = false;
-        bool has_anim_child = (ctx->anim_timeline != NULL && !self_closing && allow_anim && !is_clip_or_mask_root)
+        /* Issue #69: <use> で写した中の要素も、直下に動きがあれば写しごとに専用ノードを作って動かす */
+        bool has_anim_child = (ctx->anim_timeline != NULL && !self_closing && !is_clip_or_mask_root)
                               ? element_has_direct_anim_child(p, end, &has_opacity_anim)
                               : false;
         float parent_opacity = cur.opacity;
@@ -4669,14 +5197,16 @@ static bool compile_xml_fragment(
 
         const xml_attr_t *xf_attr = find_attr(attrs, attr_count, "transform");
         fmat2d_t local_xf = xf_attr ? parse_transform(xf_attr->val, xf_attr->val_len) : fmat_identity();
+        bool opened_anim_node = false;        /* この要素自身がアニメーションの対象か (親は含めない) */
+        fmat2d_t use_shift = fmat_identity(); /* <use x y>。transform の内側に掛かる */
         if (STREQ_CI_LIT(tag_start, tag_len, "use")) {
             float ux = attr_length(attrs, attr_count, "x", vb_w, 0.0f);
             float uy = attr_length(attrs, attr_count, "y", vb_h, 0.0f);
             cur.use_w = attr_length(attrs, attr_count, "width", vb_w, 0.0f);
             cur.use_h = attr_length(attrs, attr_count, "height", vb_h, 0.0f);
             if (ux != 0.0f || uy != 0.0f) {
-                fmat2d_t ut = { 1.0f, 0.0f, 0.0f, 1.0f, ux, uy };
-                local_xf = fmat_mul(local_xf, ut);
+                use_shift.tx = ux;
+                use_shift.ty = uy;
             }
         }
         const xml_attr_t *id_attr = (allow_anim && !is_clip_or_mask_root) ? find_attr(attrs, attr_count, "id") : NULL;
@@ -4738,6 +5268,18 @@ static bool compile_xml_fragment(
                 nid = ctx->next_node_id++;
             }
             if (nid > 0) {
+                bool href_has_op = false;
+                bool is_anim_target = (ctx->anim_timeline != NULL) &&
+                    (has_anim_child ||
+                     (id_attr && id_attr->val_len > 0 &&
+                      svg_has_anim_href_for_id(root_xml, root_xml_len, id_attr->val, id_attr->val_len, &href_has_op)));
+                /* Issue #69: animateTransform は transform を置き換えるので、<use> の x/y はノードの内側に残す。
+                 * 動かさないノードの行列には従来どおり含める (外から NODE_XFORM で動かす利用者のため) */
+                fmat2d_t inner_xf = use_shift;
+                if (!is_anim_target) {
+                    local_xf = fmat_mul(local_xf, use_shift);
+                    inner_xf = fmat_identity();
+                }
                 fmat2d_t node_base = fmat_mul(cur.xform, local_xf);
                 ir_matrix2d_t ir_m = fmat_to_ir(node_base);
                 if (!emit_u8(ctx, IR_OP_BEGIN_NODE) ||
@@ -4746,14 +5288,10 @@ static bool compile_xml_fragment(
                     return false;
                 }
                 cur.node_id = nid;
-                cur.xform = fmat_identity();
+                cur.xform = inner_xf;
                 cur.emitted_begin_node = true;
                 opened_dynamic_node = true;
-                bool href_has_op = false;
-                bool is_anim_target = (ctx->anim_timeline != NULL) &&
-                    (has_anim_child ||
-                     (id_attr && id_attr->val_len > 0 &&
-                      svg_has_anim_href_for_id(root_xml, root_xml_len, id_attr->val, id_attr->val_len, &href_has_op)));
+                opened_anim_node = is_anim_target;
                 bool is_group_elem = STREQ_CI_LIT(tag_start, tag_len, "g") ||
                                      STREQ_CI_LIT(tag_start, tag_len, "use") ||
                                      STREQ_CI_LIT(tag_start, tag_len, "symbol");
@@ -4792,7 +5330,7 @@ static bool compile_xml_fragment(
                 }
             }
         } else {
-            cur.xform = fmat_mul(cur.xform, local_xf);
+            cur.xform = fmat_mul(cur.xform, fmat_mul(local_xf, use_shift));
         }
 
         /* Issue #19: clip-path="url(#id)" 解決 (属性または style 内) */
@@ -5103,6 +5641,9 @@ static bool compile_xml_fragment(
         const fmat2d_t *m = &cur.xform;
         float stroke_scale = fmat_avg_scale(m);
         if (stroke_scale < 1e-4f) stroke_scale = 1.0f;
+        cur.path_length = attr_length(attrs, attr_count, "pathLength", 0.0f, 0.0f);
+        shape_geom_t sg;
+        memset(&sg, 0, sizeof(sg));
 
         if (!cur.hidden && STREQ_CI_LIT(tag_start, tag_len, "rect")) {
             is_shape = true;
@@ -5159,29 +5700,32 @@ static bool compile_xml_fragment(
             float rx, ry;
             if (STREQ_CI_LIT(tag_start, tag_len, "circle")) {
                 rx = ry = attr_length(attrs, attr_count, "r", vb_diag, 0.0f);
-                if (cur.anim_node_idx >= 0 && ctx->anim_timeline &&
+                if (opened_anim_node && cur.anim_node_idx >= 0 && ctx->anim_timeline &&
                     (size_t)cur.anim_node_idx < ctx->anim_timeline->node_count) {
                     svg_anim_node_t *and_nd = &ctx->anim_timeline->nodes[cur.anim_node_idx];
                     and_nd->base_r = rx;
-                    if (rx <= 0.0f) { rx = ry = 1.0f; and_nd->has_xform_anim = true; }
-                    and_nd->geom_ref_r = rx;
+                    /* 塗りだけの円と、外接矩形に付いて動くグラデーションの円は、従来どおり拡大縮小で動かす */
+                    if (cur.has_stroke && cur.fill_grad_idx < 0) {
+                        sg.kind = GEOM_CIRCLE;
+                    } else {
+                        if (rx <= 0.0f) { rx = ry = 1.0f; and_nd->has_xform_anim = true; }
+                        and_nd->geom_ref_r = rx;
+                    }
                 }
             } else {
                 rx = attr_length(attrs, attr_count, "rx", vb_w, 0.0f);
                 ry = attr_length(attrs, attr_count, "ry", vb_h, 0.0f);
             }
-            if (rx > 0.0f && ry > 0.0f) {
-                const float k = 0.5522847498f;
-                float kx = rx * k, ky = ry * k;
+            /* アニメーションの対象なら、半径 0 から育つ場合に備えて形だけは出しておく */
+            if ((rx > 0.0f && ry > 0.0f) || (opened_anim_node && rx >= 0.0f && ry >= 0.0f)) {
+                if (sg.kind != GEOM_CIRCLE) sg.kind = GEOM_ELLIPSE;
+                sg.cx = cx_v; sg.cy = cy_v;
+                sg.g[4] = rx; sg.g[5] = ry;
                 size_t paint_start = ctx->out_len;
                 if (!cur.clip_geom_only && !emit_paint_state(ctx, grads, &cur, stroke_scale)) return false;
+                if (!emit_path_modifiers(ctx, &cur, &sg, stroke_scale, p, end, self_closing, id_attr, root_xml, root_xml_len)) return false;
                 size_t geom_start = ctx->out_len;
-                if (!emit_move_to(ctx, m, cx_v + rx, cy_v)) return false;
-                if (!emit_cubic_to(ctx, m, cx_v + rx, cy_v + ky, cx_v + kx, cy_v + ry, cx_v, cy_v + ry)) return false;
-                if (!emit_cubic_to(ctx, m, cx_v - kx, cy_v + ry, cx_v - rx, cy_v + ky, cx_v - rx, cy_v)) return false;
-                if (!emit_cubic_to(ctx, m, cx_v - rx, cy_v - ky, cx_v - kx, cy_v - ry, cx_v, cy_v - ry)) return false;
-                if (!emit_cubic_to(ctx, m, cx_v + kx, cy_v - ry, cx_v + rx, cy_v - ky, cx_v + rx, cy_v)) return false;
-                if (!emit_u8(ctx, IR_OP_CLOSE_PATH)) return false;
+                if (!emit_shape_geom(ctx, m, &sg)) return false;
                 if (!cur.clip_geom_only && !finalize_shape_path(ctx, grads, &cur, stroke_scale, paint_start, geom_start)) return false;
             }
         } else if (!cur.hidden && STREQ_CI_LIT(tag_start, tag_len, "line")) {
@@ -5193,8 +5737,11 @@ static bool compile_xml_fragment(
             cur.has_fill = false;
             size_t paint_start = ctx->out_len;
             if (!cur.clip_geom_only && !emit_paint_state(ctx, grads, &cur, stroke_scale)) return false;
+            sg.kind = GEOM_LINE;
+            sg.g[0] = x1; sg.g[1] = y1; sg.g[2] = x2; sg.g[3] = y2;
+            if (!emit_path_modifiers(ctx, &cur, &sg, stroke_scale, p, end, self_closing, id_attr, root_xml, root_xml_len)) return false;
             size_t geom_start = ctx->out_len;
-            if (!emit_move_to(ctx, m, x1, y1) || !emit_line_to(ctx, m, x2, y2)) return false;
+            if (!emit_shape_geom(ctx, m, &sg)) return false;
             if (!cur.clip_geom_only && !finalize_shape_path(ctx, grads, &cur, stroke_scale, paint_start, geom_start)) return false;
             if (!cur.clip_geom_only && sp + 1 < IR_MAX_PATH_DEPTH &&
                 !emit_markers_for_line(ctx, grads, defs, root_xml, root_xml_len, &cur, stack, sp,
@@ -5207,21 +5754,15 @@ static bool compile_xml_fragment(
             if (pts && pts->val_len > 0) {
                 size_t paint_start = ctx->out_len;
                 if (!cur.clip_geom_only && !emit_paint_state(ctx, grads, &cur, stroke_scale)) return false;
+                sg.kind = close_it ? GEOM_POLYGON : GEOM_POLYLINE;
+                sg.str = pts->val;
+                sg.len = pts->val_len;
+                if (!emit_path_modifiers(ctx, &cur, &sg, stroke_scale, p, end, self_closing, id_attr, root_xml, root_xml_len)) return false;
                 size_t geom_start = ctx->out_len;
-                const char *pp = pts->val;
-                const char *pe = pts->val + pts->val_len;
-                float px, py;
-                bool first = true;
-                while (parse_float_token(&pp, pe, &px) && parse_float_token(&pp, pe, &py)) {
-                    if (first) {
-                        if (!emit_move_to(ctx, m, px, py)) return false;
-                        first = false;
-                    } else {
-                        if (!emit_line_to(ctx, m, px, py)) return false;
-                    }
-                }
-                if (!first) {
-                    if (close_it && !emit_u8(ctx, IR_OP_CLOSE_PATH)) return false;
+                if (!emit_shape_geom(ctx, m, &sg)) return false;
+                if (ctx->out_len == geom_start) {
+                    ctx->out_len = paint_start; /* 点がない: 修飾命令だけが残ると次のパスに効いてしまう */
+                } else {
                     if (!cur.clip_geom_only && !finalize_shape_path(ctx, grads, &cur, stroke_scale, paint_start, geom_start)) return false;
                     if (!cur.clip_geom_only && sp + 1 < IR_MAX_PATH_DEPTH &&
                         !emit_markers_for_points(ctx, grads, defs, root_xml, root_xml_len, &cur, stack, sp,
@@ -5235,8 +5776,14 @@ static bool compile_xml_fragment(
             if (d_attr && d_attr->val_len > 0) {
                 size_t paint_start = ctx->out_len;
                 if (!cur.clip_geom_only && !emit_paint_state(ctx, grads, &cur, stroke_scale)) return false;
+                sg.kind = GEOM_PATH;
+                sg.str = d_attr->val;
+                sg.len = d_attr->val_len;
+                if (!emit_path_modifiers(ctx, &cur, &sg, stroke_scale, p, end, self_closing, id_attr, root_xml, root_xml_len)) return false;
                 size_t geom_start = ctx->out_len;
-                if (!compile_path_d(ctx, m, d_attr->val, d_attr->val_len)) return false;
+                bool geom_ok = emit_shape_geom(ctx, m, &sg);
+                ctx->arc_fixed_segs = false;
+                if (!geom_ok) return false;
                 if (!cur.clip_geom_only && !finalize_shape_path(ctx, grads, &cur, stroke_scale, paint_start, geom_start)) return false;
                 if (!cur.clip_geom_only && sp + 1 < IR_MAX_PATH_DEPTH &&
                     !emit_markers_for_path(ctx, grads, defs, root_xml, root_xml_len, &cur, stack, sp,
@@ -5297,6 +5844,7 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
     ctx->id_count = 0;
     ctx->glyph_cache_count = 0;
     ctx->last_error = SVG_OK;
+    ctx->arc_fixed_segs = false;
     if (ctx->anim_timeline) {
         svg_anim_timeline_reset(ctx->anim_timeline);
     }

@@ -18,6 +18,9 @@ extern "C" {
 #define SVG_RENDER_MAX_CLIP_DEPTH 4u
 #define SVG_RENDER_MASK_STRIP_H   8u
 #define SVG_RENDER_MAX_MASK_DEPTH 2u
+#ifndef SVG_RENDER_MAX_PATH_NODES
+#define SVG_RENDER_MAX_PATH_NODES 32u /* Interpreter 側の SVG_ANIM_MAX_NODES 以上にする */
+#endif
 
 typedef struct {
     float  x0, y0;
@@ -66,6 +69,9 @@ typedef struct {
     bool                    xform_override[IR_MAX_NODES];
     ir_node_style_payload_t styles[IR_MAX_NODES];
     bool                    style_override[IR_MAX_NODES];
+    /* パス形状の上書きは使うノードが少ないので、ノード番号で引く表ではなく詰めて持つ */
+    ir_node_path_payload_t  paths[SVG_RENDER_MAX_PATH_NODES];
+    uint16_t                path_count;
 } svg_render_node_table_t;
 
 /* 任意のロックフック（FreeRTOS mutex 等）。NULL なら単一タスク前提でロックしない。 */
@@ -191,10 +197,10 @@ void svg_renderer_attach_ir_buffers(
 void svg_renderer_set_lock(svg_renderer_ctx_t *ctx, svg_renderer_lock_fn lock, svg_renderer_lock_fn unlock, void *arg);
 
 /**
- * 動的パラメータ更新パケット (IR_PKT_SCENE_FULL, NODE_XFORM, NODE_STYLE, FRAME_COMMIT) を
+ * 動的パラメータ更新パケット (IR_PKT_SCENE_FULL, NODE_XFORM, NODE_STYLE, NODE_PATH, FRAME_COMMIT) を
  * CRC32検証のうえ適用する。
  *  - SCENE_FULL : 裏スロットへ書き込み、そのスロットの上書き表を初期化。未適用の COMMIT は取り消す（最新優先）。
- *  - NODE_XFORM / NODE_STYLE : 最新シーン（未表示の新シーンがあれば裏、なければ表）の上書き表へ反映。
+ *  - NODE_XFORM / NODE_STYLE / NODE_PATH : 最新シーン（未表示の新シーンがあれば裏、なければ表）の上書き表へ反映。
  *  - FRAME_COMMIT : 切替を予約するだけ。実際の A/B 切替は次の svg_renderer_render_active() 冒頭。
  */
 bool svg_renderer_apply_packet(svg_renderer_ctx_t *ctx, const uint8_t *pkt_buf, size_t pkt_len);

@@ -89,6 +89,10 @@ typedef struct {
     uint8_t  last_stroke_cap;
     uint8_t  last_stroke_join;
     q16_16_t last_miter_limit;
+
+    /* 形のアニメーションの対象を出力している間だけ true: 円弧を常に 4 本の三次ベジェにして、
+     * 角度が違っても命令の並びがそろうようにする */
+    bool     arc_fixed_segs;
 } svg_interpreter_ctx_t;
 
 void svg_interpreter_init(svg_interpreter_ctx_t *ctx, uint8_t *out_buf, size_t out_cap);

@@ -471,6 +471,73 @@ bool svg_anim_eval_node(
     return true;
 }
 
+static void path_add_term(ir_node_path_payload_t *p, uint8_t key, float weight) {
+    q16_16_t w = anim_clamp_q16(weight);
+    if (key == 0u || key == 0xFFu || w == 0) return;
+    for (uint8_t i = 0u; i < p->term_count; ++i) {
+        if (p->key[i] == key) {
+            p->weight[i] += w; /* 同じ形どうしの補間 (1-f, f)。合計は 1 以下 */
+            return;
+        }
+    }
+    if (p->term_count >= IR_MORPH_MAX_TERMS) return;
+    p->key[p->term_count] = key;
+    p->weight[p->term_count++] = w;
+}
+
+bool svg_anim_eval_node_path(
+    const svg_anim_timeline_t *tl,
+    size_t node_idx,
+    float t_ms,
+    ir_node_path_payload_t *out_path
+) {
+    if (!tl || !out_path || node_idx >= tl->node_count) return false;
+    const svg_anim_node_t *nd = &tl->nodes[node_idx];
+    if (!nd->has_path_anim) return false;
+
+    uint8_t shape_a = 0u, shape_b = 0u;
+    float   shape_f = 0.0f;
+    float   geom[SVG_ANIM_GEOM_ATTRS];
+    memcpy(geom, nd->base_geom, sizeof(geom));
+    float   dash_offset = nd->base_dash_offset;
+
+    for (size_t i = 0; i < tl->track_count; ++i) {
+        const svg_anim_track_t *tr = &tl->tracks[i];
+        if ((size_t)tr->node_idx != node_idx || tr->prop < SVG_ANIM_PATH_SHAPE) continue;
+        float v[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        if (!eval_track(tr, t_ms, v)) continue;
+        if (tr->prop == SVG_ANIM_PATH_SHAPE) {
+            /* vals[k] = { k, 形の番号 }。v[0] の整数部が区間、小数部が補間の割合 */
+            uint8_t last = (uint8_t)(tr->key_count - 1u);
+            uint8_t k = (v[0] > 0.0f) ? (uint8_t)v[0] : 0u;
+            if (k > last) k = last;
+            shape_a = (uint8_t)tr->vals[k][1];
+            shape_b = (k < last) ? (uint8_t)tr->vals[k + 1u][1] : shape_a;
+            shape_f = v[0] - (float)k;
+            if (shape_f < 0.0f || k == last) shape_f = 0.0f;
+        } else if (tr->prop == SVG_ANIM_PATH_DASHOFFSET) {
+            dash_offset = tr->additive_sum ? (dash_offset + v[0]) : v[0];
+        } else {
+            float *g = &geom[tr->prop - SVG_ANIM_PATH_X1];
+            *g = tr->additive_sum ? (*g + v[0]) : v[0];
+            if (tr->prop >= SVG_ANIM_PATH_RX && *g < 0.0f) *g = 0.0f;
+        }
+    }
+
+    memset(out_path, 0, sizeof(*out_path));
+    out_path->node_id = nd->node_id;
+    path_add_term(out_path, shape_a, 1.0f - shape_f);
+    path_add_term(out_path, shape_b, shape_f);
+    for (uint8_t i = 0u; i < SVG_ANIM_GEOM_ATTRS; ++i) {
+        path_add_term(out_path, nd->geom_key[i], geom[i] - nd->base_geom[i]);
+    }
+    if (nd->has_dash) {
+        out_path->flags |= IR_PATH_FLAG_DASH_OFFSET;
+        out_path->dash_offset = anim_clamp_q16(dash_offset * nd->dash_scale);
+    }
+    return true;
+}
+
 int svg_anim_step(
     svg_anim_timeline_t *tl,
     float t_ms,
@@ -516,6 +583,19 @@ int svg_anim_step(
                 if (plen == 0u || !sink(pkt_scratch, plen, user_arg)) return -1;
                 nd->last_style = st;
                 nd->has_emitted_style = true;
+                sent++;
+            }
+        }
+
+        ir_node_path_payload_t pp;
+        if (svg_anim_eval_node_path(tl, i, t_ms, &pp)) {
+            if (force_all || !nd->has_emitted_path || memcmp(&pp, &nd->last_path, sizeof(pp)) != 0) {
+                size_t plen = ir_packet_pack(pkt_scratch, pkt_scratch_cap,
+                                             IR_PKT_NODE_PATH, tl->packet_seq++,
+                                             (const uint8_t *)&pp, sizeof(pp));
+                if (plen == 0u || !sink(pkt_scratch, plen, user_arg)) return -1;
+                nd->last_path = pp;
+                nd->has_emitted_path = true;
                 sent++;
             }
         }

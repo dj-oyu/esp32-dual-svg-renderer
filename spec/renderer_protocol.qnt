@@ -1,6 +1,6 @@
 // -*- mode: Bluespec; -*-
 /**
- * Renderer-side protocol state machine, protocol v3
+ * Renderer-side protocol state machine, protocol v5
  * (renderer/renderer.c: svg_renderer_apply_packet / svg_renderer_render_active).
  *
  * Design under verification ("frame-boundary swap"):
@@ -9,8 +9,10 @@
  *    superseded before it was ever shown: frame drop, latest wins).
  *  - FRAME_COMMIT only sets `requested`; the actual A/B swap happens at the
  *    start of the next render (vsync-style), under the caller's lock.
- *  - NODE_XFORM/STYLE are addressed to the interpreter's newest scene, so they
+ *  - NODE_XFORM/STYLE/PATH are addressed to the interpreter's newest scene, so they
  *    go to the back slot's table while a scene is pending, else to the active one.
+ *    All three are the single `nodeUpdate` action here: they differ only in which
+ *    column of the per-slot table they write.
  *  - Overrides are per slot, so node_ids (restarting at 1 per compile) never
  *    leak across scenes.
  *

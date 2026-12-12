@@ -15,13 +15,14 @@
 
 ### 公理3: 動的パラメータのバインディング (Zero-Recompile Animation)
 - アニメーションや状態変化のためにSVG全体の再コンパイル・再送信を行わない。
-- `id="..."` 付きノードに `node_id` を割り当て、`IR_PKT_NODE_XFORM`（28Bペイロード: 2Dアフィン行列）または `IR_PKT_NODE_STYLE`（16Bペイロード: Fill/Stroke色・線幅）のみで更新する。
+- `id="..."` 付きノードに `node_id` を割り当て、`IR_PKT_NODE_XFORM`（28Bペイロード: 2Dアフィン行列）、`IR_PKT_NODE_STYLE`（16Bペイロード: Fill/Stroke色・線幅）、`IR_PKT_NODE_PATH`（28Bペイロード: 形の混合係数・破線位相）のみで更新する。
+- 形の変化（`d` / `points` / `x1`〜`y2` / `rx` / `ry`）は、各キーの形を元の形との差分として `IR_OP_PATH_MORPH` に一度だけ載せ、以後は混合係数だけを送る。
 
 ### 公理4: ゼロヒープ描画・省スタック・ダブルバッファリング (Zero-Heap & Double Buffering)
 - Renderer描画ループ中の動的メモリ確保（`malloc`, `calloc`, `realloc`）を**全面禁止**（`tests/test_harness.c` の `-Wl,--wrap=malloc` で機械検証）。
 - エッジ・交点・ストローク作業領域はスタックではなく `svg_renderer_ctx_t` 内に静的/PSRAM事前確保し、描画関数のスタック消費を **1KB未満** に抑える。
 - IRシーンはA/Bダブルバッファ構成とし、`IR_PKT_SCENE_FULL` は裏バッファ（とその上書き表の初期化）へ書き込み、`IR_PKT_FRAME_COMMIT` は切替を**予約**するだけで、実際の表裏切替は次の `svg_renderer_render_active()` 冒頭（フレーム境界）でのみ行う。描画中の表スロットへは決して書き込まない。
-- ノード上書き表（XFORM/STYLE）はA/Bスロットごとに持つ。`node_id` はコンパイルごとに1から振り直されるため、シーンをまたいで共有しない。
+- ノード上書き表（XFORM/STYLE/PATH）はA/Bスロットごとに持つ。`node_id` はコンパイルごとに1から振り直されるため、シーンをまたいで共有しない。
 - 受信と描画を別タスクで動かす場合は `svg_renderer_set_lock()` でロックを登録する。以上の状態機械は `spec/renderer_protocol.qnt` が正本であり、変更時は先に Quint モデルを更新・検査する。
 
 ### 公理5: 解像度非依存ビューポート適合 (Resolution-Independent ViewBox Fitting)
