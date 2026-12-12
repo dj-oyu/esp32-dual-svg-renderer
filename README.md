@@ -79,6 +79,17 @@ git submodule add https://github.com/dj-oyu/esp32-dual-svg-renderer.git componen
 - **アンチエイリアス（ON/OFF 切替）**: `svg_renderer_set_antialias(&ctx, true)` で 1 行静的スクラッチによる解析的面積被覆 AA（`font-rs` 方式）と 1px 距離フェザリング・ストローク AA を有効化できます（ゼロヒープ）。
 - **グラデーション**: 塗り・線・文字のどれにも使えます。文字の `objectBoundingBox` は、ひとまとまりの文字の幅と行の高さです。幅か高さが 0 の線は、仕様では描かれませんが、その向きを 1 とみなして塗ります。`svg_renderer_set_dither(&ctx, true)` で、RGB565 の縞を目立たなくするディザが掛かります（既定は OFF）。
 - **帯（バンド）描画 & バイトスワップ**: `svg_renderer_render_active_band()` で `320×10` などの帯バッファへフルフレームとビット一致で描画でき、`svg_renderer_set_byte_swap(&ctx, true)` で SPI LCD 向け Big-Endian RGB565 出力に対応します。
+- **変わった所だけの描画と、2 つのコア**: `svg_renderer_render_changes()` は、前のコマから変わった所だけを描きます。離れた部品が動いたときは、間の動いていない所を描き直しません。範囲を自分で分けて描くこともできます。
+  ```c
+  svg_rect_t r[8]; size_t n;
+  svg_renderer_begin_changes(&ctx, 0x0000, r, 8, &n);       // 描き直す範囲。互いに重ならない
+  // どのコアが、どの範囲を、どの順で描いてもよい。さらに細かく分けてもよい
+  svg_renderer_render_rect(&ctx, &scratch[core], r[i]);     // 作業場所はコアごとに 1 つ (NULL なら ctx の中)
+  ```
+  - `svg_render_scratch_t` は、使い始める前に 1 度だけ 0 で埋めます。内蔵 RAM に置くと速くなります。
+  - 動きのパケットは、描いている途中で受け取ってもかまいません。そのコマには混ざらず、次のコマで描かれます。
+  - 別の画面がフレームバッファを書き換えたら、`svg_renderer_invalidate()` を呼ぶと、次に全部を描きます。
+  - `SVG_RENDER_GRAD_LUTS`（既定 2）は、残しておくグラデーションの色の表の数です。1 つ約 3 KB で、色の組み合わせが多い絵では増やすと速くなります。
 - **アニメーション（`<animate>` / `<animateTransform>` / `<animateMotion>` / `<set>`）**: `svg_interpreter_set_anim_timeline()` を登録してコンパイルし、`svg_anim_step()` を呼ぶたびに変化したノードの小さなパケットだけが出ます（シーンの再送なし）。変形・色・不透明度・線幅・位置と大きさに加えて、次も動きます。
   - **線の形**: `<path>` の `d`、`<polyline>` / `<polygon>` の `points`、`<line>` の `x1` `y1` `x2` `y2`、`<ellipse>` の `rx` `ry`、線のある `<circle>` の `r`（線の太さは変わりません）。SVG 1.1 のとおり、値どうしで命令の種類と数がそろっている必要があります（そろわない指定は捨てて `dropped_tracks` に数えます）。1 図形あたり値は合計 24 個まで。
   - **破線**: `stroke-dashoffset`。`pathLength` も使えるので、`pathLength="1" stroke-dasharray="1"` で長さを測らずに「線が描かれていく」動きを書けます。

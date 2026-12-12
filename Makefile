@@ -42,7 +42,7 @@ test: $(HARNESS_BIN) $(PROPS_BIN)
 spec-sim:
 	$(QUINT) typecheck $(SPEC)
 	$(QUINT) run $(SPEC) --invariant=safety --max-samples=$(QUINT_SAMPLES) --max-steps=$(QUINT_STEPS)
-	@for w in witnessNoSceneShown witnessNoTornCandidate; do \
+	@for w in witnessNoSceneShown witnessNoTornCandidate witnessNoUpdateWhileDrawing; do \
 	  if $(QUINT) run $(SPEC) --invariant=$$w --max-samples=$(QUINT_SAMPLES) --max-steps=$(QUINT_STEPS) >/dev/null 2>&1; then \
 	    echo "[FAIL] witness $$w not reached: model is vacuous"; exit 1; \
 	  else echo "[PASS] witness $$w reachable"; fi; done
