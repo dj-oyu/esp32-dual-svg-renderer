@@ -87,6 +87,12 @@ void svg_pie_mix_flat(uint16_t *row, int32_t x0, int32_t x1, const svg_mix_flat_
 void svg_pie_mix_line_c(uint16_t *dst, size_t blocks, const uint16_t *const *ends, uint32_t y, bool opaque);
 void svg_pie_mix_flat_c(uint16_t *dst, size_t blocks, const svg_mix_flat_t *f);
 
+/** 行 y のしきい値 (x の下 3 bit で引く)。色の 1 段より小さい端数に足してから切り捨てる。dither が false なら四捨五入 */
+typedef struct {
+    uint16_t SVG_PIE_ALIGN16 r[8], g[8], b[8];
+} svg_dither_row_t;
+const svg_dither_row_t *svg_pie_dither_row(uint32_t y, bool dither);
+
 /** 1 画素。x と y はしきい値を選ぶ */
 uint16_t svg_pie_mix_pixel(uint16_t d, const svg_mix_t mix, uint32_t x, uint32_t y);
 

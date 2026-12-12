@@ -78,6 +78,20 @@ git submodule add https://github.com/dj-oyu/esp32-dual-svg-renderer.git componen
 - **スタイルと座標**: `<style>` の規則（`*`・要素名・`.class`・`#id` と、それをつないだもの。子孫セレクタ・疑似クラス・`@` 規則は飛ばします）、`transform-origin`（`viewBox` 基準）、CSS の `transform`、単位 `px` `pt` `pc` `mm` `cm` `in` `em` `ex` `rem`、入れ子の `<svg>`（はみ出しは切りません）、CSS の名前付きの色 148 個。
 - **アンチエイリアス（ON/OFF 切替）**: `svg_renderer_set_antialias(&ctx, true)` で 1 行静的スクラッチによる解析的面積被覆 AA（`font-rs` 方式）と 1px 距離フェザリング・ストローク AA を有効化できます（ゼロヒープ）。
 - **グラデーション**: 塗り・線・文字のどれにも使えます。文字の `objectBoundingBox` は、ひとまとまりの文字の幅と行の高さです。幅か高さが 0 の線は、仕様では描かれませんが、その向きを 1 とみなして塗ります。`svg_renderer_set_dither(&ctx, true)` で、RGB565 の縞を目立たなくするディザが掛かります（既定は OFF）。
+  - `color-interpolation="linearRGB"` も効きます。赤から緑のような補色どうしでも、途中の色が暗くくすみません（初期値は仕様どおり `sRGB`）。
+- **まとめて掛ける不透明度**: `<g opacity>` や、塗りと線のある図形の `opacity` は、重ねた結果に 1 度だけ掛かります。重なった所の下の図形は透けません。`<animate>` でも同じです。色と濃さの層は作らず、下地の写しに直接描いてから下地と混ぜます。
+- **フィルター（`<filter>` と、CSS の `filter: blur() drop-shadow() opacity()`）**: ぼかし・光・影・ゆがみが使えます。
+  ```c
+  // Renderer 側。ぼかした絵の置き場所を渡す (PSRAM でよい)。渡さなければ、ぼかす重ねは省く
+  svg_renderer_set_filter_memory(&ctx, memory, bytes, &scratch[0]);
+  ```
+  - 使える部品: `feGaussianBlur` `feOffset` `feDropShadow` `feFlood` `feMerge` `feTurbulence` `feDisplacementMap`（`in2` が `feTurbulence` のとき）、`feColorMatrix`（`matrix`。色は 1 色に替える指定、濃さは倍率とずらし）、`feComponentTransfer` の `feFuncA`、`feComposite` の `over` と、`feFlood` を形で切り抜く `in`、`feBlend`（どの `mode` でも普通に重ねる）。知らない部品は飛ばし、何も残らなければ元の絵をそのまま描きます。重ねは 4 枚まで、フィルターの入れ子は 2 段まで。
+  - 色を混ぜるぼかしは、仕様の初期値どおり光の強さ（`linearRGB`）で混ぜます。影や 1 色の光は濃さだけを計算するので、色つきより軽くなります。
+  - 標準偏差が画面の 3.2 画素を超えると、2 倍ごとに絵を縦横半分に縮めてぼかします。強いぼかしほど、計算する画素が減ります。置き場所が足りなければ、さらに縮めます。
+  - ぼかした絵は、中身が変わらない限り作り直しません。位置だけが動くときも使い回します。
+  - ゆがみ（`feTurbulence` + `feDisplacementMap`。手描き風の揺れ）は、画素ではなく線の形を動かします。そのため線の太さは変わらず、ぎざぎざにもなりません。ノイズは仕様の計算どおりで、`seed` が同じなら同じ形です。
+  - `stdDeviation` `dx` `dy` `scale` `baseFrequency` `seed` は `<animate>` で動きます。
+  - 仕様との違い: 縦と横で強さの違うぼかしを、回した図形に掛けても、ぼかす向きは画面の縦横のままです。
 - **帯（バンド）描画 & バイトスワップ**: `svg_renderer_render_active_band()` で `320×10` などの帯バッファへフルフレームとビット一致で描画でき、`svg_renderer_set_byte_swap(&ctx, true)` で SPI LCD 向け Big-Endian RGB565 出力に対応します。
 - **変わった所だけの描画と、2 つのコア**: `svg_renderer_render_changes()` は、前のコマから変わった所だけを描きます。離れた部品が動いたときは、間の動いていない所を描き直しません。範囲を自分で分けて描くこともできます。
   ```c
@@ -98,7 +112,7 @@ git submodule add https://github.com/dj-oyu/esp32-dual-svg-renderer.git componen
   - 差分の表の分だけ IR が増えます（1 つの形につき 1 点 4 バイト）。1 シーンの上限は `IR_MAX_BUFFER_BYTES` です。
 - **ストリーミング COBS 受信**: `ir_cobs_rx_feed()` に UART/SPI/USB-CDC の任意長チャンクを流し込むだけで、フレーム切り出しとオーバーフロー再同期をゼロヒープで行えます。
 - **ESP32-S3 PIE (128-bit SIMD) 高速化**: `CONFIG_IDF_TARGET_ESP32S3` ビルド時、背景クリア・不透明塗り (`svg_pie_fill_u16`)、定数アルファ合成 (`svg_pie_blend_const_rgb565`)、AA ピクセル別アルファ合成 (`svg_pie_blend_alpha_rgb565`) を 8 ピクセル並列の PIE アセンブリで自動実行します（スカラー版とビット単位完全一致、非 S3 環境は C99 フォールバック）。
-- **ESP32-P4 PIE (128-bit SIMD, v3 シリコンの xespv 2.2) 高速化**: ディザつきグラデーション・半透明の単色・不透明塗りを 8 ピクセルずつ混ぜます。実測で 1 ピクセルあたり、下地と混ぜるグラデーション 6.3 サイクル、不透明なグラデーション 3.9、単色 2.8（同じ計算の C は 92 / 72 / 25）。結果は C 版 (`svg_pie_mix_*_c`) とビット単位で同じです。ディザつきのグラデーションは、色の折れ目をまたがない所だけ、8 ピクセルを直線で結びます。
+- **ESP32-P4 PIE (128-bit SIMD, v3 シリコンの xespv 2.2) 高速化**: ディザつきグラデーション・半透明の単色・不透明塗りを 8 ピクセルずつ混ぜます。実測で 1 ピクセルあたり、下地と混ぜるグラデーション 6.3 サイクル、不透明なグラデーション 3.9、単色 2.8（同じ計算の C は 92 / 72 / 25）。ぼかしの積和は、係数 1 つ・1 画素あたり 8 bit で 0.4 サイクル、16 bit で 0.7（C は 10）、絵を重ねる計算は 11.5（C は 54）、まとめて掛ける不透明度は 11.0（C は 55。どちらも平均 100 画素の行で、はしの端数を含む）。結果は C 版 (`svg_pie_mix_*_c`) とビット単位で同じです。ディザつきのグラデーションは、色の折れ目をまたがない所だけ、8 ピクセルを直線で結びます。
 
 ## スキル・ファミリー (`.claude/skills/`)
 
@@ -115,8 +129,8 @@ git submodule add https://github.com/dj-oyu/esp32-dual-svg-renderer.git componen
 本ライブラリはヒープ確保を一切行わない代わりに、`svg_interpreter_ctx_t`・`svg_anim_timeline_t`・`svg_renderer_ctx_t` は呼び出し側が静的領域または PSRAM に確保し、関数ローカルのスタック消費を最小限に抑えています。
 
 - **Interpreter (`svg_interpreter_compile_svg`)**: 1 回の呼び出しで約 **5.5 KB**（32-bit ESP32-S3 / `-O2` 換算、x86_64 `-O2` で 7,024 B）。`<use>` / `<clipPath>` / `<mask>` が 1 段ネストするごとに `compile_xml_fragment` が約 1.2〜1.7 KB 積み上がるため、呼び出しタスクのスタックは **16 KB 以上**（深い `<use>` 入れ子を扱う場合は 24 KB 以上）を推奨します。
-- **Renderer (`svg_renderer_render_active` / `render_ir_band`)**: 本体 `render_ir_rect_core` は約 **1.4 KB**、`compute_node_bboxes` は約 **0.9 KB** です。タスクスタック **8 KB 以上** で動作します。
-- **CI ガード**: `make stack-check`（`-fstack-usage`）により、`svg_interpreter_compile_svg` ≤ 7,168 B、`compile_xml_fragment` ≤ 2,048 B、`render_ir_rect_core` ≤ 2,048 B を毎 push / PR で自動検証します。
+- **Renderer (`svg_renderer_render_active` / `render_ir_band`)**: 本体 `render_part` は約 **1.9 KB**（x86_64 `-O2`。フィルターとマスクは、入れ子 1 段ごとにもう 1 回積み上がります）、`compute_node_bboxes` は約 **0.9 KB** です。タスクスタック **8 KB 以上** で動作します。
+- **CI ガード**: `make stack-check`（`-fstack-usage`）により、`svg_interpreter_compile_svg` ≤ 7,168 B、`compile_xml_fragment` ≤ 2,048 B、`render_part` ≤ 2,048 B を毎 push / PR で自動検証します。
 
 ## 検証の3層構成
 

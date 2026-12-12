@@ -583,6 +583,25 @@ static const mix_row_t SVG_PIE_ALIGN16 k_mix_rows[8] = {
 };
 
 #undef ROW
+#define ROW(...) { T8(TR, __VA_ARGS__), T8(TG, __VA_ARGS__), T8(TB, __VA_ARGS__) }
+
+static const svg_dither_row_t SVG_PIE_ALIGN16 k_dither_rows[9] = {
+    ROW( 0, 32,  8, 40,  2, 34, 10, 42),
+    ROW(48, 16, 56, 24, 50, 18, 58, 26),
+    ROW(12, 44,  4, 36, 14, 46,  6, 38),
+    ROW(60, 28, 52, 20, 62, 30, 54, 22),
+    ROW( 3, 35, 11, 43,  1, 33,  9, 41),
+    ROW(51, 19, 59, 27, 49, 17, 57, 25),
+    ROW(15, 47,  7, 39, 13, 45,  5, 37),
+    ROW(63, 31, 55, 23, 61, 29, 53, 21),
+    { R8(1024), R8(16), R8(64) },
+};
+
+#undef ROW
+
+const svg_dither_row_t *svg_pie_dither_row(uint32_t y, bool dither) {
+    return &k_dither_rows[dither ? (y & 7u) : 8u];
+}
 
 static inline uint16_t mix_565(uint32_t d, uint32_t k, uint32_t r, uint32_t g, uint32_t b) {
     r += ((d & 0xF800u) * k) >> 7;

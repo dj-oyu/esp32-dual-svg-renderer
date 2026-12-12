@@ -3892,6 +3892,135 @@ static void test_fast_paths_keep_the_picture(void) {
     printf("[PASS] 37. Fast gradient spans, off-band edges and round joins keep the picture verified.\n");
 }
 
+/* 不透明度のまとめ掛け、ぼかし、影、ゆがみ、linearRGB の色を、式で求めた値と比べる */
+#define FX_T_W 120
+#define FX_T_H 80
+static uint8_t fx_t_memory[256 * 1024];
+static bool apply_fx_packet(const uint8_t *pkt, size_t len, void *arg) {
+    return svg_renderer_apply_packet((svg_renderer_ctx_t *)arg, pkt, len);
+}
+
+static void fx_render(const char *body, uint16_t *fb, size_t memory, svg_anim_timeline_t *tl, float t_ms) {
+    static uint8_t ir[8192], slot[2][8192], pkt[8400];
+    static svg_interpreter_ctx_t ic;
+    static svg_renderer_ctx_t rc;
+    static char svg[4096];
+    const int n = snprintf(svg, sizeof(svg), "<svg viewBox='0 0 120 80'>%s</svg>", body);
+    assert(n > 0 && (size_t)n < sizeof(svg));
+    svg_interpreter_init(&ic, ir, sizeof(ir));
+    if (tl) svg_interpreter_set_anim_timeline(&ic, tl);
+    assert(svg_interpreter_compile_svg(&ic, svg, (size_t)n));
+    svg_renderer_init(&rc, fb, FX_T_W, FX_T_H);
+    svg_renderer_attach_ir_buffers(&rc, slot[0], slot[1], sizeof(slot[0]));
+    svg_renderer_set_antialias(&rc, true);
+    if (memory > 0u) svg_renderer_set_filter_memory(&rc, fx_t_memory, memory, NULL);
+    g_forbid_heap = true;
+    size_t len = svg_interpreter_build_scene_packet(pkt, sizeof(pkt), ir, ic.out_len);
+    assert(len > 0u && svg_renderer_apply_packet(&rc, pkt, len));
+    len = ir_packet_pack(pkt, sizeof(pkt), IR_PKT_FRAME_COMMIT, 0, NULL, 0);
+    assert(svg_renderer_apply_packet(&rc, pkt, len));
+    if (tl) assert(svg_anim_step(tl, t_ms, true, true, pkt, sizeof(pkt), apply_fx_packet, &rc) >= 0);
+    assert(svg_renderer_render_active(&rc, 0xFFFFu));
+    g_forbid_heap = false;
+}
+
+static int fx_r(const uint16_t *fb, int x, int y) { return (fb[y * FX_T_W + x] >> 11) * 255 / 31; }
+static int fx_g(const uint16_t *fb, int x, int y) { return ((fb[y * FX_T_W + x] >> 5) & 63) * 255 / 63; }
+static int fx_b(const uint16_t *fb, int x, int y) { return (fb[y * FX_T_W + x] & 31) * 255 / 31; }
+static bool fx_near(const uint16_t *fb, int x, int y, int r, int g, int b, int tol) {
+    const bool ok = abs(fx_r(fb, x, y) - r) <= tol && abs(fx_g(fb, x, y) - g) <= tol && abs(fx_b(fb, x, y) - b) <= tol;
+    if (!ok) printf("(%d,%d) is %d %d %d, expected %d %d %d\n", x, y, fx_r(fb, x, y), fx_g(fb, x, y), fx_b(fb, x, y), r, g, b);
+    return ok;
+}
+
+static void test_opacity_groups_and_filters(void) {
+    static uint16_t fb[FX_T_W * FX_T_H], fb2[FX_T_W * FX_T_H];
+    static svg_anim_timeline_t tl;
+
+    /* 重なる 2 つに opacity=.5: 重なった所に下の赤は透けない */
+    fx_render("<g opacity='.5'><rect x='10' y='10' width='40' height='40' fill='#f00'/><rect x='30' y='10' width='40' height='40' fill='#00f'/></g>"
+              "<circle cx='95' cy='30' r='15' fill='#0f0' stroke='#000' stroke-width='10' opacity='.5'/>", fb, 0u, NULL, 0.0f);
+    assert(fx_near(fb, 20, 30, 255, 128, 128, 9) && fx_near(fb, 40, 30, 128, 128, 255, 9) && fx_near(fb, 60, 30, 128, 128, 255, 9));
+    assert(fx_near(fb, 95, 30, 128, 255, 128, 9) && fx_near(fb, 95, 17, 128, 128, 128, 9)); /* 線の内側の半分に塗りが透けない */
+    /* 動く不透明度も、まとめて掛かる */
+    fx_render("<g opacity='1'><animate attributeName='opacity' from='1' to='0' dur='1s'/><rect x='10' y='10' width='40' height='40' fill='#f00'/>"
+              "<rect x='30' y='10' width='40' height='40' fill='#00f'/></g>", fb, 0u, &tl, 500.0f);
+    assert(fx_near(fb, 40, 30, 128, 128, 255, 9));
+
+    /* ぼかした縁は、境目で半分になり、左右対称。離れれば元のまま */
+    const char *blur = "<defs><filter id='b' x='-50%' y='-50%' width='200%' height='200%'><feGaussianBlur stdDeviation='4'/></filter></defs>"
+                       "<rect x='40' y='20' width='40' height='40' filter='url(#b)'/>";
+    fx_render(blur, fb, sizeof(fx_t_memory), NULL, 0.0f);
+    assert(fx_near(fb, 60, 40, 0, 0, 0, 9) && fx_near(fb, 20, 40, 255, 255, 255, 9));
+    const int edge = (fx_g(fb, 39, 40) + fx_g(fb, 40, 40)) / 2;
+    assert(edge > 118 && edge < 138);
+    assert(abs(fx_g(fb, 36, 40) - 255 * 809 / 1000) <= 12); /* 縁から 3.5 画素: 正規分布の 0.809 */
+    for (int d = 0; d < 14; ++d) assert(abs(fx_g(fb, 39 - d, 40) - fx_g(fb, 80 + d, 40)) <= 12);
+    /* 置き場所がなければ、ぼかさずに描く */
+    fx_render(blur, fb2, 0u, NULL, 0.0f);
+    assert(fx_near(fb2, 42, 40, 0, 0, 0, 0) && fx_near(fb2, 37, 40, 255, 255, 255, 0));
+    /* 置き場所が小さければ、粗くして描く */
+    fx_render(blur, fb2, 700u, NULL, 0.0f);
+    assert(fx_near(fb2, 60, 40, 0, 0, 0, 40) && fx_g(fb2, 37, 40) < 250);
+
+    /* 赤と緑をぼかした境目: 光の強さで混ぜる (初期値) と 188、画面の値のままだと 128 */
+    for (int linear = 0; linear < 2; ++linear) {
+        char s[400];
+        snprintf(s, sizeof(s), "<filter id='b' color-interpolation-filters='%s'><feGaussianBlur stdDeviation='5'/></filter>"
+                 "<g filter='url(#b)'><rect x='10' y='5' width='50' height='70' fill='#f00'/><rect x='60' y='5' width='50' height='70' fill='#0f0'/></g>",
+                 linear ? "linearRGB" : "sRGB");
+        fx_render(s, fb, sizeof(fx_t_memory), NULL, 0.0f);
+        const int want = linear ? 188 : 128;
+        assert(abs((fx_r(fb, 59, 40) + fx_r(fb, 60, 40)) / 2 - want) <= 14 && abs((fx_g(fb, 59, 40) + fx_g(fb, 60, 40)) / 2 - want) <= 14);
+        /* グラデーションの中間も同じ */
+        snprintf(s, sizeof(s), "<linearGradient id='g' color-interpolation='%s'><stop stop-color='#f00'/><stop offset='1' stop-color='#0f0'/></linearGradient>"
+                 "<rect width='120' height='80' fill='url(#g)'/>", linear ? "linearRGB" : "sRGB");
+        fx_render(s, fb, 0u, NULL, 0.0f);
+        assert(fx_near(fb, 60, 40, want, want, 0, 9) && fx_near(fb, 0, 40, 255, 0, 0, linear ? 24 : 9));
+    }
+
+    /* 影: ずらした所に、指定した色と濃さで出る。元の絵は上に残る */
+    fx_render("<rect x='20' y='20' width='40' height='30' fill='#ff0' filter='drop-shadow(10px 10px 0 rgba(0,0,255,.5))'/>", fb, sizeof(fx_t_memory), NULL, 0.0f);
+    assert(fx_near(fb, 30, 30, 255, 255, 0, 4) && fx_near(fb, 65, 55, 128, 128, 255, 9) && fx_near(fb, 25, 55, 255, 255, 255, 0));
+
+    /* らくがき: 線は動くが、scale の半分より遠くへは行かない。scale=0 は元のまま */
+    const char *line = "<path d='M10 40H110' stroke='#000' stroke-width='2'/>";
+    char s[512];
+    fx_render(line, fb2, 0u, NULL, 0.0f);
+    for (int scale = 0; scale <= 20; scale += 20) {
+        snprintf(s, sizeof(s), "<filter id='w' filterUnits='userSpaceOnUse' x='0' y='0' width='120' height='80'><feTurbulence baseFrequency='.05' numOctaves='2' type='fractalNoise'/>"
+                 "<feDisplacementMap in='SourceGraphic' scale='%d' xChannelSelector='R' yChannelSelector='G'/></filter><g filter='url(#w)'>%s</g>", scale, line);
+        fx_render(s, fb, 0u, NULL, 0.0f);
+        if (scale == 0) {
+            assert(memcmp(fb, fb2, sizeof(fb)) == 0);
+            continue;
+        }
+        assert(memcmp(fb, fb2, sizeof(fb)) != 0);
+        size_t dark = 0u;
+        for (int y = 0; y < FX_T_H; ++y) for (int x = 0; x < FX_T_W; ++x) {
+            if (fx_g(fb, x, y) > 200) continue;
+            dark++;
+            assert(y >= 40 - 12 && y <= 40 + 12);
+        }
+        assert(dark > 150u);
+    }
+
+    /* <animate> で stdDeviation を動かす */
+    const char *grow = "<filter id='b' x='-1' y='-1' width='3' height='3'><feGaussianBlur stdDeviation='0'><animate attributeName='stdDeviation' from='0' to='8' dur='1s'/></feGaussianBlur></filter>"
+                       "<rect x='50' y='30' width='20' height='20' filter='url(#b)'/>";
+    fx_render(grow, fb, sizeof(fx_t_memory), &tl, 0.0f);
+    assert(tl.dropped_tracks == 0u && tl.track_count == 1u);
+    assert(fx_near(fb, 60, 40, 0, 0, 0, 0) && fx_near(fb, 44, 40, 255, 255, 255, 0));
+    fx_render(grow, fb, sizeof(fx_t_memory), &tl, 999.0f);
+    assert(fx_g(fb, 60, 40) > 60 && fx_g(fb, 44, 40) < 220);
+
+    /* <animate> の後でも、線の端の形は正しく引き継ぐ: 丸い端の線の次の、平らな端の線 */
+    fx_render("<path d='M20 20H60' stroke='#000' stroke-width='16' stroke-linecap='round'><animate attributeName='opacity' values='1;1' dur='1s'/></path>"
+              "<path d='M20 60H60' stroke='#000' stroke-width='16'/>", fb, 0u, &tl, 0.0f);
+    assert(fx_near(fb, 15, 20, 0, 0, 0, 0) && fx_near(fb, 15, 60, 255, 255, 255, 0));
+    printf("[PASS] 38. Opacity groups, blur, shadow, displacement and linear-light colours verified.\n");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
@@ -3932,6 +4061,7 @@ int main(void) {
     test_stroke_text_gradient_and_dither();
     test_changes_by_rects();
     test_fast_paths_keep_the_picture();
+    test_opacity_groups_and_filters();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }

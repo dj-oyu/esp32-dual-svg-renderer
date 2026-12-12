@@ -4,6 +4,7 @@
 #include "ir_spec.h"
 #include "ir_framing.h"
 #include "renderer_pie.h"
+#include "renderer_fx.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -18,6 +19,13 @@ extern "C" {
 #define SVG_RENDER_MAX_CLIP_DEPTH 4u
 #define SVG_RENDER_MASK_STRIP_H   8u
 #define SVG_RENDER_MAX_MASK_DEPTH 2u
+/* 描いている途中の画素を控えておく場所 (<mask> の濃さ、まとめて掛ける不透明度の下地、縮めた絵)。
+ * 足りなければ、SVG_RENDER_MASK_STRIP_H 行ずつに分けて描く */
+#define SVG_RENDER_POOL_BYTES     (4u * SVG_RENDER_MASK_STRIP_H * SVG_RENDER_MAX_WIDTH)
+#define SVG_RENDER_MAX_IMAGE 1024u /* 縮めた絵の幅と高さの上限 */
+#ifndef SVG_RENDER_MAX_FILTERS
+#define SVG_RENDER_MAX_FILTERS 24u /* 1 つのシーンで使える filter の数。超えた分はぼかさずに描く */
+#endif
 #ifndef SVG_RENDER_MAX_PATH_NODES
 #define SVG_RENDER_MAX_PATH_NODES 32u /* Interpreter 側の SVG_ANIM_MAX_NODES 以上にする */
 #endif
@@ -44,11 +52,14 @@ typedef struct {
     uint8_t flags;
 } svg_render_seg_t;
 
-typedef struct {
+typedef struct svg_path_box {
     uint32_t start_off;      /* 最初の形の命令 */
-    uint32_t end_off;        /* DRAW_PATH の次 */
+    uint32_t end_off : 24;   /* DRAW_PATH の次 */
+    uint32_t flags : 8;      /* SVG_PATH_BOX_* */
     int16_t  x0, y0, x1, y1; /* 線幅と余白を含む画面の範囲 (半開)。空なら何も描かない */
 } svg_path_box_t;
+
+#define SVG_PATH_BOX_APART 0x01u /* グループの中身どうしが重ならない: 1 つずつ不透明度を掛けても同じ */
 
 typedef struct {
     uint16_t x;
@@ -74,6 +85,54 @@ typedef struct {
     uint16_t                path_count;
 } svg_render_node_table_t;
 
+/* ぼかした絵。1 画素が画面の 2^shift 画素にあたる */
+typedef struct {
+    uint32_t key;            /* 0 = 使えない */
+    uint32_t off, cap;       /* ぼかし用メモリーの中の場所 */
+    int32_t  x0, y0;         /* 左上の画面の座標 */
+    uint16_t w, h;
+    uint16_t stride;         /* バイト */
+    uint8_t  shift;
+    uint8_t  from;           /* 絵のある重ねの番号。同じぼかしなら共有する */
+    bool     tint;           /* 濃さだけ (1 バイト)。false なら svg_mix_t の並びで 8 バイト */
+} svg_filter_image_t;
+
+typedef struct {
+    uint32_t        start_off;                 /* IR_OP_FILTER の位置 */
+    ir_matrix2d_t   xform;                     /* その時点のノードの行列 */
+    uint16_t        nodes[IR_MAX_PATH_DEPTH];  /* 外側のノード */
+    uint8_t         node_count;
+    uint32_t        opacity_taken;             /* bit i: nodes[i] の不透明度は、まとめて掛けてある */
+    svg_node_bbox_t body;                      /* 中身の範囲 */
+    svg_node_bbox_t region;                    /* この外には描かない */
+    uint16_t        outside;                   /* 画面の外のこの画素数までは、外側のぼかしが使う */
+    bool            one_color;
+    uint32_t        color;
+    uint32_t        key;                       /* 中身が変わったかを見る */
+    uint32_t        look, last_look;           /* 絵の作り方。変わったら、フィルター全体を描き直す */
+    svg_filter_image_t image[IR_MAX_FILTER_LAYERS];
+} svg_filter_t;
+
+/* 範囲を計算しているあいだの、開いているグループとフィルター */
+#define SVG_RENDER_MAX_SCOPES 24u
+typedef struct {
+    bool            is_filter;
+    bool            is_mask;     /* <mask> の中身。画面には直接出ない */
+    bool            apart;       /* グループ: 中身どうしが重ならないと言える */
+    uint16_t        box_index;   /* path_boxes の番号。0xFFFF = 記録できなかった */
+    uint16_t        index;       /* filters の番号、またはグループの通し番号 */
+    svg_node_bbox_t box;         /* 中身の範囲 */
+    float           margin[4];   /* 左上右下へ、中身からはみ出す画素数 */
+    float           geom[4];     /* 線の太さを含まない範囲 x0, y0, x1, y1 */
+    uint8_t         nodes[IR_MAX_NODES / 8u]; /* 中に描くものに関わるノード */
+    uint32_t        end;         /* マスクの中身の終わり */
+    /* 外側の描画状態 */
+    uint32_t        fill_rgba, stroke_rgba;
+    float           stroke_width, miter_limit;
+    uint8_t         stroke_join;
+    bool            fill_explicit, stroke_explicit, fill_grad, stroke_grad;
+} svg_box_scope_t;
+
 /* 任意のロックフック（FreeRTOS mutex 等）。NULL なら単一タスク前提でロックしない。 */
 typedef void (*svg_renderer_lock_fn)(void *arg);
 
@@ -92,6 +151,7 @@ typedef struct {
     bool     swap;
     bool     dither;
     bool     all_opaque;
+    bool     linear_rgb;  /* 光の強さで混ぜる */
     uint8_t  wide, reach; /* 8 画素を直線で結んでよい、番号の差 */
     uint8_t  stop_at[IR_MAX_GRAD_STOPS];
     float    stop_off[IR_MAX_GRAD_STOPS];
@@ -102,6 +162,22 @@ typedef struct {
         svg_mix_t mix[256];   /* ディザあり */
     } out;
 } svg_render_grad_lut_t;
+
+/* 開いている IR_OP_PUSH_GROUP */
+typedef struct {
+    uint16_t *back;      /* NULL なら、中身に 1 つずつ掛ける */
+    uint32_t  pool_mark;
+    uint16_t  x0, x1, y0, y1;
+    uint16_t  stride;
+    uint8_t   opacity;
+    uint8_t   outer;     /* 外側の、1 つずつ掛ける不透明度 */
+    uint8_t   skip;      /* x0 は 8 の倍数。そこから範囲の左端までの画素数 */
+    /* 下地の控えが pool に入りきらないときは、行を分けて中身を何度か描く */
+    uint16_t  next_y, rows, end_y;      /* 次に描く行、1 度に描く行数、終わりの行 */
+    uint16_t  clip_y0, clip_y1;         /* 外側の範囲 */
+    uint32_t  body;                     /* 中身の始まり */
+    const struct svg_path_box *box;     /* そこでの次の範囲 */
+} svg_render_group_t;
 
 /**
  * 描画の作業場所。2 つのコアで同時に描くときは、コアごとに 1 つ用意して svg_renderer_render_rect に渡す。
@@ -157,10 +233,18 @@ typedef struct {
     svg_render_grad_lut_t grad_luts[SVG_RENDER_GRAD_LUTS];
     uint32_t              grad_lut_clock;
 
-    /* 任意図形マスク (<mask>) 用ゼロヒープ・ストリップバッファ (未使用時 0 オーバーヘッド) */
-    uint16_t          mask_scratch_fb[SVG_RENDER_MASK_STRIP_H * SVG_RENDER_MAX_WIDTH];
-    uint8_t           mask_stack[SVG_RENDER_MAX_MASK_DEPTH][SVG_RENDER_MASK_STRIP_H * SVG_RENDER_MAX_WIDTH];
-    uint8_t           mask_depth;
+    uint8_t SVG_PIE_ALIGN16 pool[SVG_RENDER_POOL_BYTES + 16u];
+    uint32_t          pool_used;
+    svg_render_group_t groups[IR_MAX_PATH_DEPTH];
+    uint32_t          group_used;
+    bool              may_split;   /* pool が足りなければ、行数を減らしてやり直せる */
+    bool              want_split;
+
+    const svg_filter_t *filters;
+    size_t              filter_count;
+    const uint8_t      *filter_memory;
+    float               filter_vp[3]; /* filters を用意したときの画面への拡大と位置 */
+    svg_fx_noise_t      noise;
 } svg_render_scratch_t;
 
 /**
@@ -218,6 +302,23 @@ typedef struct {
     uint8_t         frame_slot;
     uint16_t        frame_clear_color;
 
+    /* ぼかした絵は、描き始める前に作っておく (どのコア・どの帯からも同じものを読む) */
+    uint8_t              *filter_memory;
+    size_t                filter_bytes;
+    svg_render_scratch_t *filter_scratch;
+    svg_filter_t          filters[SVG_RENDER_MAX_FILTERS];
+    size_t                filter_count;
+    float                 filter_vp[3];
+    uint32_t              filter_frames;     /* 前と同じ中身だと言えないシーンの通し番号 */
+    bool                  filter_tables;
+    svg_box_scope_t       scopes[SVG_RENDER_MAX_SCOPES];
+    bool                  filter_rough;      /* 置き場所が足りず、予定より粗い絵がある (にじむ範囲が広がる) */
+    bool                  last_filter_rough;
+    uint64_t              groups_apart;      /* bit i: i 番目のグループは 1 つずつ掛けている */
+    uint64_t              last_groups_apart;
+    uint16_t              filter_linear[256];
+    uint16_t              filter_srgb[257];
+
     svg_render_scratch_t scratch;
 
 } svg_renderer_ctx_t;
@@ -252,6 +353,14 @@ void svg_renderer_attach_ir_buffers(
     uint8_t *buf_b,
     size_t buf_cap
 );
+
+/**
+ * ぼかした絵を置くメモリーを渡す (PSRAM でよい)。渡さなければ、ぼかしのある重ねは省く。
+ * 必要な大きさは、ぼかす範囲の画素数 / (縮める倍率の 2 乗) x 1 バイト (影や 1 色の光) または 8 バイト (多色)。
+ * 足りなければ、さらに縮めて収める。縮める倍率は、標準偏差が画面の 3.2 画素を超えるごとに 2 倍になる。
+ * scratch は、その絵を描くときの作業場所。NULL なら ctx の中のものを使う。描画と同時には使わない。
+ */
+void svg_renderer_set_filter_memory(svg_renderer_ctx_t *ctx, void *memory, size_t bytes, svg_render_scratch_t *scratch);
 
 /**
  * 受信 (apply_packet) と描画 (render_active) を別タスクで呼ぶ場合に、ロック関数を登録する。

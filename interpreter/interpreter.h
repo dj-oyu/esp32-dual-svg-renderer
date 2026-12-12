@@ -4,6 +4,7 @@
 #include "ir_spec.h"
 #include "ir_framing.h"
 #include "svg_anim.h"
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -54,6 +55,34 @@ typedef bool (*svg_glyph_provider_fn)(
     void *user_arg
 );
 
+/* <filter> を読むあいだの作業場所 */
+#define SVG_FX_MAX_RESULTS 10u /* result="..." で名前を付けられる数 */
+#define SVG_FX_MAX_ANIMS   4u  /* <animate> を持つ部品の数 */
+#define SVG_FX_ANIM_ATTRS  6u
+
+typedef struct {
+    const char       *name;
+    uint16_t          name_len;
+    uint8_t           count;
+    bool              noise;   /* feTurbulence の結果。layer[0] に設定だけが入る */
+    ir_filter_layer_t layer[IR_MAX_FILTER_LAYERS];
+} svg_filter_result_t;
+
+typedef struct {
+    float               param[IR_MAX_FILTER_PARAMS];
+    uint8_t             param_count;
+    uint8_t             result_count;
+    uint8_t             anim_count;
+    svg_filter_result_t result[SVG_FX_MAX_RESULTS];
+    svg_filter_result_t last;
+    struct {
+        const char *body;
+        uint8_t     key[SVG_FX_ANIM_ATTRS];
+    } anim[SVG_FX_MAX_ANIMS];
+    const uint8_t      *anim_key;  /* NULL でなければ、部品の <animate> を読んでいる */
+    int16_t             anim_node;
+} svg_filter_work_t;
+
 typedef struct {
     uint8_t *out_buf;
     size_t   out_cap;
@@ -96,6 +125,17 @@ typedef struct {
     float    vb_x; /* viewBox の原点 (transform-origin の % と語の基準) */
     float    vb_y;
     size_t   stroke_grad_off; /* 直前の塗り設定で書いた IR_OP_SET_STROKE_*GRAD の位置 (0 = なし) */
+    svg_filter_work_t fx;
+    /* 開いているグループとフィルター。閉じるときに長さを書き、線の端の形を戻す */
+    struct {
+        uint32_t group_body;
+        uint32_t filter_body;
+        q16_16_t miter;
+        uint8_t  cap, join;
+        uint8_t  filter_len_back; /* 中身の始まりから長さの欄まで戻るバイト数 */
+    } effects[IR_MAX_PATH_DEPTH];
+    uint8_t  effect_count;
+    uint16_t filter_count;
     float    text_box[4];     /* 今の文字のまとまりの範囲 (x, y, 幅, 高さ)。文字のグラデーションの基準 */
 } svg_interpreter_ctx_t;
 
