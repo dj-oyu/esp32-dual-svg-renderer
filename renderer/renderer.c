@@ -1217,15 +1217,16 @@ static void blend_solid_span(svg_render_scratch_t *ctx, uint16_t *dst, size_t n,
 #if defined(SVG_PIE_P4)
     if (!swap) {
         if ((rgba & 0xFFu) == 0u) return;
+        svg_mix_flat_t *const flat = (svg_mix_flat_t *)(((uintptr_t)ctx->solid_mix_room + 15u) & ~(uintptr_t)15u);
         if (ctx->solid_key != rgba) {
             svg_mix_t mix;
             grad_mix(rgba, rgba & 0xFFu, mix);
-            svg_pie_mix_flat_set(&ctx->solid_mix, mix, 0u, false);
+            svg_pie_mix_flat_set(flat, mix, 0u, false);
             ctx->solid_key = rgba;
         }
         /* どの列も同じ値なので、境界に合わせて区切れば x は何でもよい */
         const int32_t x = (int32_t)(((uintptr_t)dst & 15u) >> 1);
-        svg_pie_mix_flat(dst - x, x, x + (int32_t)n, &ctx->solid_mix);
+        svg_pie_mix_flat(dst - x, x, x + (int32_t)n, flat);
         return;
     }
 #elif !defined(CONFIG_IDF_TARGET_ESP32S3)

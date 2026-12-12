@@ -149,7 +149,8 @@ typedef struct {
     /* 半透明の単色: 下地の値ごとに混ぜた結果 (solid_key と同じ色のときだけ使える) */
     uint32_t              solid_key;
 #if defined(SVG_PIE_P4)
-    svg_mix_flat_t        solid_mix;
+    /* SIMD は 16 バイト境界から読む。malloc の場所はそろっていないので、使う側で中の境界を選ぶ */
+    uint8_t               solid_mix_room[sizeof(svg_mix_flat_t) + 15u];
 #else
     uint16_t              solid_r[32], solid_g[64], solid_b[32];
 #endif
