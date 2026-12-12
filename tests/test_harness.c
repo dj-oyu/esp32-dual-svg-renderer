@@ -3580,6 +3580,114 @@ static void test_standard_svg_coverage(void) {
     printf("[PASS] 34. Standard SVG coverage (<style>, transform-origin, units, text alignment, nested svg, colour names) verified.\n");
 }
 
+/* ---------------------------------------------------------
+ * Test 35: 線と文字のグラデーション、ディザ (Issue #65)
+ * --------------------------------------------------------- */
+static void test_stroke_text_gradient_and_dither(void) {
+#define G "<svg viewBox='0 0 320 240'><defs><linearGradient id='u' gradientUnits='userSpaceOnUse' x1='20' x2='220' y1='0' y2='0'>" \
+          "<stop stop-color='red'/><stop offset='1' stop-color='blue'/></linearGradient>" \
+          "<linearGradient id='b'><stop stop-color='red'/><stop offset='1' stop-color='blue'/></linearGradient>" \
+          "<radialGradient id='r' gradientUnits='userSpaceOnUse' cx='120' cy='50' r='100'><stop stop-color='white'/><stop offset='1' stop-color='lime'/></radialGradient></defs>"
+    static const struct { const char *name, *a, *b; } k[] = {
+        { "linear stroke = the same band as a filled rect",
+          G "<line x1='20' y1='50' x2='220' y2='50' stroke='url(#u)' stroke-width='20'/></svg>",
+          G "<rect x='20' y='40' width='200' height='20' fill='url(#u)'/></svg>" },
+        { "objectBoundingBox on a flat line runs along the line",
+          G "<line x1='20' y1='50' x2='220' y2='50' stroke='url(#b)' stroke-width='20'/></svg>",
+          G "<rect x='20' y='40' width='200' height='20' fill='url(#u)'/></svg>" },
+        { "radial stroke, opacity",
+          G "<path d='M20 50H220' stroke='url(#r)' stroke-opacity='.5' stroke-width='20'/></svg>",
+          G "<rect x='20' y='40' width='200' height='20' fill='url(#r)' fill-opacity='.5'/></svg>" },
+        { "dashed stroke next to a filled shape",
+          G "<path d='M20 50H220' fill='lime' stroke='url(#u)' stroke-width='20' stroke-dasharray='40'/><rect y='100' width='9' height='9' stroke='white' stroke-width='3'/></svg>",
+          G "<rect x='20' y='40' width='40' height='20' fill='url(#u)'/><rect x='100' y='40' width='40' height='20' fill='url(#u)'/><rect x='180' y='40' width='40' height='20' fill='url(#u)'/><rect y='100' width='9' height='9' stroke='white' stroke-width='3'/></svg>" },
+        { "text fill in user space",
+          G "<text x='40' y='90' font-size='60' fill='url(#u)'>ab</text></svg>",
+          G "<rect x='43' y='45' width='27' height='45' fill='url(#u)'/><rect x='79' y='45' width='27' height='45' fill='url(#u)'/></svg>" },
+        { "text fill over the box of the whole line",
+          G "<text x='120' y='90' font-size='83.333333' text-anchor='middle' fill='url(#b)'>a<tspan>bcd</tspan></text></svg>",
+          G "<text x='20' y='90' font-size='83.333333' fill='url(#u)'>abcd</text></svg>" },
+    };
+#undef G
+    for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); ++i) {
+        if (std_svg_hash(k[i].a) != std_svg_hash(k[i].b)) {
+            printf("[FAIL] 35. %s\n", k[i].name);
+            assert(false);
+        }
+    }
+
+    /* 切り詰めた命令は断る */
+    uint8_t bad[] = { IR_OP_SET_STROKE_GRAD, 0, 0, 0 };
+    svg_renderer_init(&g_rend, g_fb_320, 320, 240);
+    assert(!svg_renderer_render_ir(&g_rend, bad, sizeof(bad), 0u));
+    bad[0] = IR_OP_SET_STROKE_RADIAL_GRAD;
+    assert(!svg_renderer_render_ir(&g_rend, bad, sizeof(bad), 0u));
+
+    /* ディザ: 8x8 の平均が元の色に近い。帯で描いてもバイト順を変えても同じ絵 */
+    static const char *const dsvg[3] = {
+        "<svg viewBox='0 0 320 240'><defs><linearGradient id='g' x2='0' y2='1'><stop stop-color='#1B1030'/><stop offset='1' stop-color='#33143A'/></linearGradient></defs>"
+        "<rect width='320' height='240' fill='url(#g)'/></svg>",
+        "<svg viewBox='0 0 320 240'><defs><linearGradient id='g' x2='1' y2='.6'><stop stop-color='#1B1030'/><stop offset='1' stop-color='#33143A'/></linearGradient></defs>"
+        "<rect width='320' height='240' fill='url(#g)'/></svg>",
+        "<svg viewBox='0 0 320 240'><defs><radialGradient id='g'><stop stop-color='#FF8040' stop-opacity='.3'/><stop offset='1' stop-color='#FF8040' stop-opacity='0'/></radialGradient></defs>"
+        "<rect width='320' height='240' fill='#101830'/><circle cx='160' cy='120' r='110' fill='url(#g)'/></svg>"
+    };
+    static uint16_t full[320 * 240], other[320 * 240];
+    for (int v = 0; v < 3; ++v) {
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, g_ir_buf, sizeof(g_ir_buf));
+        assert(svg_interpreter_compile_svg(&ic, dsvg[v], strlen(dsvg[v])));
+        svg_renderer_init(&g_rend, full, 320, 240);
+        svg_renderer_set_dither(&g_rend, true);
+        assert(svg_renderer_render_ir(&g_rend, g_ir_buf, ic.out_len, 0u));
+        for (uint16_t y = 0; y < 240u; y = (uint16_t)(y + 24u)) {
+            assert(svg_renderer_render_ir_band(&g_rend, g_ir_buf, ic.out_len, other + (size_t)y * 320u, y, 24u, 320u, 0u));
+        }
+        assert(memcmp(full, other, sizeof(full)) == 0);
+        svg_renderer_init(&g_rend, other, 320, 240);
+        svg_renderer_set_dither(&g_rend, true);
+        svg_renderer_set_byte_swap(&g_rend, true);
+        assert(svg_renderer_render_ir(&g_rend, g_ir_buf, ic.out_len, 0u));
+        for (size_t i = 0; i < 320u * 240u; ++i) {
+            assert(full[i] == (uint16_t)((other[i] << 8) | (other[i] >> 8)));
+        }
+        for (int by = 0; by < 240; by += 8) {
+            for (int bx = 0; bx < 320; bx += 8) {
+                float m[3] = { 0, 0, 0 }, want[3];
+                for (int i = 0; i < 64; ++i) {
+                    uint16_t p = full[(by + i / 8) * 320 + bx + i % 8];
+                    m[0] += (float)(p >> 11) * 255.0f / 31.0f / 64.0f;
+                    m[1] += (float)((p >> 5) & 63u) * 255.0f / 63.0f / 64.0f;
+                    m[2] += (float)(p & 31u) * 255.0f / 31.0f / 64.0f;
+                }
+                float px = (float)bx + 4.0f, py = (float)by + 4.0f, t;
+                if (v == 2) {
+                    float dx = px - 160.0f, dy = py - 120.0f;
+                    t = sqrtf(dx * dx + dy * dy) / 110.0f;
+                    float a = (t < 1.0f) ? 0.3f * (1.0f - t) : 0.0f;
+                    /* 下地は単色なのでディザされず、RGB565 に切り捨てた値 */
+                    want[0] = 255.0f * a + 2.0f * 255.0f / 31.0f * (1.0f - a);
+                    want[1] = 128.0f * a + 6.0f * 255.0f / 63.0f * (1.0f - a);
+                    want[2] = 64.0f * a + 6.0f * 255.0f / 31.0f * (1.0f - a);
+                } else {
+                    t = (v == 0) ? py / 240.0f : (px / 320.0f + 0.6f * py / 240.0f) / 1.36f;
+                    if (t > 1.0f) t = 1.0f;
+                    want[0] = 27.0f + 24.0f * t; want[1] = 16.0f + 4.0f * t; want[2] = 48.0f + 10.0f * t;
+                }
+                for (int c = 0; c < 3; ++c) {
+                    if (fabsf(m[c] - want[c]) > 1.6f) {
+                        printf("[FAIL] 35. dither %d at %d,%d ch %d: %f, want %f\n", v, bx, by, c, (double)m[c], (double)want[c]);
+                        assert(false);
+                    }
+                }
+            }
+        }
+    }
+    svg_renderer_set_byte_swap(&g_rend, false);
+    svg_renderer_set_dither(&g_rend, false);
+    printf("[PASS] 35. Stroke & text gradients, dithered gradients (Issue #65) verified.\n");
+}
+
 int main(void) {
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
@@ -3616,6 +3724,7 @@ int main(void) {
     test_path_shape_animation();
     test_dashoffset_pathlength_use_animation();
     test_standard_svg_coverage();
+    test_stroke_text_gradient_and_dither();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }

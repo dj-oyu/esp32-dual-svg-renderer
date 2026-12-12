@@ -64,6 +64,11 @@ static fmat2d_t fmat_mul(fmat2d_t m1, fmat2d_t m2) {
     return r;
 }
 
+/* out ← a · b */
+static SVG_NOINLINE void fmat_mul_to(fmat2d_t *out, const fmat2d_t *a, const fmat2d_t *b) {
+    *out = fmat_mul(*a, *b);
+}
+
 static void fmat_apply(const fmat2d_t *m, float x, float y, float *ox, float *oy) {
     *ox = m->a * x + m->c * y + m->tx;
     *oy = m->b * x + m->d * y + m->ty;
@@ -2101,6 +2106,7 @@ typedef struct {
     int16_t  anim_node_idx;
     uint8_t  fill_rule;
     int8_t   fill_grad_idx;
+    int8_t   stroke_grad_idx;
     uint8_t  stroke_linecap;
     uint8_t  stroke_linejoin;
     uint8_t  dash_count;
@@ -2171,11 +2177,14 @@ static void apply_style_kv(
         if (STREQ_CI_LIT(v, v_len, "currentColor")) {
             st->stroke_rgba = st->color_rgba;
             st->has_stroke = true;
+            st->stroke_grad_idx = -1;
             st->stroke_explicit = true;
         } else {
             uint32_t rgba = 0;
             bool is_none = false;
-            if (parse_paint(v, v_len, grads, &rgba, &is_none)) {
+            int8_t gidx = -1;
+            if (parse_paint_ex(v, v_len, grads, &rgba, &is_none, &gidx)) {
+                st->stroke_grad_idx = is_none ? -1 : gidx;
                 st->stroke_rgba = rgba;
                 st->has_stroke = !is_none;
                 st->stroke_explicit = true;
@@ -2362,6 +2371,28 @@ static uint16_t register_node_id(svg_interpreter_ctx_t *ctx, const char *id_val,
     return nid;
 }
 
+static bool has_gradient(const svg_grad_table_t *grads, int8_t idx) {
+    return grads && idx >= 0 && (size_t)idx < grads->count && grads->entries[idx].stop_count >= 2u;
+}
+
+/* 位置は 0 のまま書き、形が決まってから place_gradient で埋める */
+static bool emit_gradient_op(svg_interpreter_ctx_t *ctx, const svg_grad_entry_t *ge, float alpha,
+                             uint8_t rule, uint8_t linear_op, uint8_t radial_op) {
+    const bool linear = (ge->flags & GRAD_F_IS_LINEAR) != 0u;
+    if (!emit_u8(ctx, linear ? linear_op : radial_op)) return false;
+    if (!emit_u8(ctx, (uint8_t)(rule | ((ge->spread_method & 3u) << 1)))) return false;
+    for (int k = linear ? 4 : 8; k > 0; --k) {
+        if (!emit_q16(ctx, 0)) return false;
+    }
+    if (!emit_u8(ctx, ge->stop_count)) return false;
+    for (uint8_t si = 0; si < ge->stop_count; ++si) {
+        q16_16_t off_q = (ge->stop_off[si] == 65535u) ? Q16_16_ONE : (q16_16_t)ge->stop_off[si];
+        if (!emit_q16(ctx, off_q)) return false;
+        if (!emit_u32(ctx, apply_alpha_scale(ge->stop_rgba[si], alpha))) return false;
+    }
+    return true;
+}
+
 static bool emit_paint_state(
     svg_interpreter_ctx_t *ctx,
     const svg_grad_table_t *grads,
@@ -2372,29 +2403,9 @@ static bool emit_paint_state(
     uint32_t stroke_rgba = st->has_stroke ? apply_alpha_scale(st->stroke_rgba, st->opacity * st->stroke_opacity) : 0u;
     q16_16_t stroke_w = st->has_stroke ? clamp_f_to_q16(st->stroke_width * stroke_scale) : 0;
 
-    if (st->has_fill && st->fill_grad_idx >= 0 && grads &&
-        (size_t)st->fill_grad_idx < grads->count &&
-        grads->entries[st->fill_grad_idx].stop_count >= 2u) {
-        const svg_grad_entry_t *ge = &grads->entries[st->fill_grad_idx];
-        float fa = st->opacity * st->fill_opacity;
-        uint8_t flags = (uint8_t)((st->fill_rule & 1u) | ((ge->spread_method & 3u) << 1));
-        if ((ge->flags & GRAD_F_IS_LINEAR) != 0u) {
-            if (!emit_u8(ctx, IR_OP_SET_FILL_GRAD)) return false;
-            if (!emit_u8(ctx, flags)) return false;
-            if (!emit_q16(ctx, 0) || !emit_q16(ctx, 0) || !emit_q16(ctx, 0) || !emit_q16(ctx, 0)) return false;
-        } else {
-            if (!emit_u8(ctx, IR_OP_SET_FILL_RADIAL_GRAD)) return false;
-            if (!emit_u8(ctx, flags)) return false;
-            for (int k = 0; k < 8; ++k) {
-                if (!emit_q16(ctx, 0)) return false;
-            }
-        }
-        if (!emit_u8(ctx, ge->stop_count)) return false;
-        for (uint8_t si = 0; si < ge->stop_count; ++si) {
-            q16_16_t off_q = (ge->stop_off[si] == 65535u) ? Q16_16_ONE : (q16_16_t)ge->stop_off[si];
-            if (!emit_q16(ctx, off_q)) return false;
-            if (!emit_u32(ctx, apply_alpha_scale(ge->stop_rgba[si], fa))) return false;
-        }
+    if (st->has_fill && has_gradient(grads, st->fill_grad_idx)) {
+        if (!emit_gradient_op(ctx, &grads->entries[st->fill_grad_idx], st->opacity * st->fill_opacity,
+                              (uint8_t)(st->fill_rule & 1u), IR_OP_SET_FILL_GRAD, IR_OP_SET_FILL_RADIAL_GRAD)) return false;
     } else {
         uint8_t rule_byte = (uint8_t)(st->fill_rule & 1u);
         if (st->fill_explicit)   rule_byte |= IR_FILL_FLAG_EXPLICIT;
@@ -2407,6 +2418,12 @@ static bool emit_paint_state(
     if (!emit_u8(ctx, IR_OP_SET_STROKE)) return false;
     if (!emit_u32(ctx, stroke_rgba)) return false;
     if (!emit_q16(ctx, stroke_w)) return false;
+    ctx->stroke_grad_off = 0u;
+    if (stroke_w > 0 && has_gradient(grads, st->stroke_grad_idx)) {
+        ctx->stroke_grad_off = ctx->out_len;
+        if (!emit_gradient_op(ctx, &grads->entries[st->stroke_grad_idx], st->opacity * st->stroke_opacity,
+                              0u, IR_OP_SET_STROKE_GRAD, IR_OP_SET_STROKE_RADIAL_GRAD)) return false;
+    }
 
     q16_16_t ml_q16 = clamp_f_to_q16(st->stroke_miterlimit);
     if (stroke_w > 0 &&
@@ -2601,71 +2618,67 @@ static bool dash_advance_cubic(
     return true;
 }
 
-static void patch_grad_endpoints_from_geom(
-    svg_interpreter_ctx_t *ctx,
-    const svg_grad_table_t *grads,
-    const svg_state_t *st,
-    size_t paint_start,
-    size_t geom_start,
-    size_t geom_end
-) {
-    if (!st->has_fill || st->fill_grad_idx < 0 || !grads || (size_t)st->fill_grad_idx >= grads->count) return;
-    if (paint_start >= geom_start) return;
-    uint8_t pop = ctx->out_buf[paint_start];
-    if (pop != IR_OP_SET_FILL_GRAD && pop != IR_OP_SET_FILL_RADIAL_GRAD) return;
-    const svg_grad_entry_t *ge = &grads->entries[st->fill_grad_idx];
-
-    /* grad 座標系 -> IR ユーザー空間の変換行列 gm = st->xform * bbox_xform * grad_xform */
-    fmat2d_t grad_xform = (ge->xform_len > 0u) ? parse_transform(ge->xform_str, ge->xform_len) : fmat_identity();
-    fmat2d_t gm;
-    if ((ge->flags & GRAD_F_USER_SPACE) != 0u) {
-        gm = fmat_mul(st->xform, grad_xform);
-    } else {
-        float det = st->xform.a * st->xform.d - st->xform.b * st->xform.c;
-        bool has_inv = (fabsf(det) > 1e-8f);
-        float inv_det = has_inv ? (1.0f / det) : 0.0f;
-        float lx0 = 1e9f, ly0 = 1e9f, lx1 = -1e9f, ly1 = -1e9f;
-        size_t rp = geom_start;
-        while (rp < geom_end) {
-            uint8_t op = ctx->out_buf[rp++];
-            size_t npts = 0u;
-            if (op == IR_OP_MOVE_TO || op == IR_OP_LINE_TO) npts = 1u;
-            else if (op == IR_OP_QUAD_TO) npts = 2u;
-            else if (op == IR_OP_CUBIC_TO) npts = 3u;
-            else if (op == IR_OP_CLOSE_PATH) continue;
-            else break;
-            if (rp + npts * 8u > geom_end) break;
-            for (size_t k = 0; k < npts; ++k) {
-                q16_16_t qx, qy;
-                memcpy(&qx, ctx->out_buf + rp, 4); rp += 4;
-                memcpy(&qy, ctx->out_buf + rp, 4); rp += 4;
-                float wx = Q16_16_TO_FLOAT(qx);
-                float wy = Q16_16_TO_FLOAT(qy);
-                float lx = wx, ly = wy;
-                if (has_inv) {
-                    float dx = wx - st->xform.tx;
-                    float dy = wy - st->xform.ty;
-                    /* Issue #70: 逆行列は [d -c; -b a] / det (b と c を取り違えると回転時にずれる) */
-                    lx = ( st->xform.d * dx - st->xform.c * dy) * inv_det;
-                    ly = (-st->xform.b * dx + st->xform.a * dy) * inv_det;
-                }
-                if (lx < lx0) lx0 = lx;
-                if (lx > lx1) lx1 = lx;
-                if (ly < ly0) ly0 = ly;
-                if (ly > ly1) ly1 = ly;
+/* 図形の範囲 (変換前の座標)。box = { x0, y0, x1, y1 } */
+static void measure_geom_box(const svg_interpreter_ctx_t *ctx, const fmat2d_t *m,
+                             size_t geom_start, size_t geom_end, float box[4]) {
+    float det = m->a * m->d - m->b * m->c;
+    bool has_inv = (fabsf(det) > 1e-8f);
+    float inv_det = has_inv ? (1.0f / det) : 0.0f;
+    float lx0 = 1e9f, ly0 = 1e9f, lx1 = -1e9f, ly1 = -1e9f;
+    size_t rp = geom_start;
+    while (rp < geom_end) {
+        uint8_t op = ctx->out_buf[rp++];
+        size_t npts = 0u;
+        if (op == IR_OP_MOVE_TO || op == IR_OP_LINE_TO) npts = 1u;
+        else if (op == IR_OP_QUAD_TO) npts = 2u;
+        else if (op == IR_OP_CUBIC_TO) npts = 3u;
+        else if (op == IR_OP_CLOSE_PATH) continue;
+        else break;
+        if (rp + npts * 8u > geom_end) break;
+        for (size_t k = 0; k < npts; ++k) {
+            q16_16_t qx, qy;
+            memcpy(&qx, ctx->out_buf + rp, 4); rp += 4;
+            memcpy(&qy, ctx->out_buf + rp, 4); rp += 4;
+            float wx = Q16_16_TO_FLOAT(qx);
+            float wy = Q16_16_TO_FLOAT(qy);
+            float lx = wx, ly = wy;
+            if (has_inv) {
+                float dx = wx - m->tx;
+                float dy = wy - m->ty;
+                /* Issue #70: 逆行列は [d -c; -b a] / det (b と c を取り違えると回転時にずれる) */
+                lx = ( m->d * dx - m->c * dy) * inv_det;
+                ly = (-m->b * dx + m->a * dy) * inv_det;
             }
+            if (lx < lx0) lx0 = lx;
+            if (lx > lx1) lx1 = lx;
+            if (ly < ly0) ly0 = ly;
+            if (ly > ly1) ly1 = ly;
         }
-        fmat2d_t bb = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-        if (lx0 <= lx1 && ly0 <= ly1) {
-            bb.a = lx1 - lx0;
-            bb.d = ly1 - ly0;
-            bb.tx = lx0;
-            bb.ty = ly0;
-        }
-        gm = has_inv ? fmat_mul(st->xform, fmat_mul(bb, grad_xform)) : fmat_mul(bb, grad_xform);
     }
+    box[0] = lx0; box[1] = ly0; box[2] = lx1; box[3] = ly1;
+}
 
-    if (pop == IR_OP_SET_FILL_GRAD && paint_start + 18u <= geom_start) {
+/* op_off に書いたグラデーション命令の位置を埋める */
+static SVG_NOINLINE void place_gradient(svg_interpreter_ctx_t *ctx, const svg_grad_entry_t *ge, const fmat2d_t *m,
+                                        const float box[4], size_t op_off) {
+    /* grad 座標系 -> IR ユーザー空間の変換行列 gm = m * bbox * gradientTransform */
+    fmat2d_t gm = (ge->xform_len > 0u) ? parse_transform(ge->xform_str, ge->xform_len) : fmat_identity();
+    if ((ge->flags & GRAD_F_USER_SPACE) == 0u) {
+        fmat2d_t bb = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+        if (box[0] <= box[2] && box[1] <= box[3]) {
+            bb.a = box[2] - box[0];
+            bb.d = box[3] - box[1];
+            bb.tx = box[0];
+            bb.ty = box[1];
+            /* 水平・垂直な線は幅か高さが 0。仕様では描かれないが、書いた人の向きで塗れるよう 1 とみなす */
+            if (bb.a < 1e-4f) bb.a = 1.0f;
+            if (bb.d < 1e-4f) bb.d = 1.0f;
+        }
+        fmat_mul_to(&gm, &bb, &gm);
+    }
+    fmat_mul_to(&gm, m, &gm);
+
+    if ((ge->flags & GRAD_F_IS_LINEAR) != 0u) {
         float gx0, gy0, gx1, gy1;
         fmat_apply(&gm, ge->c[0], ge->c[1], &gx0, &gy0);
         fmat_apply(&gm, ge->c[2], ge->c[3], &gx1, &gy1);
@@ -2689,8 +2702,8 @@ static void patch_grad_endpoints_from_geom(
             clamp_f_to_q16(gx0), clamp_f_to_q16(gy0),
             clamp_f_to_q16(gx1), clamp_f_to_q16(gy1)
         };
-        memcpy(ctx->out_buf + paint_start + 2u, q, sizeof(q));
-    } else if (pop == IR_OP_SET_FILL_RADIAL_GRAD && paint_start + 34u <= geom_start) {
+        memcpy(ctx->out_buf + op_off + 2u, q, sizeof(q));
+    } else {
         float cx, cy, fx, fy, px, py, qx, qy;
         fmat_apply(&gm, ge->c[0], ge->c[1], &cx, &cy);
         fmat_apply(&gm, ge->c[3], ge->c[4], &fx, &fy);
@@ -2702,8 +2715,25 @@ static void patch_grad_endpoints_from_geom(
             clamp_f_to_q16(px - cx), clamp_f_to_q16(py - cy),
             clamp_f_to_q16(qx - cx), clamp_f_to_q16(qy - cy)
         };
-        memcpy(ctx->out_buf + paint_start + 2u, q, sizeof(q));
+        memcpy(ctx->out_buf + op_off + 2u, q, sizeof(q));
     }
+}
+
+static void patch_gradients_from_geom(
+    svg_interpreter_ctx_t *ctx,
+    const svg_grad_table_t *grads,
+    const svg_state_t *st,
+    size_t paint_start,
+    size_t geom_start,
+    size_t geom_end
+) {
+    const bool fill = st->has_fill && has_gradient(grads, st->fill_grad_idx) && paint_start < geom_start;
+    const bool stroke = ctx->stroke_grad_off > 0u;
+    if (!fill && !stroke) return;
+    float box[4];
+    measure_geom_box(ctx, &st->xform, geom_start, geom_end, box);
+    if (fill) place_gradient(ctx, &grads->entries[st->fill_grad_idx], &st->xform, box, paint_start);
+    if (stroke) place_gradient(ctx, &grads->entries[st->stroke_grad_idx], &st->xform, box, ctx->stroke_grad_off);
 }
 
 
@@ -2832,7 +2862,7 @@ static bool finalize_shape_path(
     size_t geom_start
 ) {
     size_t geom_end = ctx->out_len;
-    patch_grad_endpoints_from_geom(ctx, grads, st, paint_start, geom_start, geom_end);
+    patch_gradients_from_geom(ctx, grads, st, paint_start, geom_start, geom_end);
 
     bool is_dashed = (st->has_stroke && st->stroke_width > 0.0f && st->dash_count > 0u);
     if (!is_dashed) {
@@ -2864,6 +2894,7 @@ static bool finalize_shape_path(
     st_stroke_only.has_fill = false;
     st_stroke_only.fill_grad_idx = -1;
     if (!emit_paint_state(ctx, grads, &st_stroke_only, stroke_scale)) return false;
+    patch_gradients_from_geom(ctx, grads, &st_stroke_only, dash_start, geom_start, geom_end);
 
     dash_walker_t dw;
     dash_walker_init(&dw, ctx, st, dash_unit_scale(ctx, st, stroke_scale, geom_start, geom_end));
@@ -2975,6 +3006,7 @@ static bool is_word_token_cp(uint32_t cp) {
 
 static bool emit_text_slice(
     svg_interpreter_ctx_t *ctx,
+    const svg_grad_table_t *grads,
     svg_state_t *st,
     const char *txt,
     const char *end,
@@ -3012,7 +3044,13 @@ static bool emit_text_slice(
     if (stroke_scale < 1e-4f) stroke_scale = 1.0f;
 
     size_t run_save_len = ctx->out_len;
-    if (!emit_paint_state(ctx, NULL, st, stroke_scale)) return false;
+    if (!emit_paint_state(ctx, grads, st, stroke_scale)) return false;
+    if (st->has_fill && has_gradient(grads, st->fill_grad_idx)) {
+        place_gradient(ctx, &grads->entries[st->fill_grad_idx], &st->xform, ctx->text_box, run_save_len);
+    }
+    if (ctx->stroke_grad_off > 0u) {
+        place_gradient(ctx, &grads->entries[st->stroke_grad_idx], &st->xform, ctx->text_box, ctx->stroke_grad_off);
+    }
     bool run_emitted_any = false;
 
     q16_16_t fs_q16 = clamp_f_to_q16(st->font_size);
@@ -3114,6 +3152,7 @@ static bool emit_text_slice(
 
 static SVG_NOINLINE bool emit_wrapped_text_run(
     svg_interpreter_ctx_t *ctx,
+    const svg_grad_table_t *grads,
     svg_state_t *st,
     const char *txt,
     const char *end
@@ -3142,7 +3181,7 @@ static SVG_NOINLINE bool emit_wrapped_text_run(
 
         if (cp == '\n') {
             float dummy_px = cur_x;
-            if (!emit_text_slice(ctx, st, line_s, char_s, cur_x, cur_y, line_has_anchor, &dummy_px)) return false;
+            if (!emit_text_slice(ctx, grads, st, line_s, char_s, cur_x, cur_y, line_has_anchor, &dummy_px)) return false;
             cur_x = origin_x;
             cur_y += line_h;
             cur_w = 0.0f;
@@ -3178,7 +3217,7 @@ static SVG_NOINLINE bool emit_wrapped_text_run(
             }
             while (emit_end > line_s && (emit_end[-1] == ' ' || emit_end[-1] == '\t')) emit_end--;
             float dummy_px = cur_x;
-            if (!emit_text_slice(ctx, st, line_s, emit_end, cur_x, cur_y, line_has_anchor, &dummy_px)) return false;
+            if (!emit_text_slice(ctx, grads, st, line_s, emit_end, cur_x, cur_y, line_has_anchor, &dummy_px)) return false;
 
             cur_x = origin_x;
             cur_y += line_h;
@@ -3201,7 +3240,7 @@ static SVG_NOINLINE bool emit_wrapped_text_run(
 
     if (line_s < end) {
         float out_px = cur_x;
-        if (!emit_text_slice(ctx, st, line_s, end, cur_x, cur_y, line_has_anchor, &out_px)) return false;
+        if (!emit_text_slice(ctx, grads, st, line_s, end, cur_x, cur_y, line_has_anchor, &out_px)) return false;
         st->text_x = out_px;
     } else {
         st->text_x = cur_x;
@@ -3212,6 +3251,7 @@ static SVG_NOINLINE bool emit_wrapped_text_run(
 
 static SVG_NOINLINE bool emit_text_run(
     svg_interpreter_ctx_t *ctx,
+    const svg_grad_table_t *grads,
     svg_state_t *st,
     const char *txt,
     size_t txt_len
@@ -3221,12 +3261,12 @@ static SVG_NOINLINE bool emit_text_run(
     if (st->text_inline_size > 0.0f) {
         while (txt_len > 0 && isspace((unsigned char)*txt)) { txt++; txt_len--; }
         while (txt_len > 0 && isspace((unsigned char)txt[txt_len - 1])) { txt_len--; }
-        return txt_len == 0 || emit_wrapped_text_run(ctx, st, txt, txt + txt_len);
+        return txt_len == 0 || emit_wrapped_text_run(ctx, grads, st, txt, txt + txt_len);
     }
 
     const char *end = txt + txt_len;
     float pen_x = st->text_x;
-    if (!emit_text_slice(ctx, st, txt, end, st->text_x, st->text_y, false, &pen_x)) return false;
+    if (!emit_text_slice(ctx, grads, st, txt, end, st->text_x, st->text_y, false, &pen_x)) return false;
     st->text_x = pen_x;
     return true;
 }
@@ -5675,7 +5715,7 @@ static SVG_NOINLINE float measure_text_chunk(const svg_interpreter_ctx_t *ctx, c
     return any ? w : 0.0f;
 }
 
-static SVG_NOINLINE void begin_text(const svg_interpreter_ctx_t *ctx, svg_state_t *cur, const svg_def_table_t *defs,
+static SVG_NOINLINE void begin_text(svg_interpreter_ctx_t *ctx, svg_state_t *cur, const svg_def_table_t *defs,
                                     bool is_root, const xml_attr_t *attrs, size_t n, float vb_w, float vb_h,
                                     const char *body, const char *end) {
     const bool new_chunk = is_root || find_attr(attrs, n, "x") || find_attr(attrs, n, "y");
@@ -5689,10 +5729,18 @@ static SVG_NOINLINE void begin_text(const svg_interpreter_ctx_t *ctx, svg_state_
     cur->text_y += attr_length_em(attrs, n, "dy", vb_h, cur->font_size, 0.0f);
     if (!new_chunk) return;
     cur->text_space = true;
-    if (cur->text_anchor != SVG_ANCHOR_START && cur->text_inline_size <= 0.0f && ctx->glyph_provider) {
-        float w = measure_text_chunk(ctx, cur, defs, body, end);
-        cur->text_x -= (cur->text_anchor == SVG_ANCHOR_MIDDLE) ? w * 0.5f : w;
+    float w = cur->text_inline_size;
+    const bool wants_box = cur->fill_grad_idx >= 0 || cur->stroke_grad_idx >= 0;
+    if (w <= 0.0f && ctx->glyph_provider && (wants_box || cur->text_anchor != SVG_ANCHOR_START)) {
+        w = measure_text_chunk(ctx, cur, defs, body, end);
+        if (cur->text_anchor != SVG_ANCHOR_START) {
+            cur->text_x -= (cur->text_anchor == SVG_ANCHOR_MIDDLE) ? w * 0.5f : w;
+        }
     }
+    ctx->text_box[0] = cur->text_x;
+    ctx->text_box[1] = cur->text_y - 0.88f * cur->font_size;
+    ctx->text_box[2] = cur->text_x + w;
+    ctx->text_box[3] = cur->text_y + 0.12f * cur->font_size;
 }
 
 /* m ← T(x, y) · m · T(-x, -y) · T(inner の平行移動) */
@@ -5702,10 +5750,6 @@ static SVG_NOINLINE void fmat_around(fmat2d_t *m, float x, float y, const fmat2d
     m->ty += y;
 }
 
-/* out ← a · b */
-static SVG_NOINLINE void fmat_mul_to(fmat2d_t *out, const fmat2d_t *a, const fmat2d_t *b) {
-    *out = fmat_mul(*a, *b);
-}
 
 static bool compile_xml_fragment(
     svg_interpreter_ctx_t *ctx,
@@ -5733,7 +5777,7 @@ static bool compile_xml_fragment(
         const char *txt_start = p;
         p = scan_char(p, end, '<');
         if (p > txt_start && stack[sp].in_text && !stack[sp].skip_render) {
-            if (!emit_text_run(ctx, &stack[sp], txt_start, (size_t)(p - txt_start))) {
+            if (!emit_text_run(ctx, grads, &stack[sp], txt_start, (size_t)(p - txt_start))) {
                 return false;
             }
         }
@@ -6035,6 +6079,7 @@ static bool compile_xml_fragment(
                     stack[sp + 1].fill_rgba = 0x000000FFu;
                     stack[sp + 1].has_fill = true;
                     stack[sp + 1].fill_grad_idx = -1;
+                    stack[sp + 1].stroke_grad_idx = -1;
                     stack[sp + 1].stroke_rgba = 0u;
                     stack[sp + 1].has_stroke = false;
                     stack[sp + 1].opacity = 1.0f;
@@ -6400,6 +6445,7 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
     stack[0].has_fill = true;
     stack[0].fill_rule = IR_FILL_NONZERO;
     stack[0].fill_grad_idx = -1;
+    stack[0].stroke_grad_idx = -1;
     stack[0].stroke_rgba = 0u;
     stack[0].has_stroke = false;
     stack[0].stroke_width = 1.0f;

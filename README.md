@@ -77,6 +77,7 @@ git submodule add https://github.com/dj-oyu/esp32-dual-svg-renderer.git componen
   - `text-anchor` は、次に `x` か `y` を持つ `<tspan>` までをひとまとまりとして揃えます。続く空白と改行は 1 つにまとめます。`letter-spacing`、`baseline-shift`、`dominant-baseline`（`central` / `middle` / `hanging` など。字形の寸法の代わりに一般的な書体の比率を使います）も効きます。
 - **スタイルと座標**: `<style>` の規則（`*`・要素名・`.class`・`#id` と、それをつないだもの。子孫セレクタ・疑似クラス・`@` 規則は飛ばします）、`transform-origin`（`viewBox` 基準）、CSS の `transform`、単位 `px` `pt` `pc` `mm` `cm` `in` `em` `ex` `rem`、入れ子の `<svg>`（はみ出しは切りません）、CSS の名前付きの色 148 個。
 - **アンチエイリアス（ON/OFF 切替）**: `svg_renderer_set_antialias(&ctx, true)` で 1 行静的スクラッチによる解析的面積被覆 AA（`font-rs` 方式）と 1px 距離フェザリング・ストローク AA を有効化できます（ゼロヒープ）。
+- **グラデーション**: 塗り・線・文字のどれにも使えます。文字の `objectBoundingBox` は、ひとまとまりの文字の幅と行の高さです。幅か高さが 0 の線は、仕様では描かれませんが、その向きを 1 とみなして塗ります。`svg_renderer_set_dither(&ctx, true)` で、RGB565 の縞を目立たなくするディザが掛かります（既定は OFF）。
 - **帯（バンド）描画 & バイトスワップ**: `svg_renderer_render_active_band()` で `320×10` などの帯バッファへフルフレームとビット一致で描画でき、`svg_renderer_set_byte_swap(&ctx, true)` で SPI LCD 向け Big-Endian RGB565 出力に対応します。
 - **アニメーション（`<animate>` / `<animateTransform>` / `<animateMotion>` / `<set>`）**: `svg_interpreter_set_anim_timeline()` を登録してコンパイルし、`svg_anim_step()` を呼ぶたびに変化したノードの小さなパケットだけが出ます（シーンの再送なし）。変形・色・不透明度・線幅・位置と大きさに加えて、次も動きます。
   - **線の形**: `<path>` の `d`、`<polyline>` / `<polygon>` の `points`、`<line>` の `x1` `y1` `x2` `y2`、`<ellipse>` の `rx` `ry`、線のある `<circle>` の `r`（線の太さは変わりません）。SVG 1.1 のとおり、値どうしで命令の種類と数がそろっている必要があります（そろわない指定は捨てて `dropped_tracks` に数えます）。1 図形あたり値は合計 24 個まで。

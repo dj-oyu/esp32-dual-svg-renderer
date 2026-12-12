@@ -18,7 +18,8 @@ extern "C" {
 #define IR_MAGIC            0x53564732u /* "SVG2" */
 /* v4: IR_PKT_NODE_STYLE に opacity_u8 / visible / 継承マスクを追加 (20B) */
 /* v5: IR_OP_PATH_MORPH / IR_OP_PATH_DASH と IR_PKT_NODE_PATH を追加 (線の形と破線位相のアニメーション) */
-#define IR_PROTOCOL_VERSION 5u
+/* v6: IR_OP_SET_STROKE_GRAD / IR_OP_SET_STROKE_RADIAL_GRAD を追加 (線のグラデーション) */
+#define IR_PROTOCOL_VERSION 6u
 
 /* ハードウェアメモリ予算の境界定数 */
 #define IR_MAX_BUFFER_BYTES (64u * 1024u)
@@ -86,6 +87,9 @@ typedef enum {
     IR_OP_SET_STROKE_STYLE = 0x22, /* linecap (u8) + linejoin (u8) + miter_limit (q16_16_t) */
     IR_OP_SET_FILL_GRAD        = 0x23, /* flags (u8: bit0=fill_rule, bits1..2=spread), x0,y0,x1,y1 (q16_16_t x 4), stop_count (u8), [offset, rgba] x N */
     IR_OP_SET_FILL_RADIAL_GRAD = 0x24, /* flags (u8), cx,cy,fx,fy,ax,ay,bx,by (q16_16_t x 8), stop_count (u8), [offset, rgba] x N */
+    /* 線のグラデーション。中身は塗り用と同じ (flags の bit0 は使わない)。IR_OP_SET_STROKE の後に置き、次の IR_OP_SET_STROKE まで効く */
+    IR_OP_SET_STROKE_GRAD        = 0x25,
+    IR_OP_SET_STROKE_RADIAL_GRAD = 0x26,
     IR_OP_MOVE_TO       = 0x30, /* x, y (q16_16_t x 2) */
     IR_OP_LINE_TO       = 0x31, /* x, y (q16_16_t x 2) */
     IR_OP_CUBIC_TO      = 0x32, /* x1, y1, x2, y2, x, y (q16_16_t x 6) */
