@@ -2830,6 +2830,81 @@ static void test_animated_mask_and_clip_path(void) {
     printf("[PASS] 26. Animated <clipPath> & <mask> (wipe/spotlight/opacity, shared mask, AA+bands+dirty-rect+zero-heap) verified.\n");
 }
 
+
+/* =========================================================================
+ * Test 27: Issue #49 (横長図形での斜め objectBoundingBox linearGradient /
+ *                     異方性 gradientTransform での等色線直交補正)
+ * ========================================================================= */
+static void test_issue_49_obbox_diagonal_linear_gradient(void) {
+    static uint8_t ir[8192];
+    static uint16_t fb[400 * 240];
+    uint8_t r, g, b;
+
+    /* 1. 横長 340x180 矩形に (0,0)->(1,1) の斜め linearGradient (0:#F00, 0.5:#FF0, 1:#00F) */
+    {
+        const char *svg =
+            "<svg viewBox='0 0 400 240'>"
+            "<defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'>"
+            "  <stop offset='0' stop-color='#FF0000'/>"
+            "  <stop offset='0.5' stop-color='#FFFF00'/>"
+            "  <stop offset='1' stop-color='#0000FF'/>"
+            "</linearGradient></defs>"
+            "<rect x='30' y='30' width='340' height='180' fill='url(#g)'/>"
+            "</svg>";
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir, sizeof(ir));
+        assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+        svg_renderer_init(&g_rend, fb, 400, 240);
+        g_forbid_heap = true;
+        assert(svg_renderer_render_ir(&g_rend, ir, ic.out_len, 0x0000u));
+        g_forbid_heap = false;
+
+        /* 左上角付近 (32, 32): t ≈ 0 -> 赤 (#FF0000) */
+        rgb565_to_rgb888(fb[32u * 400u + 32u], &r, &g, &b);
+        assert(r > 230u && g < 30u && b < 20u);
+
+        /* 右上角付近 (368, 32): 対角線上 (t ≈ 0.5) -> 黄色 (#FFFF00) になるべき */
+        rgb565_to_rgb888(fb[32u * 400u + 368u], &r, &g, &b);
+        assert(r > 230u && g > 230u && b < 25u);
+
+        /* 左下角付近 (32, 208): 対角線上 (t ≈ 0.5) -> 黄色 (#FFFF00) になるべき */
+        rgb565_to_rgb888(fb[208u * 400u + 32u], &r, &g, &b);
+        assert(r > 230u && g > 230u && b < 25u);
+
+        /* 右下角付近 (368, 208): t ≈ 1 -> 青 (#0000FF) */
+        rgb565_to_rgb888(fb[208u * 400u + 368u], &r, &g, &b);
+        assert(r < 25u && g < 25u && b > 230u);
+    }
+
+    /* 2. userSpaceOnUse + gradientTransform="scale(2, 0.5)" の異方性スケール */
+    {
+        const char *svg =
+            "<svg viewBox='0 0 400 240'>"
+            "<defs><linearGradient id='gu' gradientUnits='userSpaceOnUse' "
+            "  x1='0' y1='0' x2='100' y2='100' gradientTransform='scale(3, 1)'>"
+            "  <stop offset='0' stop-color='#FF0000'/>"
+            "  <stop offset='0.5' stop-color='#00FF00'/>"
+            "  <stop offset='1' stop-color='#0000FF'/>"
+            "</linearGradient></defs>"
+            "<rect x='0' y='0' width='300' height='100' fill='url(#gu)'/>"
+            "</svg>";
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir, sizeof(ir));
+        assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+        svg_renderer_init(&g_rend, fb, 400, 240);
+        assert(svg_renderer_render_ir(&g_rend, ir, ic.out_len, 0x0000u));
+
+        /* (298, 2) は変換前 (99.3, 2) -> t ≈ 0.506 -> 緑 (#00FF00) */
+        rgb565_to_rgb888(fb[2u * 400u + 298u], &r, &g, &b);
+        assert(r < 25u && g > 230u && b < 25u);
+        /* (2, 98) は変換前 (0.67, 98) -> t ≈ 0.493 -> 緑 (#00FF00) */
+        rgb565_to_rgb888(fb[98u * 400u + 2u], &r, &g, &b);
+        assert(r < 25u && g > 230u && b < 25u);
+    }
+
+    printf("[PASS] 27. Issue #49 (objectBoundingBox & anisotropic gradientTransform diagonal linearGradient) verified.\n");
+}
+
 int main(void) {
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
@@ -2858,6 +2933,7 @@ int main(void) {
     test_issue_41_anim_timing();
     test_issue_42_motion_and_geom_animation();
     test_animated_mask_and_clip_path();
+    test_issue_49_obbox_diagonal_linear_gradient();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }
