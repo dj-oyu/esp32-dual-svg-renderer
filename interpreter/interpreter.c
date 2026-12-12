@@ -1696,6 +1696,8 @@ typedef struct {
     float    font_size;
     float    text_x;
     float    text_y;
+    float    use_w;
+    float    use_h;
     uint16_t node_id;
     int16_t  anim_node_idx;
     uint8_t  fill_rule;
@@ -4000,6 +4002,8 @@ static bool compile_xml_fragment(
         if (STREQ_CI_LIT(tag_start, tag_len, "use")) {
             float ux = attr_length(attrs, attr_count, "x", vb_w, 0.0f);
             float uy = attr_length(attrs, attr_count, "y", vb_h, 0.0f);
+            cur.use_w = attr_length(attrs, attr_count, "width", vb_w, 0.0f);
+            cur.use_h = attr_length(attrs, attr_count, "height", vb_h, 0.0f);
             if (ux != 0.0f || uy != 0.0f) {
                 fmat2d_t ut = { 1.0f, 0.0f, 0.0f, 1.0f, ux, uy };
                 local_xf = fmat_mul(local_xf, ut);
@@ -4299,10 +4303,13 @@ static bool compile_xml_fragment(
                         active_use_ids[active_use_count] = target->id;
                         cur.emitted_begin_node = false;
                         stack[sp + 1] = cur;
+                        float sub_vb_w = *io_vb_w;
+                        float sub_vb_h = *io_vb_h;
+                        float sub_vb_diag = *io_vb_diag;
                         if (!compile_xml_fragment(ctx, grads, defs, root_xml, root_xml_len,
                                                   target->elem_start, target->elem_len,
                                                   stack, sp + 1,
-                                                  io_vb_w, io_vb_h, io_vb_diag,
+                                                  &sub_vb_w, &sub_vb_h, &sub_vb_diag,
                                                   (uint8_t)(use_depth + 1u),
                                                   active_use_ids, (uint8_t)(active_use_count + 1u))) {
                             return false;
@@ -4347,6 +4354,48 @@ static bool compile_xml_fragment(
 
         if (STREQ_CI_LIT(tag_start, tag_len, "g") ||
             (was_use_root && STREQ_CI_LIT(tag_start, tag_len, "symbol"))) {
+            if (was_use_root && STREQ_CI_LIT(tag_start, tag_len, "symbol")) {
+                const xml_attr_t *svb = find_attr(attrs, attr_count, "viewBox");
+                float vx = 0.0f, vy = 0.0f, vw = 0.0f, vh = 0.0f;
+                bool has_svb = false;
+                if (svb) {
+                    const char *vp = svb->val;
+                    const char *ve = svb->val + svb->val_len;
+                    if (parse_float_token(&vp, ve, &vx) && parse_float_token(&vp, ve, &vy) &&
+                        parse_float_token(&vp, ve, &vw) && parse_float_token(&vp, ve, &vh) &&
+                        vw > 0.0f && vh > 0.0f) {
+                        has_svb = true;
+                    }
+                }
+                if (has_svb) {
+                    float dw = (cur.use_w > 0.0f) ? cur.use_w : attr_length(attrs, attr_count, "width", vb_w, vw);
+                    float dh = (cur.use_h > 0.0f) ? cur.use_h : attr_length(attrs, attr_count, "height", vb_h, vh);
+                    if (dw > 0.0f && dh > 0.0f) {
+                        float sx = dw / vw;
+                        float sy = dh / vh;
+                        const xml_attr_t *par = find_attr(attrs, attr_count, "preserveAspectRatio");
+                        fmat2d_t sym_m = fmat_identity();
+                        if (par && STREQ_CI_LIT(par->val, par->val_len, "none")) {
+                            sym_m.a = sx;
+                            sym_m.d = sy;
+                            sym_m.tx = -vx * sx;
+                            sym_m.ty = -vy * sy;
+                        } else {
+                            float s = (sx < sy) ? sx : sy;
+                            sym_m.a = s;
+                            sym_m.d = s;
+                            sym_m.tx = (dw - vw * s) * 0.5f - vx * s;
+                            sym_m.ty = (dh - vh * s) * 0.5f - vy * s;
+                        }
+                        cur.xform = fmat_mul(cur.xform, sym_m);
+                    }
+                    *io_vb_w = vw;
+                    *io_vb_h = vh;
+                    *io_vb_diag = sqrtf((vw * vw + vh * vh) * 0.5f);
+                }
+                cur.use_w = 0.0f;
+                cur.use_h = 0.0f;
+            }
             if (self_closing) {
                 if (opened_mask && !emit_u8(ctx, IR_OP_POP_MASK)) return false;
                 if (opened_clip && !emit_u8(ctx, IR_OP_POP_CLIP)) return false;
