@@ -2905,6 +2905,68 @@ static void test_issue_49_obbox_diagonal_linear_gradient(void) {
     printf("[PASS] 27. Issue #49 (objectBoundingBox & anisotropic gradientTransform diagonal linearGradient) verified.\n");
 }
 
+
+/* =========================================================================
+ * Test 28: Issue #50 (<use> + <symbol> の viewBox と width/height 適用)
+ * ========================================================================= */
+static void test_issue_50_use_symbol_viewbox(void) {
+    static uint8_t ir[8192];
+    static uint16_t fb[400 * 240];
+
+    /* 1. 正方形 symbol (0 0 10 10) を x=200 y=60 width=100 height=100 で配置 */
+    {
+        const char *svg =
+            "<svg viewBox='0 0 400 240'>"
+            "<defs>"
+            "  <symbol id='s' viewBox='0 0 10 10'>"
+            "    <rect x='0' y='0' width='10' height='10' fill='#FF9933'/>"
+            "  </symbol>"
+            "</defs>"
+            "<use href='#s' x='200' y='60' width='100' height='100'/>"
+            "</svg>";
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir, sizeof(ir));
+        assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+        svg_renderer_init(&g_rend, fb, 400, 240);
+        g_forbid_heap = true;
+        assert(svg_renderer_render_ir(&g_rend, ir, ic.out_len, 0x0000u));
+        g_forbid_heap = false;
+
+        /* 100x100 の範囲内 (205..295, 65..155) が塗られ、外は黒 */
+        assert(fb[65u * 400u + 205u] != 0x0000u);
+        assert(fb[155u * 400u + 295u] != 0x0000u);
+        assert(fb[65u * 400u + 195u] == 0x0000u);
+        assert(fb[165u * 400u + 250u] == 0x0000u);
+    }
+
+    /* 2. 非正方形 symbol (viewBox='10 20 10 20') を width=100 height=100 で xMidYMid meet 配置 */
+    {
+        const char *svg =
+            "<svg viewBox='0 0 400 240'>"
+            "<defs>"
+            "  <symbol id='tall' viewBox='10 20 10 20'>"
+            "    <rect x='10' y='20' width='10' height='20' fill='#00FF00'/>"
+            "  </symbol>"
+            "</defs>"
+            "<use href='#tall' x='50' y='40' width='100' height='100'/>"
+            "</svg>";
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir, sizeof(ir));
+        assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+        svg_renderer_init(&g_rend, fb, 400, 240);
+        assert(svg_renderer_render_ir(&g_rend, ir, ic.out_len, 0x0000u));
+
+        /* s = 5 -> 50x100 が (50+25, 40) = (75..125, 40..140) に配置される */
+        assert(fb[90u * 400u + 100u] == 0x07E0u);
+        assert(fb[90u * 400u + 60u]  == 0x0000u);
+        assert(fb[90u * 400u + 140u] == 0x0000u);
+        assert(fb[45u * 400u + 100u] == 0x07E0u);
+        assert(fb[135u * 400u + 100u] == 0x07E0u);
+    }
+
+    printf("[PASS] 28. Issue #50 (<use> with <symbol> viewBox & width/height xMidYMid meet) verified.\n");
+}
+
 int main(void) {
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
     test_protocol_and_framing();
@@ -2934,6 +2996,7 @@ int main(void) {
     test_issue_42_motion_and_geom_animation();
     test_animated_mask_and_clip_path();
     test_issue_49_obbox_diagonal_linear_gradient();
+    test_issue_50_use_symbol_viewbox();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }
