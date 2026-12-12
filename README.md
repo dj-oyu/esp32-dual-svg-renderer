@@ -74,6 +74,8 @@ git submodule add https://github.com/dj-oyu/esp32-dual-svg-renderer.git componen
 ### 主なライブラリ API（テキスト・AA・帯描画・ストリーミング受信）
 
 - **`<text>` / `<tspan>`（TrueType 輪郭展開）**: `svg_interpreter_set_glyph_provider()` に任意のコールバックを登録可能。付属の `svg_ttf_provider.h`（`guition-jc4880p443c` の `mu_ttf` 設計にならったゼロヒープ TrueType リーダー）を使えば、フラッシュ上の `.ttf` をそのまま渡せます。
+  - `text-anchor` は、次に `x` か `y` を持つ `<tspan>` までをひとまとまりとして揃えます。続く空白と改行は 1 つにまとめます。`letter-spacing`、`baseline-shift`、`dominant-baseline`（`central` / `middle` / `hanging` など。字形の寸法の代わりに一般的な書体の比率を使います）も効きます。
+- **スタイルと座標**: `<style>` の規則（`*`・要素名・`.class`・`#id` と、それをつないだもの。子孫セレクタ・疑似クラス・`@` 規則は飛ばします）、`transform-origin`（`viewBox` 基準）、CSS の `transform`、単位 `px` `pt` `pc` `mm` `cm` `in` `em` `ex` `rem`、入れ子の `<svg>`（はみ出しは切りません）、CSS の名前付きの色 148 個。
 - **アンチエイリアス（ON/OFF 切替）**: `svg_renderer_set_antialias(&ctx, true)` で 1 行静的スクラッチによる解析的面積被覆 AA（`font-rs` 方式）と 1px 距離フェザリング・ストローク AA を有効化できます（ゼロヒープ）。
 - **帯（バンド）描画 & バイトスワップ**: `svg_renderer_render_active_band()` で `320×10` などの帯バッファへフルフレームとビット一致で描画でき、`svg_renderer_set_byte_swap(&ctx, true)` で SPI LCD 向け Big-Endian RGB565 出力に対応します。
 - **アニメーション（`<animate>` / `<animateTransform>` / `<animateMotion>` / `<set>`）**: `svg_interpreter_set_anim_timeline()` を登録してコンパイルし、`svg_anim_step()` を呼ぶたびに変化したノードの小さなパケットだけが出ます（シーンの再送なし）。変形・色・不透明度・線幅・位置と大きさに加えて、次も動きます。
@@ -99,7 +101,7 @@ git submodule add https://github.com/dj-oyu/esp32-dual-svg-renderer.git componen
 
 本ライブラリはヒープ確保を一切行わない代わりに、`svg_interpreter_ctx_t`・`svg_anim_timeline_t`・`svg_renderer_ctx_t` は呼び出し側が静的領域または PSRAM に確保し、関数ローカルのスタック消費を最小限に抑えています。
 
-- **Interpreter (`svg_interpreter_compile_svg`)**: 1 回の呼び出しで約 **5.5 KB**（32-bit ESP32-S3 / `-O2` 換算、x86_64 `-O2` で 6,960 B）。`<use>` / `<clipPath>` / `<mask>` が 1 段ネストするごとに `compile_xml_fragment` が約 1.2〜1.7 KB 積み上がるため、呼び出しタスクのスタックは **16 KB 以上**（深い `<use>` 入れ子を扱う場合は 24 KB 以上）を推奨します。
+- **Interpreter (`svg_interpreter_compile_svg`)**: 1 回の呼び出しで約 **5.5 KB**（32-bit ESP32-S3 / `-O2` 換算、x86_64 `-O2` で 7,024 B）。`<use>` / `<clipPath>` / `<mask>` が 1 段ネストするごとに `compile_xml_fragment` が約 1.2〜1.7 KB 積み上がるため、呼び出しタスクのスタックは **16 KB 以上**（深い `<use>` 入れ子を扱う場合は 24 KB 以上）を推奨します。
 - **Renderer (`svg_renderer_render_active` / `render_ir_band`)**: 本体 `render_ir_rect_core` は約 **1.4 KB**、`compute_node_bboxes` は約 **0.9 KB** です。タスクスタック **8 KB 以上** で動作します。
 - **CI ガード**: `make stack-check`（`-fstack-usage`）により、`svg_interpreter_compile_svg` ≤ 7,168 B、`compile_xml_fragment` ≤ 2,048 B、`render_ir_rect_core` ≤ 2,048 B を毎 push / PR で自動検証します。
 

@@ -93,6 +93,8 @@ typedef struct {
     /* 形のアニメーションの対象を出力している間だけ true: 円弧を常に 4 本の三次ベジェにして、
      * 角度が違っても命令の並びがそろうようにする */
     bool     arc_fixed_segs;
+    float    vb_x; /* viewBox の原点 (transform-origin の % と語の基準) */
+    float    vb_y;
 } svg_interpreter_ctx_t;
 
 void svg_interpreter_init(svg_interpreter_ctx_t *ctx, uint8_t *out_buf, size_t out_cap);
