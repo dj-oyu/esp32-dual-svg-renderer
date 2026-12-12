@@ -2216,6 +2216,22 @@ static void patch_grad_endpoints_from_geom(
         float gx0, gy0, gx1, gy1;
         fmat_apply(&gm, ge->c[0], ge->c[1], &gx0, &gy0);
         fmat_apply(&gm, ge->c[2], ge->c[3], &gx1, &gy1);
+        /* Issue #49: 異方性スケール/skew (objectBoundingBox や gradientTransform) でも
+         * 等色線が正しく写像されるよう、逆転置行列から終点ベクトル V = g / ||g||^2 を算出 */
+        float du = ge->c[2] - ge->c[0];
+        float dv = ge->c[3] - ge->c[1];
+        float d_len2 = du * du + dv * dv;
+        float gdet = gm.a * gm.d - gm.b * gm.c;
+        if (d_len2 > 1e-12f && fabsf(gdet) > 1e-12f) {
+            float denom = gdet * d_len2;
+            float grad_x = ( gm.d * du - gm.b * dv) / denom;
+            float grad_y = (-gm.c * du + gm.a * dv) / denom;
+            float g2 = grad_x * grad_x + grad_y * grad_y;
+            if (g2 > 1e-16f) {
+                gx1 = gx0 + grad_x / g2;
+                gy1 = gy0 + grad_y / g2;
+            }
+        }
         q16_16_t q[4] = {
             clamp_f_to_q16(gx0), clamp_f_to_q16(gy0),
             clamp_f_to_q16(gx1), clamp_f_to_q16(gy1)
