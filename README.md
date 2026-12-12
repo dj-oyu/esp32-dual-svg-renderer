@@ -89,6 +89,14 @@ git submodule add https://github.com/dj-oyu/esp32-dual-svg-renderer.git componen
 2. `zero-heap-scanline-rasterizer` : ゼロヒープ＆省スタック描画・De Casteljau分割・Non-Zero/Even-Odd・RGB565アルファ合成
 3. `dual-node-transport` : COBS＋CRC32フレーミング・A/Bダブルバッファ・StackChan↔Guition 結線とESP-IDF統合
 
+### スタック使用量・タスク設計の目安（ESP32 / CoreS3）
+
+本ライブラリはヒープ確保を一切行わない代わりに、`svg_interpreter_ctx_t`・`svg_anim_timeline_t`・`svg_renderer_ctx_t` は呼び出し側が静的領域または PSRAM に確保し、関数ローカルのスタック消費を最小限に抑えています。
+
+- **Interpreter (`svg_interpreter_compile_svg`)**: 1 回の呼び出しで約 **5.5 KB**（32-bit ESP32-S3 / `-O2` 換算、x86_64 `-O2` で 6,528 B）。`<use>` / `<clipPath>` / `<mask>` が 1 段ネストするごとに `compile_xml_fragment` が約 1.2〜1.7 KB 積み上がるため、呼び出しタスクのスタックは **16 KB 以上**（深い `<use>` 入れ子を扱う場合は 24 KB 以上）を推奨します。
+- **Renderer (`svg_renderer_render_active` / `render_ir_band`)**: 本体 `render_ir_rect_core` は約 **1.4 KB**、`compute_node_bboxes` は約 **0.9 KB** です。タスクスタック **8 KB 以上** で動作します。
+- **CI ガード**: `make stack-check`（`-fstack-usage`）により、`svg_interpreter_compile_svg` ≤ 7,168 B、`compile_xml_fragment` ≤ 2,048 B、`render_ir_rect_core` ≤ 2,048 B を毎 push / PR で自動検証します。
+
 ## 検証の3層構成
 
 | 層 | 内容 | 実行タイミング | 時間 |
