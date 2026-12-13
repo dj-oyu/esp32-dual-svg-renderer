@@ -26,6 +26,10 @@ extern "C" {
 #ifndef SVG_RENDER_NOISE_TABLES
 #define SVG_RENDER_NOISE_TABLES 4u /* ゆがみの乱数表を残しておく数。1 つ約 2.3 KB。1 つのシーンの seed の種類がこれを超えると遅くなる */
 #endif
+#define SVG_RENDER_STILL_STEP 16u /* 動かない絵を取っておく単位 (横の画素数) */
+#ifndef SVG_RENDER_STILL_LAYERS
+#define SVG_RENDER_STILL_LAYERS 2 /* 動かない絵に、平均でこれだけ塗りが重なっていれば、描かずに写す */
+#endif
 #ifndef SVG_RENDER_MAX_FILTERS
 #define SVG_RENDER_MAX_FILTERS 24u /* 1 つのシーンで使える filter の数。超えた分はぼかさずに描く */
 #endif
@@ -249,6 +253,13 @@ typedef struct {
     const uint8_t      *filter_memory;
     float               filter_vp[3]; /* filters を用意したときの画面への拡大と位置 */
     const svg_fx_noise_t *noises; /* 用意してある乱数表。NULL なら下の 1 つを使う */
+
+    uint16_t           *still;       /* 取っておいた、動かない部分の絵。NULL なら使わない */
+    uint8_t            *still_ok;    /* 行と横 SVG_RENDER_STILL_STEP 画素ごとに、絵があるか */
+    uint32_t            still_end;   /* IR のこの位置より前が、動かない部分 */
+    uint32_t            still_plain; /* 先頭の、画面全体を 1 色で塗る四角の終わり */
+    uint32_t            draw_from, draw_to; /* IR のこの範囲だけを描く */
+    bool                draw_over;   /* 消さずに、今ある絵の上に描く */
     svg_fx_noise_t      noise;
 } svg_render_scratch_t;
 
@@ -323,6 +334,14 @@ typedef struct {
     uint64_t              last_groups_apart;
     svg_fx_noise_t        noises[SVG_RENDER_NOISE_TABLES]; /* 描き始める前に作り、描いている間は変えない */
     uint32_t              noise_used[SVG_RENDER_NOISE_TABLES], noise_clock;
+
+    /* 先頭から続く動かない部分の絵を取っておき、前で何かが動いたときに写す */
+    uint16_t             *still;             /* width x height。続けて、あるかどうかの表 */
+    uint32_t              still_end, still_plain;
+    uint32_t              still_clock;       /* 変化のあったフレームの数 */
+    uint32_t              node_from[IR_MAX_NODES];  /* そのノードが効き始める IR の位置 */
+    uint32_t              node_moved[IR_MAX_NODES]; /* 最後に変わったときの still_clock */
+
     uint16_t              filter_linear[256];
     uint16_t              filter_srgb[257];
 
@@ -368,6 +387,15 @@ void svg_renderer_attach_ir_buffers(
  * scratch は、その絵を描くときの作業場所。NULL なら ctx の中のものを使う。描画と同時には使わない。
  */
 void svg_renderer_set_filter_memory(svg_renderer_ctx_t *ctx, void *memory, size_t bytes, svg_render_scratch_t *scratch);
+
+/**
+ * 動かない背景の絵を置くメモリーを渡す (PSRAM でよい)。大きさは svg_renderer_still_bytes() 以上。
+ * svg_renderer_begin_changes / render_rect で、しばらく変わっていない先頭部分を描き直さずに写すようになる。
+ * 絵は、渡さないときと 1 画素も変わらない。変わった範囲の四角は、左右が 16 の倍数に広がる。
+ * NULL を渡すか、大きさが足りなければ、使わない (false を返す)。描いている間は呼ばない。
+ */
+size_t svg_renderer_still_bytes(const svg_renderer_ctx_t *ctx);
+bool svg_renderer_set_still_memory(svg_renderer_ctx_t *ctx, void *memory, size_t bytes);
 
 /**
  * 受信 (apply_packet) と描画 (render_active) を別タスクで呼ぶ場合に、ロック関数を登録する。
