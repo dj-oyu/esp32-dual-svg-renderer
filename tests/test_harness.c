@@ -4005,6 +4005,25 @@ static void test_opacity_groups_and_filters(void) {
         assert(dark > 150u);
     }
 
+    /* 乱数表を残しておける数より多くの seed を使っても、1 つずつ描いたときと同じ形になる */
+    enum { SEEDS = SVG_RENDER_NOISE_TABLES + 2u };
+    static char all[4096], one[1024];
+    size_t n_all = 0u;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int i = 0; i < (int)SEEDS; ++i) {
+            const int y = 8 + i * 12;
+            snprintf(one, sizeof(one), "<filter id='w%d' filterUnits='userSpaceOnUse' x='0' y='0' width='120' height='80'><feTurbulence baseFrequency='.05' numOctaves='2' type='fractalNoise' seed='%d'/>"
+                     "<feDisplacementMap in='SourceGraphic' scale='8' xChannelSelector='R' yChannelSelector='G'/></filter><path d='M10 %dH110' stroke='#000' stroke-width='2' filter='url(#w%d)'/>", i, i * 7, y, i);
+            if (pass == 0) {
+                n_all += (size_t)snprintf(all + n_all, sizeof(all) - n_all, "%s", one);
+                continue;
+            }
+            fx_render(one, fb2, 0u, NULL, 0.0f);
+            assert(memcmp(fb + (y - 6) * FX_T_W, fb2 + (y - 6) * FX_T_W, 12u * FX_T_W * sizeof(fb[0])) == 0);
+        }
+        if (pass == 0) fx_render(all, fb, 0u, NULL, 0.0f);
+    }
+
     /* <animate> で stdDeviation を動かす */
     const char *grow = "<filter id='b' x='-1' y='-1' width='3' height='3'><feGaussianBlur stdDeviation='0'><animate attributeName='stdDeviation' from='0' to='8' dur='1s'/></feGaussianBlur></filter>"
                        "<rect x='50' y='30' width='20' height='20' filter='url(#b)'/>";

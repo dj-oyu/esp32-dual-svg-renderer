@@ -69,6 +69,11 @@ typedef struct {
     int16_t  grad[2][256][2];   /* 単位ベクトル * 16384 */
 } svg_fx_noise_t;
 
+/** この seed と成分の表か */
+static inline bool svg_fx_noise_is(const svg_fx_noise_t *n, int32_t seed, uint32_t channel_x, uint32_t channel_y) {
+    return n->ready && n->seed == seed && n->channel[0] == channel_x && n->channel[1] == channel_y;
+}
+
 void svg_fx_noise_init(svg_fx_noise_t *n, float seed, uint8_t channel_x, uint8_t channel_y);
 
 /** (x, y) でのノイズ。仕様の計算どおりで、0..1 に収める */
