@@ -109,6 +109,7 @@ git submodule add https://github.com/dj-oyu/esp32-dual-svg-renderer.git componen
   - **破線**: `stroke-dashoffset`。`pathLength` も使えるので、`pathLength="1" stroke-dasharray="1"` で長さを測らずに「線が描かれていく」動きを書けます。
   - 形が動いても、`objectBoundingBox` のグラデーションは元の形の範囲のままです。
   - `<use>` で写した中の動きは、写しごとに動きます。
+  - `keyTimes` と `values` の個数が違う動きは、仕様どおり無効です（`dropped_tracks` に数えます）。
   - 差分の表の分だけ IR が増えます（1 つの形につき 1 点 4 バイト）。1 シーンの上限は `IR_MAX_BUFFER_BYTES` です。
 - **ストリーミング COBS 受信**: `ir_cobs_rx_feed()` に UART/SPI/USB-CDC の任意長チャンクを流し込むだけで、フレーム切り出しとオーバーフロー再同期をゼロヒープで行えます。
 - **ESP32-S3 PIE (128-bit SIMD) 高速化**: `CONFIG_IDF_TARGET_ESP32S3` ビルド時、背景クリア・不透明塗り (`svg_pie_fill_u16`)、定数アルファ合成 (`svg_pie_blend_const_rgb565`)、AA ピクセル別アルファ合成 (`svg_pie_blend_alpha_rgb565`) を 8 ピクセル並列の PIE アセンブリで自動実行します（スカラー版とビット単位完全一致、非 S3 環境は C99 フォールバック）。

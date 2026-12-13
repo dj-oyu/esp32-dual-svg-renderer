@@ -2230,6 +2230,25 @@ static void test_issues_39_43_stroke_scale_and_anim_limits(void) {
         assert(tl.track_count == 0u);
     }
 
+    /* 4b. keyTimes と values の個数が違う動きは、SVG 1.1 のとおり無効。同じなら動く */
+    {
+        static const struct { const char *times; bool ok; } k[] = {
+            { "0;.2;1", true }, { "0;.2;1;", true }, { "0;1", false }, { "0;.2;.5;1", false },
+            { "0;1' calcMode='paced", true },
+        };
+        for (size_t i = 0u; i < sizeof(k) / sizeof(k[0]); ++i) {
+            char svg[256];
+            const int n = snprintf(svg, sizeof(svg), "<svg viewBox='0 0 200 120'><circle cx='10' cy='60' r='8' fill='#0f0'>"
+                "<animate attributeName='opacity' dur='1s' values='0;1;0' keyTimes='%s'/></circle></svg>", k[i].times);
+            svg_interpreter_ctx_t ic;
+            svg_interpreter_init(&ic, ir_a, sizeof(ir_a));
+            svg_anim_timeline_reset(&tl);
+            svg_interpreter_set_anim_timeline(&ic, &tl);
+            assert(svg_interpreter_compile_svg(&ic, svg, (size_t)n));
+            assert(tl.track_count == (k[i].ok ? 1u : 0u) && tl.dropped_tracks == (k[i].ok ? 0u : 1u));
+        }
+    }
+
     /* 5. Issue #43: id だけの静的部品が 40 個あっても、動く部品 1 個が動く (dropped_nodes == 0) */
     {
         static char svg_id40[4096];
