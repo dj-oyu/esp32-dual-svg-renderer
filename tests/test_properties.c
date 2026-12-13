@@ -467,8 +467,8 @@ static void put_effect_attrs(void) {
 
 static void put_motion(void) {
     switch (rnd() % 6u) {
-        case 0: put("<animateTransform attributeName='transform' type='translate' values='0 0;%u %u;0 0' dur='1s'/>", rnd() % 30u, rnd() % 30u); break;
-        case 1: put("<animate attributeName='opacity' values='1;.%u;1' dur='1s'/>", rnd() % 10u); break;
+        case 0: put("<animateTransform attributeName='transform' type='translate' values='0 0;%u %u;0 0' dur='%us'/>", rnd() % 30u, rnd() % 30u, 1u + rnd() % 3u); break;
+        case 1: put("<animate attributeName='opacity' values='1;.%u;1' dur='%us'/>", rnd() % 10u, 1u + rnd() % 3u); break;
         case 2: put("<animate attributeName='fill' values='#f00;#0%x0;#f00' dur='1s'/>", rnd() % 16u); break;
         default: break;
     }
@@ -514,8 +514,9 @@ static void make_fx_svg(void) {
     put("<svg viewBox='0 0 %u %u'><defs>", FX_W, FX_H);
     put("<linearGradient id='g' color-interpolation='%s'><stop stop-color='#f80'/><stop offset='1' stop-color='#08f' stop-opacity='.5'/></linearGradient>",
         (rnd() & 1u) ? "linearRGB" : "sRGB");
-    put("<mask id='m'><circle cx='48' cy='40' r='34' fill='#fff'%s/></mask><clipPath id='c'><circle cx='48' cy='40' r='36'/></clipPath>",
-        (rnd() & 1u) ? " filter='url(#f0)'" : "");
+    put("<mask id='m'><circle cx='48' cy='40' r='34' fill='#fff'%s>%s</circle></mask><clipPath id='c'><circle cx='48' cy='40' r='36'/></clipPath>",
+        (rnd() & 1u) ? " filter='url(#f0)'" : "",
+        (rnd() % 4u == 0u) ? "<animateTransform attributeName='transform' type='translate' values='0 0;20 9;0 0' dur='2s'/>" : "");
     put("<filter id='f0'><feGaussianBlur stdDeviation='%u.%u'>", s, rnd() % 10u);
     if (moves) put("<animate attributeName='stdDeviation' values='0;%u;0' dur='1s'/>", 1u + rnd() % 9u);
     put("</feGaussianBlur></filter>");
@@ -552,10 +553,11 @@ static void prop_effects_match_in_parts(void) {
     static svg_anim_timeline_t tl;
     static svg_interpreter_ctx_t ic;
     static uint8_t mem[2][160 * 1024];
+    static uint16_t still[FX_W * FX_H + (FX_W / 16u) * FX_H / 2u]; /* 動かない部分の絵 */
     static svg_render_scratch_t other;
     svg_renderer_ctx_t *both[2] = { &ref, &inc };
     section_begin();
-    unsigned with_fx = 0u, partial = 0u;
+    unsigned with_fx = 0u, partial = 0u, kept = 0u, copied = 0u;
     for (unsigned t = 0u; t < 400u * g_scale && g_failures == g_section_base; ++t) {
         const uint32_t seed = g_rng;
         make_fx_svg();
@@ -572,20 +574,31 @@ static void prop_effects_match_in_parts(void) {
             svg_renderer_set_dither(both[k], t % 3u != 0u);
             svg_renderer_set_filter_memory(both[k], mem[k], bytes, NULL);
         }
+        if (t % 4u != 0u) CHECK(svg_renderer_set_still_memory(&inc, still, sizeof(still)), "still memory refused");
+        const unsigned steps = (t % 4u == 1u) ? 20u : 5u; /* 長く動かすと、止まった所が途中で動かない部分に入る */
+        uint32_t still_end = 0u;
         size_t n = svg_interpreter_build_scene_packet(pkt, sizeof(pkt), ir, ic.out_len);
         CHECK(n && apply_to_both(pkt, n, both), "scene packet refused");
         n = ir_packet_pack(pkt, sizeof(pkt), IR_PKT_FRAME_COMMIT, 0u, NULL, 0u);
         (void)apply_to_both(pkt, n, both);
-        for (unsigned step = 0u; step < 5u && g_failures == g_section_base; ++step) {
+        for (unsigned step = 0u; step < steps && g_failures == g_section_base; ++step) {
             (void)svg_anim_step(&tl, (float)(step * 170u), step == 0u, true, pkt, sizeof(pkt), apply_to_both, both);
             CHECK(svg_renderer_render_active(&ref, 0u), "render failed seed=0x%08X\n%s", (unsigned)seed, g_svg);
             svg_rect_t rects[6];
             size_t count = 0u;
             CHECK(svg_renderer_begin_changes(&inc, 0u, rects, 6u, &count), "begin_changes failed seed=0x%08X\n%s", (unsigned)seed, g_svg);
+            if (inc.still_end > 0u && count > 0u) {
+                if (inc.still_end == still_end) copied++;
+                else kept++;
+            }
+            still_end = inc.still_end;
             for (size_t k = count; k-- > 0u;) {
                 for (uint16_t y = 0u; y < rects[k].h; y = (uint16_t)(y + 23u)) {
                     const svg_rect_t r = { rects[k].x, (uint16_t)(rects[k].y + y), rects[k].w, (uint16_t)((rects[k].h < y + 23) ? rects[k].h - y : 23) };
-                    CHECK(svg_renderer_render_rect(&inc, (y & 1u) ? &other : NULL, r), "render_rect failed");
+                    const uint16_t cut = (t % 4u == 2u && r.w > 7u) ? 7u : 0u; /* 取っておく絵の升目の途中で分ける */
+                    const svg_rect_t a = { r.x, r.y, cut, r.h }, b = { (uint16_t)(r.x + cut), r.y, (uint16_t)(r.w - cut), r.h };
+                    CHECK(svg_renderer_render_rect(&inc, (y & 1u) ? &other : NULL, a) &&
+                          svg_renderer_render_rect(&inc, (y & 1u) ? &other : NULL, b), "render_rect failed");
                 }
             }
             if (step > 0u && count > 0u) partial++;
@@ -613,6 +626,7 @@ static void prop_effects_match_in_parts(void) {
             (void)svg_renderer_render_ir(&ref, mut, ic.out_len, 0u);
         }
     }
+    CHECK(kept > 40u && copied > 100u, "too few frames that keep (%u) or copy (%u) the still part", kept, copied);
     CHECK(with_fx > 100u && partial > 100u, "too few scenes with filters (%u) or motion (%u)", with_fx, partial);
     section_end("P8. Opacity groups, filters and masks: bands and changed regions match the full picture");
 }

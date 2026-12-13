@@ -3456,6 +3456,8 @@ static bool render_part(
     /* Issue #11: 先頭が全画面不透明な静的背景矩形なら clear_color の二重書きを省略 */
     if (sub && sub->rt) {
         pos = sub->start;
+    } else if (!sub && ctx->draw_over) {
+        pos = 0u;
     } else if (!sub &&
         detect_fullscreen_opaque_bg(ctx, ir_buf, ir_len,
                                     &vp, &fill_rgba, &fill_rule,
@@ -3491,6 +3493,8 @@ static bool render_part(
     const svg_path_box_t *box = sub ? sub->boxes : ctx->path_boxes;
     const svg_path_box_t *box_end = box ? ctx->path_boxes + ctx->path_box_count : NULL;
 
+    const uint32_t draw_from = sub ? 0u : ctx->draw_from, draw_to = sub ? UINT32_MAX : ctx->draw_to;
+
     const int32_t *const pad = (sub && (sub->box_pad[0] | sub->box_pad[1] | sub->box_pad[2] | sub->box_pad[3])) ? sub->box_pad : NULL;
     svg_path_box_t moved_box;
 
@@ -3517,7 +3521,8 @@ static bool render_part(
                 b = cur_box = &moved_box;
             }
             if ((int32_t)b->x1 <= (int32_t)rt.clip_x0 || (int32_t)b->x0 >= (int32_t)rt.clip_x1 ||
-                (int32_t)b->y1 <= (int32_t)rt.clip_y0 || (int32_t)b->y0 >= (int32_t)rt.clip_y1) {
+                (int32_t)b->y1 <= (int32_t)rt.clip_y0 || (int32_t)b->y0 >= (int32_t)rt.clip_y1 ||
+                (uint32_t)b->end_off <= draw_from || b->start_off >= draw_to) {
                 pos = (size_t)b->end_off;
                 continue;
             }
@@ -3946,6 +3951,7 @@ static bool render_part(
                         }
                     }
                 }
+                if (op_off < draw_from || op_off >= draw_to) eff_vis = false; /* 範囲を記録できなかったパス */
                 if (sub && sub->recolor) {
                     eff_fill = (sub->color & 0xFFFFFF00u) | (eff_fill & 0xFFu);
                     eff_stroke = (sub->color & 0xFFFFFF00u) | (eff_stroke & 0xFFu);
@@ -4004,6 +4010,70 @@ static bool render_part(
     return true;
 }
 
+/* 取っておいた絵の、この範囲が全部そろっているか */
+static bool still_ready(const svg_render_scratch_t *s, uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1) {
+    const uint32_t cols = (s->width + SVG_RENDER_STILL_STEP - 1u) / SVG_RENDER_STILL_STEP;
+    const uint32_t c0 = x0 / SVG_RENDER_STILL_STEP, c1 = (x1 + SVG_RENDER_STILL_STEP - 1u) / SVG_RENDER_STILL_STEP;
+    for (uint32_t y = y0; y < y1; ++y) {
+        if (memchr(s->still_ok + y * cols + c0, 0, c1 - c0)) return false;
+    }
+    return true;
+}
+
+/* 描いた絵を取っておく。半端な升目は捨てる。描く範囲は重ならないので、2 つのコアが同じ升目に書くことはない */
+static void still_keep(const svg_render_scratch_t *s, const uint16_t *fb, uint32_t stride, uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1) {
+    const uint32_t cols = (s->width + SVG_RENDER_STILL_STEP - 1u) / SVG_RENDER_STILL_STEP;
+    const uint32_t c0 = (x0 + SVG_RENDER_STILL_STEP - 1u) / SVG_RENDER_STILL_STEP;
+    const uint32_t c1 = (x1 == s->width) ? cols : x1 / SVG_RENDER_STILL_STEP;
+    if (c0 >= c1) return;
+    const uint32_t left = c0 * SVG_RENDER_STILL_STEP, right = (c1 == cols) ? s->width : c1 * SVG_RENDER_STILL_STEP;
+    for (uint32_t y = y0; y < y1; ++y) {
+        memcpy(s->still + (size_t)y * s->width + left, fb + (size_t)(y - y0) * stride + left, (right - left) * sizeof(uint16_t));
+        memset(s->still_ok + y * cols + c0, 1, c1 - c0);
+    }
+}
+
+/* この範囲で、動かない部分を写すほうが描くより得か。
+ * PSRAM の絵を写すのは、1 枚を塗るより遅い (ESP32-P4 で測った) */
+static bool still_pays(const svg_render_scratch_t *s, int32_t x0, int32_t x1, int32_t y0, int32_t y1) {
+    int32_t left = (x1 - x0) * (y1 - y0) * SVG_RENDER_STILL_LAYERS;
+    for (size_t i = 0u; i < s->path_box_count && left > 0; ++i) {
+        const svg_path_box_t *b = &s->path_boxes[i];
+        if (b->start_off >= s->still_end) break;
+        if ((uint32_t)b->end_off <= s->still_plain) continue;
+        const int32_t ax = (b->x0 > x0) ? b->x0 : x0, bx = (b->x1 < x1) ? b->x1 : x1;
+        const int32_t ay = (b->y0 > y0) ? b->y0 : y0, by = (b->y1 < y1) ? b->y1 : y1;
+        if (ax < bx && ay < by) left -= (bx - ax) * (by - ay);
+    }
+    return left <= 0;
+}
+
+static bool render_rows(svg_render_scratch_t *ctx, const svg_render_node_table_t *nt, const uint8_t *ir_buf, size_t ir_len,
+                        uint16_t *fb, uint16_t x0, uint16_t x1, uint16_t y, uint16_t n, uint16_t stride_px, uint16_t clear_color) {
+    ctx->pool_used = 0u;
+    ctx->group_used = 0u;
+    ctx->draw_from = 0u;
+    ctx->draw_to = UINT32_MAX;
+    ctx->draw_over = false;
+    if (ctx->still && still_pays(ctx, x0, x1, y, y + n)) {
+        if (still_ready(ctx, x0, x1, y, (uint32_t)y + n)) {
+            for (uint32_t i = 0u; i < n; ++i) {
+                memcpy(fb + (size_t)i * stride_px + x0, ctx->still + ((size_t)y + i) * ctx->width + x0, (size_t)(x1 - x0) * sizeof(uint16_t));
+            }
+        } else {
+            ctx->draw_to = ctx->still_end;
+            if (!render_part(ctx, nt, ir_buf, ir_len, fb, x0, x1, y, n, stride_px, clear_color, NULL, NULL, NULL)) return false;
+            still_keep(ctx, fb, stride_px, x0, x1, y, (uint32_t)y + n);
+            ctx->pool_used = 0u;
+            ctx->group_used = 0u;
+        }
+        ctx->draw_from = ctx->still_end;
+        ctx->draw_to = UINT32_MAX;
+        ctx->draw_over = true;
+    }
+    return render_part(ctx, nt, ir_buf, ir_len, fb, x0, x1, y, n, stride_px, clear_color, NULL, NULL, NULL);
+}
+
 /* 範囲を 1 回で描く。控えの場所が足りなければ、行を分けて描き直す */
 static bool render_ir_rect_core(
     svg_render_scratch_t *ctx,
@@ -4020,13 +4090,12 @@ static bool render_ir_rect_core(
 ) {
     uint32_t rows = band_h;
     for (uint32_t y = 0u; y < band_h && band_y + y < ctx->height;) {
-        const uint32_t n = (band_h - y < rows) ? band_h - y : rows;
-        ctx->pool_used = 0u;
-        ctx->group_used = 0u;
+        uint32_t n = (band_h - y < rows) ? band_h - y : rows;
+        if (band_y + y + n > ctx->height) n = ctx->height - (band_y + y);
         ctx->want_split = false;
         ctx->may_split = n > 1u;
-        if (!render_part(ctx, nt, ir_buf, ir_len, band_fb + (size_t)y * stride_px, clip_x0, clip_x1, (uint16_t)(band_y + y),
-                         (uint16_t)n, stride_px, clear_color, NULL, NULL, NULL)) {
+        if (!render_rows(ctx, nt, ir_buf, ir_len, band_fb + (size_t)y * stride_px, clip_x0, clip_x1, (uint16_t)(band_y + y),
+                         (uint16_t)n, stride_px, clear_color)) {
             if (!ctx->want_split) return false;
             rows = (n > SVG_RENDER_MASK_STRIP_H) ? SVG_RENDER_MASK_STRIP_H : n / 2u;
             continue;
@@ -4496,6 +4565,7 @@ static void scratch_begin(const svg_renderer_ctx_t *ctx, svg_render_scratch_t *s
     s->filter_count = use_boxes ? ctx->filter_count : 0u;
     s->filter_memory = ctx->filter_memory;
     s->noises = use_boxes ? ctx->noises : NULL;
+    s->still = NULL;
     memcpy(s->filter_vp, ctx->filter_vp, sizeof(s->filter_vp));
 }
 
@@ -4524,6 +4594,7 @@ static bool compute_node_bboxes(
     bool bb_sgrad = false;
     ctx->filter_count = 0u;
     ctx->noise_clock++;
+    memset(ctx->node_from, 0xFF, sizeof(ctx->node_from));
     ctx->groups_apart = 0u;
 
     uint32_t fill_rgba = 0xFFFFFFFFu;
@@ -4608,6 +4679,7 @@ static bool compute_node_bboxes(
                 memcpy(&node_id, ir_buf + pos, sizeof(uint16_t)); pos += sizeof(uint16_t);
                 memcpy(&base_xform, ir_buf + pos, sizeof(ir_matrix2d_t)); pos += sizeof(ir_matrix2d_t);
                 if (nsp + 1 >= IR_MAX_PATH_DEPTH) return false;
+                if (node_id < IR_MAX_NODES && op_off < ctx->node_from[node_id]) ctx->node_from[node_id] = (uint32_t)op_off;
                 ir_matrix2d_t local_m = (node_id < IR_MAX_NODES && nt->xform_override[node_id])
                                         ? nt->xforms[node_id] : base_xform;
                 node_stack[nsp + 1].node_id = node_id;
@@ -4747,6 +4819,10 @@ static bool compute_node_bboxes(
                 if (mask_scope_sp < SVG_RENDER_MAX_MASK_DEPTH) {
                     mask_scope_cnt[mask_scope_sp] = collect_ir_node_ids(
                         ir_buf + pos, (size_t)mlen, mask_scope_nids[mask_scope_sp], 8u, &has_filter);
+                    for (uint8_t k = 0u; k < mask_scope_cnt[mask_scope_sp]; ++k) {
+                        const uint16_t nid = mask_scope_nids[mask_scope_sp][k];
+                        if (nid < IR_MAX_NODES && op_off < ctx->node_from[nid]) ctx->node_from[nid] = (uint32_t)op_off;
+                    }
                     for (size_t i = 0u; i < n_scope; ++i) {
                         if (!scopes[i].is_filter) continue;
                         uint32_t *key = &ctx->filters[scopes[i].index].key;
@@ -5483,6 +5559,10 @@ static void dirty_add_box(const svg_renderer_ctx_t *ctx, dirty_rect_t *list, siz
     dirty_rect_t r = { b->x0, b->y0, b->x1, b->y1 };
     if (r.x0 < 0) r.x0 = 0;
     if (r.y0 < 0) r.y0 = 0;
+    if (ctx->still_end > 0u && r.x0 < r.x1) { /* 取っておく絵の升目に合わせる */
+        r.x0 &= ~(int32_t)(SVG_RENDER_STILL_STEP - 1u);
+        r.x1 = (r.x1 + (int32_t)SVG_RENDER_STILL_STEP - 1) & ~(int32_t)(SVG_RENDER_STILL_STEP - 1u);
+    }
     if (r.x1 > (int32_t)ctx->width)  r.x1 = (int32_t)ctx->width;
     if (r.y1 > (int32_t)ctx->height) r.y1 = (int32_t)ctx->height;
     if (r.x0 < r.x1 && r.y0 < r.y1) dirty_add(list, count, cap, r);
@@ -5512,6 +5592,73 @@ void svg_renderer_invalidate(svg_renderer_ctx_t *ctx) {
 }
 
 #define DIRTY_RECTS_MAX 16u
+#define STILL_FRAMES 8u /* これだけのあいだ変わらなければ、動かない部分とみなす */
+
+static size_t still_cells(const svg_renderer_ctx_t *ctx) {
+    return (size_t)((ctx->width + SVG_RENDER_STILL_STEP - 1u) / SVG_RENDER_STILL_STEP) * ctx->height;
+}
+
+size_t svg_renderer_still_bytes(const svg_renderer_ctx_t *ctx) {
+    return ctx ? (size_t)ctx->width * ctx->height * sizeof(uint16_t) + still_cells(ctx) : 0u;
+}
+
+bool svg_renderer_set_still_memory(svg_renderer_ctx_t *ctx, void *memory, size_t bytes) {
+    if (!ctx) return false;
+    const bool ok = memory && ((uintptr_t)memory & 1u) == 0u && bytes >= svg_renderer_still_bytes(ctx);
+    ctx->still = ok ? (uint16_t *)memory : NULL;
+    ctx->still_end = 0u;
+    ctx->has_last_frame = false;
+    return ok;
+}
+
+/* 先頭から、しばらく変わっていない所までの終わりを決める。restart: 取ってある絵はもう使えない */
+static void still_plan(svg_renderer_ctx_t *ctx, const uint8_t *buf, size_t len, const bool *dirty, bool restart) {
+    if (!ctx->still) return;
+    if (restart) {
+        ctx->still_clock = 0u;
+        ctx->still_end = 0u;
+        for (size_t n = 0u; n < IR_MAX_NODES; ++n) ctx->node_moved[n] = UINT32_MAX;
+        return;
+    }
+    const uint32_t now = ++ctx->still_clock;
+    uint32_t end = (uint32_t)len;
+    for (size_t n = 1u; n < IR_MAX_NODES; ++n) {
+        if (dirty[n]) ctx->node_moved[n] = now;
+        if (ctx->node_moved[n] == UINT32_MAX || now - ctx->node_moved[n] >= STILL_FRAMES) continue;
+        const uint32_t from = (ctx->node_from[n] == UINT32_MAX) ? 0u : ctx->node_from[n];
+        if (from < end) end = from;
+    }
+    for (size_t i = 0u; i < ctx->filter_count; ++i) {
+        if (ctx->filters[i].look != ctx->filters[i].last_look && ctx->filters[i].start_off < end) end = ctx->filters[i].start_off;
+    }
+    if (ctx->groups_apart != ctx->last_groups_apart) {
+        for (size_t i = 0u; i < ctx->path_box_count; ++i) {
+            const uint32_t at = ctx->path_boxes[i].start_off;
+            if (at >= end) break;
+            if (buf[at] == IR_OP_PUSH_GROUP) end = at;
+        }
+    }
+    /* グループとフィルターは、まとめて 1 つの絵にしてから重ねるので、途中では切れない */
+    for (size_t i = 0u; i < ctx->path_box_count; ++i) {
+        const svg_path_box_t *b = &ctx->path_boxes[i];
+        if (b->start_off >= end) break;
+        if ((uint32_t)b->end_off > end && (buf[b->start_off] == IR_OP_PUSH_GROUP || buf[b->start_off] == IR_OP_FILTER)) end = b->start_off;
+    }
+    /* 始まったばかりの絵では、何が動くのかがまだ分からない */
+    if (now < 2u || ctx->path_box_count == 0u || ctx->path_box_count >= SVG_RENDER_MAX_BAND_PATHS) end = 0u;
+    viewport_xform_t vp;
+    uint32_t c0, c1;
+    uint8_t rule;
+    float w;
+    size_t plain = 0u;
+    ctx->scratch.width = ctx->width;
+    ctx->scratch.height = ctx->height;
+    if (end > 0u && !detect_fullscreen_opaque_bg(&ctx->scratch, buf, len, &vp, &c0, &rule, &c1, &w, &plain)) plain = 0u;
+    ctx->still_plain = (uint32_t)plain;
+    if (end <= plain) end = 0u;
+    if (end != ctx->still_end) memset(ctx->still + (size_t)ctx->width * ctx->height, 0, still_cells(ctx));
+    ctx->still_end = end;
+}
 
 bool svg_renderer_begin_changes(
     svg_renderer_ctx_t *ctx,
@@ -5568,6 +5715,7 @@ bool svg_renderer_begin_changes(
         ctx->filters[i].last_cut = ctx->filters[i].cut;
     }
     ctx->last_filter_rough = ctx->filter_rough;
+    still_plan(ctx, buf, len, dirty_snap, need_full);
 
     if (need_full) {
         ctx->has_last_frame = true;
@@ -5615,6 +5763,12 @@ bool svg_renderer_render_rect(svg_renderer_ctx_t *ctx, svg_render_scratch_t *scr
     if ((uint32_t)rect.x + rect.w > ctx->width || (uint32_t)rect.y + rect.h > ctx->height) return false;
     if (!scratch) scratch = &ctx->scratch;
     scratch_begin(ctx, scratch, true);
+    if (ctx->still_end > 0u) {
+        scratch->still = ctx->still;
+        scratch->still_ok = (uint8_t *)(ctx->still + (size_t)ctx->width * ctx->height);
+        scratch->still_end = ctx->still_end;
+        scratch->still_plain = ctx->still_plain;
+    }
     return render_ir_rect_core(scratch, &ctx->frame_nodes, ctx->ir_slots[ctx->frame_slot],
                                ctx->ir_slot_len[ctx->frame_slot],
                                ctx->framebuffer + (size_t)rect.y * (size_t)ctx->width,
