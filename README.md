@@ -89,7 +89,7 @@ git submodule add https://github.com/dj-oyu/esp32-dual-svg-renderer.git componen
   - 色を混ぜるぼかしは、仕様の初期値どおり光の強さ（`linearRGB`）で混ぜます。影や 1 色の光は濃さだけを計算するので、色つきより軽くなります。
   - 標準偏差が画面の 3.2 画素を超えると、2 倍ごとに絵を縦横半分に縮めてぼかします。強いぼかしほど、計算する画素が減ります。置き場所が足りなければ、さらに縮めます。
   - ぼかした絵は、中身が変わらない限り作り直しません。位置だけが動くときも使い回します。
-  - ゆがみ（`feTurbulence` + `feDisplacementMap`。手描き風の揺れ）は、画素ではなく線の形を動かします。そのため線の太さは変わらず、ぎざぎざにもなりません。ノイズは仕様の計算どおりで、`seed` が同じなら同じ形です。
+  - ゆがみ（`feTurbulence` + `feDisplacementMap`。手描き風の揺れ）は、画素ではなく線の形を動かします。そのため線の太さは変わらず、ぎざぎざにもなりません。ノイズは仕様の計算どおりで、`seed` が同じなら同じ形です。`seed` ごとの乱数表を `SVG_RENDER_NOISE_TABLES`（既定 4、1 つ約 2.3 KB）まで残すので、1 つのシーンで使う `seed` の種類がこれを超えると遅くなります。
   - `stdDeviation` `dx` `dy` `scale` `baseFrequency` `seed` は `<animate>` で動きます。
   - 仕様との違い: 縦と横で強さの違うぼかしを、回した図形に掛けても、ぼかす向きは画面の縦横のままです。
 - **帯（バンド）描画 & バイトスワップ**: `svg_renderer_render_active_band()` で `320×10` などの帯バッファへフルフレームとビット一致で描画でき、`svg_renderer_set_byte_swap(&ctx, true)` で SPI LCD 向け Big-Endian RGB565 出力に対応します。

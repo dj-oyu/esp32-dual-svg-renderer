@@ -159,6 +159,7 @@ typedef struct {
     svg_render_scratch_t *ctx;
     const struct fx_warp *warp;          /* NULL なら形をゆがませない */
     float  warp_pad;                     /* ゆがみで動く画素数の上限 */
+    float  warp_at[2], warp_to[2];       /* 最後に動かした点と、その行き先。次の線分は、たいていここから始まる */
     const struct screen_grad *stroke_sg; /* 線のグラデーション (NULL = 単色) */
     path_dash_t dash;
     size_t edge_count;
@@ -2937,6 +2938,9 @@ static void plan_again(const filter_def_t *f, const ir_filter_layer_t *l, const 
  * ------------------------------------------------------------------------- */
 typedef struct fx_warp {
     const svg_fx_noise_t *noise;
+    svg_fx_noise_t *own;    /* 作業場所で作った表。中にある別のゆがみが作り替えるので、使う前に確かめる。NULL なら変わらない表 */
+    float    seed;
+    uint8_t  channels;      /* ir_filter_layer_t の noise */
     float    inv[6];        /* 画面 -> ノイズの座標 */
     float    mx[4];         /* ノイズの値 -> 画面のずれ */
     uint32_t octaves;
@@ -2945,12 +2949,36 @@ typedef struct fx_warp {
     float    pad;           /* 動く画素数の上限 */
 } fx_warp_t;
 
+static const svg_fx_noise_t *find_noise(const svg_fx_noise_t *tables, float seed, uint32_t noise) {
+    for (uint32_t i = 0u; tables && i < SVG_RENDER_NOISE_TABLES; ++i) {
+        if (svg_fx_noise_is(&tables[i], (int32_t)seed, (noise >> 1) & 3u, (noise >> 3) & 3u)) return &tables[i];
+    }
+    return NULL;
+}
+
+/* この画面で使う乱数表を用意する。描く前に呼ぶ。入りきらない分は、描くときに作業場所で作る */
+static void keep_noise(svg_renderer_ctx_t *ctx, float seed, uint32_t noise) {
+    const svg_fx_noise_t *found = find_noise(ctx->noises, seed, noise);
+    uint32_t at = found ? (uint32_t)(found - ctx->noises) : 0u;
+    if (!found) {
+        for (uint32_t i = 1u; i < SVG_RENDER_NOISE_TABLES; ++i) {
+            if (ctx->noise_clock - ctx->noise_used[i] > ctx->noise_clock - ctx->noise_used[at]) at = i;
+        }
+        if (ctx->noises[at].ready && ctx->noise_used[at] == ctx->noise_clock) return;
+        svg_fx_noise_init(&ctx->noises[at], seed, (noise >> 1) & 3u, (noise >> 3) & 3u);
+    }
+    ctx->noise_used[at] = ctx->noise_clock;
+}
+
 static bool warp_set(fx_warp_t *w, svg_render_scratch_t *ctx, const filter_def_t *f, const ir_filter_layer_t *l,
                      const float m[6], const filter_plan_t *p) {
     const float det = m[0] * m[3] - m[2] * m[1];
     if (l->octaves == 0u || p->warp < 0.05f || fabsf(det) < 1e-9f) return false;
-    svg_fx_noise_init(&ctx->noise, f->val[l->seed], (l->noise >> 1) & 3u, (l->noise >> 3) & 3u);
-    w->noise = &ctx->noise;
+    w->noise = find_noise(ctx->noises, f->val[l->seed], l->noise);
+    w->own = w->noise ? NULL : &ctx->noise;
+    w->seed = f->val[l->seed];
+    w->channels = (uint8_t)l->noise;
+    if (w->own) w->noise = w->own;
     w->octaves = (l->octaves > 6u) ? 6u : l->octaves;
     w->turbulence = (l->noise & 1u) != 0u;
     const float fx = fabsf(f->val[l->fx]), fy = fabsf(f->val[l->fy]), id = 1.0f / det;
@@ -2963,11 +2991,11 @@ static bool warp_set(fx_warp_t *w, svg_render_scratch_t *ctx, const filter_def_t
     const float s = f->val[l->scale];
     for (uint32_t i = 0u; i < 4u; ++i) w->mx[i] = m[i] * s;
     w->pad = p->warp + 1.0f;
-    /* いちばん粗いノイズの 1 目盛りを 8 つ、細かい重ねはそのぶん細かく刻む */
+    /* 刻んだ線と本当の位置との差は、刻みの長さの 2 乗に比例する。測ると、ほとんどの点で
+     * 0.27 * ずれの幅 * (目盛りの細かさ * 刻み)^2 * (2^重ね - 1) 画素に収まる。曲線を折れ線に直すときと同じくらいの 0.2 画素を許す */
     float most = 0.0f;
     for (uint32_t i = 0u; i < 4u; ++i) if (fabsf(w->inv[i]) > most) most = fabsf(w->inv[i]);
-    const float fine = (float)(1u << ((w->octaves > 3u) ? 2u : w->octaves - 1u));
-    w->step = 1.0f / (8.0f * most * fine + 1e-6f);
+    w->step = sqrtf(0.2f / (0.54f * p->warp * most * most * (float)((1u << w->octaves) - 1u) + 1e-9f));
     if (w->step < 2.0f) w->step = 2.0f;
     if (w->step > 24.0f) w->step = 24.0f;
     return true;
@@ -3164,11 +3192,12 @@ static void pb_add_warped_line(path_builder_t *pb, float x0, float y0, float x1,
         const float pad = ((pb->stroke_pad > 0.0f) ? pb->stroke_pad : 0.0f) + w->pad;
         if (pb_outside(pb, (y0 < y1) ? y0 : y1, (y0 < y1) ? y1 : y0, pad)) return;
     }
+    if (w->own) svg_fx_noise_init(w->own, w->seed, (w->channels >> 1) & 3u, (w->channels >> 3) & 3u); /* 同じ表なら何もしない */
     const float dx = x1 - x0, dy = y1 - y0, len = sqrtf(dx * dx + dy * dy);
     uint32_t n = (uint32_t)(len / w->step) + 1u;
     if (n > 512u) n = 512u;
-    float px, py;
-    warp_point(w, x0, y0, &px, &py);
+    float px = pb->warp_to[0], py = pb->warp_to[1];
+    if (x0 != pb->warp_at[0] || y0 != pb->warp_at[1]) warp_point(w, x0, y0, &px, &py);
     const float inv = 1.0f / (float)n;
     for (uint32_t i = 1u; i <= n; ++i) {
         const float t = (float)i * inv;
@@ -3179,6 +3208,10 @@ static void pb_add_warped_line(path_builder_t *pb, float x0, float y0, float x1,
         px = qx;
         py = qy;
     }
+    pb->warp_at[0] = x1;
+    pb->warp_at[1] = y1;
+    pb->warp_to[0] = px;
+    pb->warp_to[1] = py;
 }
 
 typedef struct {
@@ -3187,6 +3220,15 @@ typedef struct {
     bool          opacity_taken; /* このノードの不透明度は、グループがまとめて掛ける */
 } node_stack_entry_t;
 
+static inline int16_t clamp_i16(int32_t v) {
+    return (int16_t)((v < -32768) ? -32768 : (v > 32767) ? 32767 : v);
+}
+
+/* 箱を広げる画素数。壊れた IR の大きすぎる値でも、足し算があふれない */
+static inline int32_t pad_px(float v) {
+    return (v > -20000.0f && v < 20000.0f) ? (int32_t)ceilf(v) : (v < 0.0f) ? -20000 : 20000;
+}
+
 /* IR の一部だけを、外側の状態を引き継いで描く */
 typedef struct {
     size_t                    start;    /* 始まり。終わりは ir_len */
@@ -3194,6 +3236,7 @@ typedef struct {
     size_t                    top;
     const render_target_t    *rt;       /* 描き足す先。NULL なら、黒で消してから描く */
     const svg_path_box_t     *boxes;
+    int32_t                   box_pad[4]; /* フィルターが中身を動かす画素数 (左、上、右、下)。boxes はこれを含まない */
     const fx_warp_t          *warp;
     bool                      recolor;  /* 色を color に替え、濃さだけを使う */
     uint32_t                  color;
@@ -3281,7 +3324,11 @@ static SVG_FX_NOINLINE bool draw_filter(svg_render_scratch_t *ctx, const svg_ren
             warp.inv[5] -= warp.inv[1] * p.dx + warp.inv[3] * p.dy;
             sub.warp = &warp;
         }
-        if (sub.warp || p.dx != 0.0f || p.dy != 0.0f) sub.boxes = NULL;
+        const float pad = (sub.warp == &warp) ? warp.pad : 0.0f;
+        sub.box_pad[0] += pad_px(pad - p.dx);
+        sub.box_pad[1] += pad_px(pad - p.dy);
+        sub.box_pad[2] += pad_px(pad + p.dx);
+        sub.box_pad[3] += pad_px(pad + p.dy);
         if ((l.flags & IR_FILTER_SOLID) && !inherit->recolor) {
             sub.recolor = true;
             sub.color = l.rgba;
@@ -3317,6 +3364,7 @@ static SVG_FX_NOINLINE bool filter_at(svg_render_scratch_t *ctx, const svg_rende
     inner.top = top;
     inner.boxes = boxes;
     inner.warp = warp;
+    if (sub) memcpy(inner.box_pad, sub->box_pad, sizeof(inner.box_pad));
     inner.recolor = sub && sub->recolor;
     inner.color = sub ? sub->color : 0u;
     inner.each = each;
@@ -3434,6 +3482,7 @@ static bool render_part(
     path_builder_t pb;
     pb.warp = sub ? sub->warp : NULL;
     pb.warp_pad = pb.warp ? pb.warp->pad : 0.0f;
+    pb.warp_at[0] = pb.warp_at[1] = NAN;
     pb_reset(&pb, ctx);
     pb.cull_y0 = (float)band_y;
     pb.cull_y1 = (float)band_end_y;
@@ -3441,6 +3490,9 @@ static bool render_part(
     /* 範囲がクリップの外にあるパスは、座標の変換もせずに飛ばす (Issue #12, #36) */
     const svg_path_box_t *box = sub ? sub->boxes : ctx->path_boxes;
     const svg_path_box_t *box_end = box ? ctx->path_boxes + ctx->path_box_count : NULL;
+
+    const int32_t *const pad = (sub && (sub->box_pad[0] | sub->box_pad[1] | sub->box_pad[2] | sub->box_pad[3])) ? sub->box_pad : NULL;
+    svg_path_box_t moved_box;
 
     path_morph_t morph;
     memset(&morph, 0, sizeof(morph));
@@ -3455,6 +3507,15 @@ static bool render_part(
         while (box < box_end && box->start_off < (uint32_t)pos) box++;
         if (box < box_end && box->start_off == (uint32_t)pos) {
             const svg_path_box_t *b = cur_box = box++;
+            if (pad) {
+                moved_box = *b;
+                moved_box.x0 = clamp_i16(b->x0 - pad[0]);
+                moved_box.y0 = clamp_i16(b->y0 - pad[1]);
+                moved_box.x1 = clamp_i16(b->x1 + pad[2]);
+                moved_box.y1 = clamp_i16(b->y1 + pad[3]);
+                moved_box.flags = 0u; /* 動いた先で重なるかもしれない */
+                b = cur_box = &moved_box;
+            }
             if ((int32_t)b->x1 <= (int32_t)rt.clip_x0 || (int32_t)b->x0 >= (int32_t)rt.clip_x1 ||
                 (int32_t)b->y1 <= (int32_t)rt.clip_y0 || (int32_t)b->y0 >= (int32_t)rt.clip_y1) {
                 pos = (size_t)b->end_off;
@@ -4329,6 +4390,7 @@ static SVG_FX_NOINLINE bool scope_open_filter(svg_renderer_ctx_t *ctx, svg_box_s
         filter_plan_t p;
         plan_layer(f, &f->layer[i], m, &p);
         const float warp = (p.warp > 0.0f) ? p.warp + 1.0f : 0.0f;
+        if (p.warp > 0.0f) keep_noise(ctx, f->val[f->layer[i].seed], f->layer[i].noise);
         const float x = p.reach_x + warp, y = p.reach_y + warp;
         if (x - p.dx > sc->margin[0]) sc->margin[0] = x - p.dx;
         if (y - p.dy > sc->margin[1]) sc->margin[1] = y - p.dy;
@@ -4351,6 +4413,7 @@ static SVG_FX_NOINLINE bool scope_open_filter(svg_renderer_ctx_t *ctx, svg_box_s
     }
     o->one_color = true;
     o->color = 0u;
+    o->cut = false;
     memset(&o->body, 0, sizeof(o->body));
     memset(&o->region, 0, sizeof(o->region));
     o->key = fold(2166136261u, &o->xform, sizeof(o->xform));
@@ -4410,6 +4473,7 @@ static SVG_FX_NOINLINE svg_node_bbox_t scope_close_filter(svg_renderer_ctx_t *ct
     } else {
         *whole = !(f->flags & IR_FILTER_REGION_USER) &&
                  (out.x0 < o->region.x0 || out.y0 < o->region.y0 || out.x1 > o->region.x1 || out.y1 > o->region.y1);
+        o->cut = *whole;
         if (o->region.x0 > out.x0) out.x0 = o->region.x0;
         if (o->region.y0 > out.y0) out.y0 = o->region.y0;
         if (o->region.x1 < out.x1) out.x1 = o->region.x1;
@@ -4431,6 +4495,7 @@ static void scratch_begin(const svg_renderer_ctx_t *ctx, svg_render_scratch_t *s
     s->filters = ctx->filters;
     s->filter_count = use_boxes ? ctx->filter_count : 0u;
     s->filter_memory = ctx->filter_memory;
+    s->noises = use_boxes ? ctx->noises : NULL;
     memcpy(s->filter_vp, ctx->filter_vp, sizeof(s->filter_vp));
 }
 
@@ -4458,6 +4523,7 @@ static bool compute_node_bboxes(
     filter_def_t fdef;
     bool bb_sgrad = false;
     ctx->filter_count = 0u;
+    ctx->noise_clock++;
     ctx->groups_apart = 0u;
 
     uint32_t fill_rgba = 0xFFFFFFFFu;
@@ -5497,6 +5563,10 @@ bool svg_renderer_begin_changes(
 
     prepare_filters(ctx, &ctx->frame_nodes, buf, len, scene_id);
     if (ctx->filter_rough || ctx->last_filter_rough) need_full = true;
+    for (size_t i = 0u; i < ctx->filter_count; ++i) {
+        if (ctx->filters[i].cut != ctx->filters[i].last_cut) need_full = true;
+        ctx->filters[i].last_cut = ctx->filters[i].cut;
+    }
     ctx->last_filter_rough = ctx->filter_rough;
 
     if (need_full) {

@@ -23,6 +23,9 @@ extern "C" {
  * 足りなければ、SVG_RENDER_MASK_STRIP_H 行ずつに分けて描く */
 #define SVG_RENDER_POOL_BYTES     (4u * SVG_RENDER_MASK_STRIP_H * SVG_RENDER_MAX_WIDTH)
 #define SVG_RENDER_MAX_IMAGE 1024u /* 縮めた絵の幅と高さの上限 */
+#ifndef SVG_RENDER_NOISE_TABLES
+#define SVG_RENDER_NOISE_TABLES 4u /* ゆがみの乱数表を残しておく数。1 つ約 2.3 KB。1 つのシーンの seed の種類がこれを超えると遅くなる */
+#endif
 #ifndef SVG_RENDER_MAX_FILTERS
 #define SVG_RENDER_MAX_FILTERS 24u /* 1 つのシーンで使える filter の数。超えた分はぼかさずに描く */
 #endif
@@ -109,6 +112,7 @@ typedef struct {
     bool            one_color;
     uint32_t        color;
     uint32_t        key;                       /* 中身が変わったかを見る */
+    bool            cut, last_cut;             /* フィルターの範囲が絵を切っている。変わったら、動いていない中身も現れたり消えたりする */
     uint32_t        look, last_look;           /* 絵の作り方。変わったら、フィルター全体を描き直す */
     svg_filter_image_t image[IR_MAX_FILTER_LAYERS];
 } svg_filter_t;
@@ -244,6 +248,7 @@ typedef struct {
     size_t              filter_count;
     const uint8_t      *filter_memory;
     float               filter_vp[3]; /* filters を用意したときの画面への拡大と位置 */
+    const svg_fx_noise_t *noises; /* 用意してある乱数表。NULL なら下の 1 つを使う */
     svg_fx_noise_t      noise;
 } svg_render_scratch_t;
 
@@ -316,6 +321,8 @@ typedef struct {
     bool                  last_filter_rough;
     uint64_t              groups_apart;      /* bit i: i 番目のグループは 1 つずつ掛けている */
     uint64_t              last_groups_apart;
+    svg_fx_noise_t        noises[SVG_RENDER_NOISE_TABLES]; /* 描き始める前に作り、描いている間は変えない */
+    uint32_t              noise_used[SVG_RENDER_NOISE_TABLES], noise_clock;
     uint16_t              filter_linear[256];
     uint16_t              filter_srgb[257];
 

@@ -455,7 +455,7 @@ static void put(const char *fmt, ...) {
 static unsigned g_masks; /* 外側にあるマスクの数 (描けるのは 2 枚まで) */
 static void put_effect_attrs(void) {
     if (rnd() % 3u == 0u) put(" opacity='.%u'", 1u + rnd() % 9u);
-    if (rnd() % 3u == 0u) put(" filter='url(#f%u)'", rnd() % 8u);
+    if (rnd() % 3u == 0u) put(" filter='url(#f%u)'", rnd() % 9u);
     if (rnd() % 8u == 0u) put(" filter='drop-shadow(%upx 2px %upx #306)'", rnd() % 5u, rnd() % 4u);
     if (rnd() % 8u == 0u && g_masks < 2u) {
         put(" mask='url(#m)'");
@@ -529,6 +529,10 @@ static void make_fx_svg(void) {
     put("<filter id='f4' filterUnits='userSpaceOnUse' x='10' y='10' width='60' height='50'><feFlood flood-color='#0a4' flood-opacity='.5' result='k'/><feBlend in='SourceGraphic' in2='k'/></filter>");
     put("<filter id='f5' color-interpolation-filters='sRGB'><feOffset dx='5' dy='-3'/><feGaussianBlur stdDeviation='1'/><feColorMatrix values='0 0 0 0 1 0 0 0 0 .8 0 0 0 0 0 0 0 0 1.5 0'/></filter>");
     put("<filter id='f6'><feMorphology radius='1'/></filter>");
+    /* ゆがみを何枚も重ねる。残しておける乱数表の数 (SVG_RENDER_NOISE_TABLES) を超える */
+    put("<filter id='f7'>");
+    for (uint32_t i = 0u; i < 4u; ++i) put("<feTurbulence baseFrequency='.04' seed='%u' result='n%u'/><feDisplacementMap in='SourceGraphic' in2='n%u' scale='%u' result='w%u'/>", 60u + i, i, i, 4u + 3u * i, i);
+    put("<feMerge><feMergeNode in='w0'/><feMergeNode in='w1'/><feMergeNode in='w2'/><feMergeNode in='w3'/></feMerge></filter>");
     put("</defs><rect width='96' height='80' fill='#123'/>");
     put_tree(3u);
     put("</svg>");

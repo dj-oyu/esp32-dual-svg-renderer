@@ -448,7 +448,7 @@ static int32_t noise_random(int32_t seed) {
 
 void svg_fx_noise_init(svg_fx_noise_t *n, float seed, uint8_t channel_x, uint8_t channel_y) {
     int32_t s = (int32_t)seed;
-    if (n->ready && n->seed == s && n->channel[0] == channel_x && n->channel[1] == channel_y) return;
+    if (svg_fx_noise_is(n, s, channel_x, channel_y)) return;
     n->ready = true;
     n->seed = s;
     n->channel[0] = channel_x;
@@ -482,12 +482,18 @@ void svg_fx_noise_init(svg_fx_noise_t *n, float seed, uint8_t channel_x, uint8_t
     }
 }
 
+/* floorf は関数の呼び出しになる */
+static inline int32_t floor_i32(float v) {
+    const int32_t i = (int32_t)v;
+    return i - ((float)i > v);
+}
+
 void svg_fx_noise(const svg_fx_noise_t *n, float x, float y, uint32_t octaves, bool turbulence, float out[2]) {
     float sum[2] = { 0.0f, 0.0f }, amp = 1.0f;
     for (uint32_t o = 0u; o < octaves; ++o, amp *= 0.5f, x *= 2.0f, y *= 2.0f) {
-        const float fx = floorf(x), fy = floorf(y);
-        const float rx0 = x - fx, ry0 = y - fy, rx1 = rx0 - 1.0f, ry1 = ry0 - 1.0f;
-        const uint32_t bx = (uint32_t)(int32_t)fx, by = (uint32_t)(int32_t)fy; /* 仕様の +4096 は、256 で割った余りには効かない */
+        const int32_t ix = floor_i32(x), iy = floor_i32(y);
+        const float rx0 = x - (float)ix, ry0 = y - (float)iy, rx1 = rx0 - 1.0f, ry1 = ry0 - 1.0f;
+        const uint32_t bx = (uint32_t)ix, by = (uint32_t)iy; /* 仕様の +4096 は、256 で割った余りには効かない */
         const uint32_t i = n->lattice[bx & 255u], j = n->lattice[(bx + 1u) & 255u];
         const uint32_t y0 = by & 255u, y1 = (by + 1u) & 255u;
         const uint32_t b00 = n->lattice[(i + y0) & 255u], b10 = n->lattice[(j + y0) & 255u];
