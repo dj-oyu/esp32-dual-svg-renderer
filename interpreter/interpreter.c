@@ -2912,6 +2912,7 @@ static bool finalize_shape_path(
     svg_state_t st_stroke_only = *st;
     st_stroke_only.has_fill = false;
     st_stroke_only.fill_grad_idx = -1;
+    if (!st->has_fill) ctx->last_stroke_cap = 0xFFu; /* 先に書いた分は下で消すので、線の端の形も書き直す */
     if (!emit_paint_state(ctx, grads, &st_stroke_only, stroke_scale)) return false;
     patch_gradients_from_geom(ctx, grads, &st_stroke_only, dash_start, geom_start, geom_end);
 
@@ -3164,6 +3165,7 @@ static bool emit_text_slice(
 
     if (!run_emitted_any) {
         ctx->out_len = run_save_len;
+        ctx->last_stroke_cap = 0xFFu;
     }
     if (out_pen_x) *out_pen_x = pen_x;
     return true;
@@ -6974,6 +6976,7 @@ static bool compile_xml_fragment(
                 if (!emit_shape_geom(ctx, m, &sg)) return false;
                 if (ctx->out_len == geom_start) {
                     ctx->out_len = paint_start; /* 点がない: 修飾命令だけが残ると次のパスに効いてしまう */
+                    ctx->last_stroke_cap = 0xFFu;
                 } else {
                     if (!cur.clip_geom_only && !finalize_shape_path(ctx, grads, &cur, stroke_scale, paint_start, geom_start)) return false;
                     if (!cur.clip_geom_only && sp + 1 < IR_MAX_PATH_DEPTH &&

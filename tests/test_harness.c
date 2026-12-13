@@ -3423,6 +3423,9 @@ static void test_dashoffset_pathlength_use_animation(void) {
     expect_moment("dash does not leak", SVG320("<path d='M20 60 H300' fill='none' stroke='#FFF' stroke-width='6' stroke-dasharray='9'><animate attributeName='stroke-dashoffset' values='0;0' dur='3s'/></path><path d='M20 120 H300' fill='none' stroke='#FFF' stroke-width='6'/>"), 1000.0f,
                   SVG320("<path d='M20 60 H300' fill='none' stroke='#FFF' stroke-width='6' stroke-dasharray='9'/><path d='M20 120 H300' fill='none' stroke='#FFF' stroke-width='6'/>"), 24, 4);
     /* pathLength: 長さを測らずに「全長 = 1」で書ける。静止した破線でも同じ */
+    /* 最初の線が破線でも、丸い端が付く */
+    expect_moment("round caps on dashes", SVG320("<path d='M20 120 H300' fill='none' stroke='#FFF' stroke-width='16' stroke-linecap='round' stroke-dasharray='40 80'/>"), 0.0f,
+                  SVG320("<path d='M20 120 H60 M140 120 H180 M260 120 H300' fill='none' stroke='#FFF' stroke-width='16' stroke-linecap='round'/>"), 8, 0u);
     expect_moment("pathLength, still", SVG320("<path d='M20 120 H300' fill='none' stroke='#FFF' stroke-width='6' pathLength='4' stroke-dasharray='1 1'/>"), 0.0f,
                   SVG320("<path d='M20 120 H90 M160 120 H230' fill='none' stroke='#FFF' stroke-width='6'/>"), 12, 2);
     expect_moment("pathLength, animated", SVG320("<g transform='scale(2)'><path d='M10 60 H150' fill='none' stroke='#FFF' stroke-width='3' pathLength='1' stroke-dasharray='1' stroke-dashoffset='1'><animate attributeName='stroke-dashoffset' to='0' dur='4s'/></path></g>"), 1000.0f,
@@ -4059,6 +4062,48 @@ static void test_opacity_groups_and_filters(void) {
     printf("[PASS] 38. Opacity groups, blur, shadow, displacement and linear-light colours verified.\n");
 }
 
+/* 取っておいた形を使っても、毎回計算した絵と同じ。横に長い形、自分と交わる形、別のシーンへの切り替え */
+static void test_kept_shapes(void) {
+    static uint32_t memory[SVG_RENDER_SHAPE_MIN_BYTES / 4u];
+    static uint16_t fb_plain[320 * 240];
+    static svg_renderer_ctx_t plain;
+    static uint8_t ir[IR_MAX_BUFFER_BYTES], slots[2][IR_MAX_BUFFER_BYTES], pkt[IR_MAX_BUFFER_BYTES + 64u];
+    svg_renderer_init(&g_rend, g_fb_320, 320, 240);
+    svg_renderer_init(&plain, fb_plain, 320, 240);
+    svg_renderer_attach_ir_buffers(&g_rend, g_slot_a, g_slot_b, sizeof(g_slot_a));
+    svg_renderer_attach_ir_buffers(&plain, slots[0], slots[1], sizeof(slots[0]));
+    svg_renderer_set_antialias(&g_rend, true);
+    svg_renderer_set_antialias(&plain, true);
+    assert(!svg_renderer_set_shape_memory(&g_rend, memory, sizeof(memory) - 4u));
+    assert(svg_renderer_set_shape_memory(&g_rend, memory, sizeof(memory)));
+    for (int scene = 0; scene < 4; ++scene) {
+        char svg[1024];
+        snprintf(svg, sizeof(svg), "<svg viewBox='0 0 320 240'><rect width='320' height='240' fill='#124'/>"
+                 "<path d='M4 %d L316 60 L316 70 L4 190 L160 4 L%d 230 L4 60 L4 50 L300 200 L310 190 L20 200 L10 210 Z' fill='#e83' fill-rule='%s' stroke='#fff' stroke-width='%d'/>"
+                 "<path d='M4 92 L80 94 L160 92 L316 94 L316 112 L160 114 L80 110 L4 112 L3 108 L2 104 L2 100 L3 96 Z' fill='#48f'/>"
+                 "<circle cy='90' r='20' fill='#4f8'><animate attributeName='cx' values='20;300' dur='2s'/></circle></svg>",
+                 40 + 9 * scene, 200 + 20 * scene, (scene & 1) ? "nonzero" : "evenodd", 3 + scene);
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir, sizeof(ir));
+        svg_interpreter_set_anim_timeline(&ic, &g_mtl);
+        assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+        size_t n = svg_interpreter_build_scene_packet(pkt, sizeof(pkt), ir, ic.out_len);
+        assert(n && svg_renderer_apply_packet(&g_rend, pkt, n) && svg_renderer_apply_packet(&plain, pkt, n));
+        n = ir_packet_pack(pkt, sizeof(pkt), IR_PKT_FRAME_COMMIT, 0u, NULL, 0u);
+        assert(svg_renderer_apply_packet(&g_rend, pkt, n) && svg_renderer_apply_packet(&plain, pkt, n));
+        for (int f = 0; f < 10; ++f) {
+            uint8_t a[256];
+            svg_rect_t r;
+            assert(svg_anim_step(&g_mtl, (float)f * 210.0f, true, true, a, sizeof(a), single_anim_sink, &g_rend) >= 0);
+            assert(svg_anim_step(&g_mtl, (float)f * 210.0f, true, true, a, sizeof(a), single_anim_sink, &plain) >= 0);
+            assert(svg_renderer_render_changes(&g_rend, 0u, &r) && svg_renderer_render_changes(&plain, 0u, &r));
+            assert(memcmp(g_fb_320, fb_plain, sizeof(fb_plain)) == 0);
+        }
+        assert(memory[1] == 2u); /* 取っておいた形の数 */
+    }
+    printf("[PASS] Kept shapes draw the same picture, across scenes too.\n");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
@@ -4100,6 +4145,7 @@ int main(void) {
     test_changes_by_rects();
     test_fast_paths_keep_the_picture();
     test_opacity_groups_and_filters();
+    test_kept_shapes();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }

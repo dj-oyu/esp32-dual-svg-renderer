@@ -430,7 +430,12 @@ static void prop_mutated_path_animation_ir(void) {
         }
         (void)svg_renderer_render_active(&g_rend, 0u);
         svg_rect_t ch;
-        (void)svg_renderer_render_changes(&g_rend, 0u, &ch);
+        static uint32_t shapes[SVG_RENDER_SHAPE_MIN_BYTES / 4u];
+        CHECK(svg_renderer_set_shape_memory(&g_rend, shapes, sizeof(shapes)), "shape memory refused");
+        for (unsigned k = 0u; k < 4u; ++k) { /* 見つからない、2 度目、作る、使う */
+            (void)svg_renderer_render_changes(&g_rend, 0u, &ch);
+            svg_renderer_invalidate(&g_rend);
+        }
         for (size_t i = 0; i < 64u; ++i) CHECK(fb[32u * 32u + i] == 0xA5A5u, "wrote past the framebuffer (t=%u)", t);
     }
     section_end("P7. Mutated shape/dash animation IR renders in bounds and terminates");
@@ -469,6 +474,7 @@ static void put_motion(void) {
     switch (rnd() % 6u) {
         case 0: put("<animateTransform attributeName='transform' type='translate' values='0 0;%u %u;0 0' dur='%us'/>", rnd() % 30u, rnd() % 30u, 1u + rnd() % 3u); break;
         case 1: put("<animate attributeName='opacity' values='1;.%u;1' dur='%us'/>", rnd() % 10u, 1u + rnd() % 3u); break;
+        case 3: put("<animate attributeName='stroke-dashoffset' values='0;6;3' calcMode='discrete' dur='1s'/>"); break;
         case 2: put("<animate attributeName='fill' values='#f00;#0%x0;#f00' dur='1s'/>", rnd() % 16u); break;
         default: break;
     }
@@ -476,10 +482,13 @@ static void put_motion(void) {
 
 static void put_shape(void) {
     const unsigned x = rnd() % 80u, y = rnd() % 64u, s = 4u + rnd() % 30u;
-    const char *const paint[4] = { "fill='#e42'", "fill='#29f' stroke='#fff' stroke-width='3'", "fill='none' stroke='#fc2' stroke-width='4' stroke-linecap='round'", "fill='url(#g)'" };
+    const char *const paint[6] = { "fill='#e42'", "fill='#29f' stroke='#fff' stroke-width='3'", "fill='none' stroke='#fc2' stroke-width='4' stroke-linecap='round'",
+                                   "fill='none' stroke='#2fc' stroke-width='5' stroke-linecap='round' stroke-linejoin='round'", "fill='#a4f' fill-rule='evenodd' stroke='url(#g)' stroke-width='3'",
+                                   "fill='url(#g)'" };
     const char *const tag[3] = { "rect", "circle", "path" };
     const unsigned k = rnd() % 3u;
-    put("<%s %s", tag[k], paint[rnd() % 4u]);
+    put("<%s %s", tag[k], paint[rnd() % 6u]);
+    if (rnd() % 4u == 0u) put(" stroke-dasharray='%u 3'", 2u + rnd() % 6u);
     if (k == 0u) put(" x='%u' y='%u' width='%u' height='%u'", x, y, s, 4u + rnd() % 30u);
     else if (k == 1u) put(" cx='%u' cy='%u' r='%u'", x, y, s / 2u);
     else put(" d='M%u %uQ%u %u %u %uL%u %u'", x, y, rnd() % 96u, rnd() % 80u, rnd() % 96u, rnd() % 80u, x, y + s);
@@ -557,7 +566,7 @@ static void prop_effects_match_in_parts(void) {
     static svg_render_scratch_t other;
     svg_renderer_ctx_t *both[2] = { &ref, &inc };
     section_begin();
-    unsigned with_fx = 0u, partial = 0u, kept = 0u, copied = 0u;
+    unsigned with_fx = 0u, partial = 0u, kept = 0u, copied = 0u, shaped = 0u;
     for (unsigned t = 0u; t < 400u * g_scale && g_failures == g_section_base; ++t) {
         const uint32_t seed = g_rng;
         make_fx_svg();
@@ -574,6 +583,8 @@ static void prop_effects_match_in_parts(void) {
             svg_renderer_set_dither(both[k], t % 3u != 0u);
             svg_renderer_set_filter_memory(both[k], mem[k], bytes, NULL);
         }
+        static uint32_t shapes[SVG_RENDER_SHAPE_MIN_BYTES / 4u];
+        if (t % 3u != 1u) CHECK(svg_renderer_set_shape_memory(&inc, shapes, sizeof(shapes)), "shape memory refused");
         if (t % 4u != 0u) CHECK(svg_renderer_set_still_memory(&inc, still, sizeof(still)), "still memory refused");
         const unsigned steps = (t % 4u == 1u) ? 20u : 5u; /* 長く動かすと、止まった所が途中で動かない部分に入る */
         uint32_t still_end = 0u;
@@ -608,6 +619,7 @@ static void prop_effects_match_in_parts(void) {
                   t, step, bad, at % FX_W, at / FX_W, (unsigned)seed, g_svg);
         }
         if (ref.filter_count > 0u) with_fx++;
+        if (t % 3u != 1u) shaped += shapes[1]; /* 取っておいた形の数 */
         /* 帯ごとに描いた静止画 */
         svg_renderer_init(&ref, fb_ref, FX_W, FX_H);
         svg_renderer_set_filter_memory(&ref, mem[0], bytes, NULL);
@@ -627,6 +639,7 @@ static void prop_effects_match_in_parts(void) {
         }
     }
     CHECK(kept > 40u && copied > 100u, "too few frames that keep (%u) or copy (%u) the still part", kept, copied);
+    CHECK(shaped > 200u, "too few kept shapes (%u)", shaped);
     CHECK(with_fx > 100u && partial > 100u, "too few scenes with filters (%u) or motion (%u)", with_fx, partial);
     section_end("P8. Opacity groups, filters and masks: bands and changed regions match the full picture");
 }

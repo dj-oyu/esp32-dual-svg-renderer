@@ -104,6 +104,7 @@ git submodule add https://github.com/dj-oyu/esp32-dual-svg-renderer.git componen
   - 動きのパケットは、描いている途中で受け取ってもかまいません。そのコマには混ざらず、次のコマで描かれます。
   - 別の画面がフレームバッファを書き換えたら、`svg_renderer_invalidate()` を呼ぶと、次に全部を描きます。
   - `svg_renderer_set_still_memory(&ctx, memory, svg_renderer_still_bytes(&ctx))` でメモリー（PSRAM でよい。800×480 で約 790 KB）を渡すと、背景の絵を取っておいて、その前で何かが動いたときに描き直さず写します。背景とみなすのは、先頭から、最近 8 回の変化で動いていない所までです。写すのは、塗りが平均 2 枚ぶん（`SVG_RENDER_STILL_LAYERS`）以上重なっている範囲だけです。奥のほうで何かが動き続ける絵には効きません。描かれる絵は、渡さないときと同じです。
+  - `svg_renderer_set_shape_memory(&ctx, memory, bytes)` で `SVG_RENDER_SHAPE_MIN_BYTES`（約 160 KB）以上のメモリー（PSRAM でよい）を渡すと、同じ形を何度も描くときに、塗る範囲を取っておいて使い回します。手描き風に揺れる線は、`seed` が何種類かをくり返すあいだ、線ごとに取っておけます。曲線の多い形の手前で何かが動くときにも効きます。取っておくのは、前にも同じ形で描いたものだけなので、動き続けている図形には使いません。メモリーが足りない分は、これまでどおり毎回計算します。描かれる絵は、渡さないときと同じです。
   - `SVG_RENDER_GRAD_LUTS`（既定 2）は、残しておくグラデーションの色の表の数です。1 つ約 3 KB で、色の組み合わせが多い絵では増やすと速くなります。
 - **アニメーション（`<animate>` / `<animateTransform>` / `<animateMotion>` / `<set>`）**: `svg_interpreter_set_anim_timeline()` を登録してコンパイルし、`svg_anim_step()` を呼ぶたびに変化したノードの小さなパケットだけが出ます（シーンの再送なし）。変形・色・不透明度・線幅・位置と大きさに加えて、次も動きます。
   - **線の形**: `<path>` の `d`、`<polyline>` / `<polygon>` の `points`、`<line>` の `x1` `y1` `x2` `y2`、`<ellipse>` の `rx` `ry`、線のある `<circle>` の `r`（線の太さは変わりません）。SVG 1.1 のとおり、値どうしで命令の種類と数がそろっている必要があります（そろわない指定は捨てて `dropped_tracks` に数えます）。1 図形あたり値は合計 24 個まで。

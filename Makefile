@@ -30,7 +30,7 @@ $(HARNESS_BIN): tests/test_harness.c $(LIB_SRCS) $(HDRS) | build
 	$(CC) $(CFLAGS) tests/test_harness.c $(LIB_SRCS) -o $@ $(LDFLAGS)
 
 $(PROPS_BIN): tests/test_properties.c $(LIB_SRCS) $(HDRS) | build
-	$(CC) $(CFLAGS) -DSVG_RENDER_STILL_LAYERS=0 tests/test_properties.c $(LIB_SRCS) -o $@ $(LDFLAGS)
+	$(CC) $(CFLAGS) -DSVG_RENDER_STILL_LAYERS=0 -DSVG_RENDER_SHAPES=40u -DSVG_RENDER_SHAPE_OPS=1u -DSVG_RENDER_SHAPE_IDLE=3u tests/test_properties.c $(LIB_SRCS) -o $@ $(LDFLAGS)
 
 ## Tier 1 (seconds): oracle harness + property/fuzz tests with a fixed seed
 test: $(HARNESS_BIN) $(PROPS_BIN)
