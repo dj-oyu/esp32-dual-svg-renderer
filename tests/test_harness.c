@@ -3423,6 +3423,9 @@ static void test_dashoffset_pathlength_use_animation(void) {
     expect_moment("dash does not leak", SVG320("<path d='M20 60 H300' fill='none' stroke='#FFF' stroke-width='6' stroke-dasharray='9'><animate attributeName='stroke-dashoffset' values='0;0' dur='3s'/></path><path d='M20 120 H300' fill='none' stroke='#FFF' stroke-width='6'/>"), 1000.0f,
                   SVG320("<path d='M20 60 H300' fill='none' stroke='#FFF' stroke-width='6' stroke-dasharray='9'/><path d='M20 120 H300' fill='none' stroke='#FFF' stroke-width='6'/>"), 24, 4);
     /* pathLength: 長さを測らずに「全長 = 1」で書ける。静止した破線でも同じ */
+    /* 最初の線が破線でも、丸い端が付く */
+    expect_moment("round caps on dashes", SVG320("<path d='M20 120 H300' fill='none' stroke='#FFF' stroke-width='16' stroke-linecap='round' stroke-dasharray='40 80'/>"), 0.0f,
+                  SVG320("<path d='M20 120 H60 M140 120 H180 M260 120 H300' fill='none' stroke='#FFF' stroke-width='16' stroke-linecap='round'/>"), 8, 0u);
     expect_moment("pathLength, still", SVG320("<path d='M20 120 H300' fill='none' stroke='#FFF' stroke-width='6' pathLength='4' stroke-dasharray='1 1'/>"), 0.0f,
                   SVG320("<path d='M20 120 H90 M160 120 H230' fill='none' stroke='#FFF' stroke-width='6'/>"), 12, 2);
     expect_moment("pathLength, animated", SVG320("<g transform='scale(2)'><path d='M10 60 H150' fill='none' stroke='#FFF' stroke-width='3' pathLength='1' stroke-dasharray='1' stroke-dashoffset='1'><animate attributeName='stroke-dashoffset' to='0' dur='4s'/></path></g>"), 1000.0f,
