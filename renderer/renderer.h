@@ -147,6 +147,21 @@ typedef void (*svg_renderer_lock_fn)(void *arg);
 /* 辺を始まりの行で分ける表の行数。図形がこれより高ければ、この行数ずつ処理する */
 #define SVG_RENDER_EDGE_ROWS 256u
 
+/* 取っておく形 (svg_renderer_set_shape_memory) */
+#ifndef SVG_RENDER_SHAPES
+#define SVG_RENDER_SHAPES 512u          /* 形の数の上限。1 つ約 200 バイトの表になる */
+#endif
+#ifndef SVG_RENDER_SHAPE_OPS
+#define SVG_RENDER_SHAPE_OPS 96u        /* ゆがみのない形は、命令がこれより短ければ取っておかない (バイト) */
+#endif
+#ifndef SVG_RENDER_SHAPES_PER_FRAME
+#define SVG_RENDER_SHAPES_PER_FRAME 6u  /* 1 コマで新しく作る形の数 */
+#endif
+#ifndef SVG_RENDER_SHAPE_IDLE
+#define SVG_RENDER_SHAPE_IDLE 64u       /* 変化のあったコマがこれだけ続くあいだ使わなければ、場所が足りないときに捨てる */
+#endif
+#define SVG_RENDER_SHAPE_MIN_BYTES (SVG_RENDER_SHAPES * 256u + 32768u)
+
 /* グラデーションの色の表。作るのに 1 万命令ほどかかるので、同じ色・不透明度なら次の図形や次の帯でも使う */
 #ifndef SVG_RENDER_GRAD_LUTS
 #define SVG_RENDER_GRAD_LUTS 2u
@@ -258,6 +273,7 @@ typedef struct {
     uint8_t            *still_ok;    /* 行と横 SVG_RENDER_STILL_STEP 画素ごとに、絵があるか */
     uint32_t            still_end;   /* IR のこの位置より前が、動かない部分 */
     uint32_t            still_plain; /* 先頭の、画面全体を 1 色で塗る四角の終わり */
+    struct svg_render_shapes *shapes; /* 取っておいた形。NULL なら使わない */
     uint32_t            draw_from, draw_to; /* IR のこの範囲だけを描く */
     bool                draw_over;   /* 消さずに、今ある絵の上に描く */
     svg_fx_noise_t      noise;
@@ -342,6 +358,8 @@ typedef struct {
     uint32_t              node_from[IR_MAX_NODES];  /* そのノードが効き始める IR の位置 */
     uint32_t              node_moved[IR_MAX_NODES]; /* 最後に変わったときの still_clock */
 
+    struct svg_render_shapes *shapes;        /* 取っておいた形 */
+
     uint16_t              filter_linear[256];
     uint16_t              filter_srgb[257];
 
@@ -396,6 +414,14 @@ void svg_renderer_set_filter_memory(svg_renderer_ctx_t *ctx, void *memory, size_
  */
 size_t svg_renderer_still_bytes(const svg_renderer_ctx_t *ctx);
 bool svg_renderer_set_still_memory(svg_renderer_ctx_t *ctx, void *memory, size_t bytes);
+
+/**
+ * 同じ形を何度も描くときに、塗る範囲を取っておくメモリーを渡す (PSRAM でよい)。
+ * 取っておくのは、フィルターでゆがめた線や図形と、命令の長い形のうち、前にも同じ形で描いたもの。
+ * 大きさは SVG_RENDER_SHAPE_MIN_BYTES 以上。足りない分の形は、これまでどおり毎回計算する。
+ * NULL を渡すか、大きさが足りなければ、使わない (false を返す)。描いている間は呼ばない。
+ */
+bool svg_renderer_set_shape_memory(svg_renderer_ctx_t *ctx, void *memory, size_t bytes);
 
 /**
  * 受信 (apply_packet) と描画 (render_active) を別タスクで呼ぶ場合に、ロック関数を登録する。

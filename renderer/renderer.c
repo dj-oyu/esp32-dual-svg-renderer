@@ -8,8 +8,10 @@
  * ========================================================================= */
 #if defined(__GNUC__) || defined(__clang__)
 #define SVG_FX_NOINLINE __attribute__((noinline))
+#define SVG_FX_INLINE inline __attribute__((always_inline))
 #else
 #define SVG_FX_NOINLINE
+#define SVG_FX_INLINE inline
 #endif
 
 static uint16_t bswap16(uint16_t v) {
@@ -155,12 +157,23 @@ typedef struct {
 struct screen_grad;
 struct fx_warp;
 
+/* 塗る範囲を、画面に描く代わりに書き出す先 (取っておく形) */
+typedef struct {
+    uint16_t *cover;    /* 上位 8 bit = 前の列からの差 (255 なら 255 列進むだけ)、下位 8 bit = そこからの濃さ */
+    uint32_t  n, cap;
+    uint32_t *row_at;   /* 行ごとの cover の始まり */
+    int32_t   y0, row;  /* row_at[0] の行と、次に書く行 */
+    bool      no_room;
+    bool      too_many; /* 辺が入りきらない。行を減らしてやり直す */
+} shape_sink_t;
+
 typedef struct {
     svg_render_scratch_t *ctx;
     const struct fx_warp *warp;          /* NULL なら形をゆがませない */
     float  warp_pad;                     /* ゆがみで動く画素数の上限 */
     float  warp_at[2], warp_to[2];       /* 最後に動かした点と、その行き先。次の線分は、たいていここから始まる */
     const struct screen_grad *stroke_sg; /* 線のグラデーション (NULL = 単色) */
+    shape_sink_t *sink;                  /* NULL でなければ、描かずにここへ書き出す */
     path_dash_t dash;
     size_t edge_count;
     size_t seg_count;
@@ -180,6 +193,7 @@ typedef struct {
 static void pb_reset(path_builder_t *pb, svg_render_scratch_t *ctx) {
     pb->ctx = ctx;
     pb->stroke_sg = NULL;
+    pb->sink = NULL;
     pb->edge_count = 0;
     pb->seg_count = 0;
     pb->min_x = 1e9f;
@@ -1036,8 +1050,8 @@ static int32_t clip_run(const uint8_t *cm, int32_t x, int32_t end, uint8_t v) {
     return x;
 }
 
-/* 輪郭の 1 画素 */
-static void fill_grad_pixel(uint16_t *row, int32_t x, int32_t y, uint32_t sa, const screen_grad_t *sg, bool swap) {
+/* 輪郭の 1 画素。何度も通るので、呼び出しにしない */
+static SVG_FX_INLINE void fill_grad_pixel(uint16_t *row, int32_t x, int32_t y, uint32_t sa, const screen_grad_t *sg, bool swap) {
     const float t = sg->degenerate ? 1.0f : grad_block_t0(sg, x, (float)y + 0.5f - sg->y0);
     const uint32_t rgba = sg->lut[(uint32_t)(apply_grad_spread(t, sg->spread) * 255.0f + 0.5f)];
     sa = div255_exact((rgba & 0xFFu) * sa + 127u);
@@ -1249,6 +1263,64 @@ static void fill_aa_run(
     }
 }
 
+/* 輪郭の上の 1 画素。濃さ eff_a で塗る */
+static SVG_FX_INLINE void fill_aa_pixel(uint16_t *row, int32_t c, int32_t y, uint32_t eff_a, uint32_t rgb_only, uint16_t solid565,
+                                 const screen_grad_t *sg, bool swap, const uint8_t *cm, const uint8_t *mm) {
+    if (eff_a == 0u || (cm && !cm[c])) return;
+    if (sg && sg->mix && !mm && eff_a != 255u) {
+        fill_grad_pixel(row, c, y, eff_a, sg, swap);
+    } else if (sg) {
+        fill_grad_span(row, c, c, y, (uint8_t)eff_a, sg, swap, NULL, mm);
+    } else {
+        const uint32_t fa = mm ? div255_exact(eff_a * (uint32_t)mm[c] + 127u) : eff_a;
+        if (fa == 255u) {
+            row[c] = solid565;
+        } else if (fa > 0u) {
+            row[c] = blend_pixel(row[c], rgb_only | fa, swap);
+        }
+    }
+}
+
+static inline uint32_t cover_of(int32_t acc, uint8_t fill_rule) {
+    int32_t cov = (acc < 0) ? -acc : acc;
+    if (fill_rule == IR_FILL_EVENODD) {
+        cov &= 0x1FFFF;
+        if (cov > 0x10000) cov = 0x20000 - cov;
+    } else if (cov > 0x10000) {
+        cov = 0x10000;
+    }
+    return ((uint32_t)cov * 255u + 0x8000u) >> 16;
+}
+
+/* 行 y の濃さの変わり目を書き出す。area と touched は 0 に戻る */
+static void sink_row(shape_sink_t *o, int32_t y, int32_t *area, uint32_t *touched, int32_t first_word, int32_t last_word,
+                     int32_t scan_end, uint8_t fill_rule) {
+    if (y < o->y0 + o->row) { /* 同じ行をもう一度塗ることになった */
+        o->too_many = true;
+        return;
+    }
+    while (o->y0 + o->row <= y) o->row_at[o->row++] = o->n;
+    int32_t acc = 0, at = 0;
+    for (int32_t tw = first_word; tw <= last_word; ++tw) {
+        uint32_t bits = touched[tw];
+        touched[tw] = 0u;
+        for (; bits != 0u; bits &= bits - 1u) {
+            const int32_t c = (tw << 5) + low_bit(bits), add = area[c];
+            if (add == 0) continue;
+            area[c] = 0;
+            if (c >= scan_end) continue;
+            acc += add;
+            for (; c - at >= 255 && o->n < o->cap; at += 255) o->cover[o->n++] = 255u << 8;
+            if (o->n >= o->cap) {
+                o->no_room = true;
+                continue;
+            }
+            o->cover[o->n++] = (uint16_t)(((uint32_t)(c - at) << 8) | cover_of(acc, fill_rule));
+            at = c;
+        }
+    }
+}
+
 static void rasterize_fill_aa(
     path_builder_t *pb,
     const render_target_t *rt,
@@ -1381,6 +1453,10 @@ static void rasterize_fill_aa(
         }
         n_active = w_idx;
 
+        if (pb->sink) {
+            sink_row(pb->sink, y, area, touched, first_word, last_word, scan_end, fill_rule);
+            continue;
+        }
         uint16_t *row = rt->fb + (size_t)(y - (int32_t)rt->band_y) * (size_t)rt->stride_px;
         const uint8_t *cm = rt->has_path_clip ? ensure_clip_row(ctx, y, rt) : NULL;
         const uint8_t *mm = rt->mask_buf ? (rt->mask_buf + (size_t)(y - (int32_t)rt->band_y) * (size_t)rt->mask_stride) : NULL;
@@ -1401,28 +1477,9 @@ static void rasterize_fill_aa(
                 }
                 x = c + 1;
                 acc += add;
-                int32_t cov = (acc < 0) ? -acc : acc;
-                if (fill_rule == IR_FILL_EVENODD) {
-                    cov &= 0x1FFFF;
-                    if (cov > 0x10000) cov = 0x20000 - cov;
-                } else if (cov > 0x10000) {
-                    cov = 0x10000;
-                }
-                const uint32_t cov8 = ((uint32_t)cov * 255u + 0x8000u) >> 16;
+                const uint32_t cov8 = cover_of(acc, fill_rule);
                 eff_a = (base_a == 255u) ? cov8 : div255_exact(base_a * cov8 + 127u);
-                if (c < clip_x0 || eff_a == 0u || (cm && !cm[c])) continue;
-                if (sg && sg->mix && !mm && eff_a != 255u) {
-                    fill_grad_pixel(row, c, y, eff_a, sg, rt->swap);
-                } else if (sg) {
-                    fill_grad_span(row, c, c, y, (uint8_t)eff_a, sg, rt->swap, NULL, mm);
-                } else {
-                    const uint32_t fa = mm ? div255_exact(eff_a * (uint32_t)mm[c] + 127u) : eff_a;
-                    if (fa == 255u) {
-                        row[c] = solid565;
-                    } else if (fa > 0u) {
-                        row[c] = blend_pixel(row[c], rgb_only | fa, rt->swap);
-                    }
-                }
+                if (c >= clip_x0) fill_aa_pixel(row, c, y, eff_a, rgb_only, solid565, sg, rt->swap, cm, mm);
             }
         }
         if (x < scan_end && eff_a != 0u) {
@@ -1691,6 +1748,7 @@ static void stroke_poly_flush_if_needed(
     size_t needed_edges
 ) {
     if (pb->edge_count + needed_edges <= SVG_RENDER_MAX_EDGES) return;
+    if (pb->sink) pb->sink->too_many = true;
     rasterize_fill(pb, rt, stroke_rgba, IR_FILL_NONZERO, pb->stroke_sg);
     pb->edge_count = 0;
     pb->min_x = 1e9f; pb->max_x = -1e9f;
@@ -1923,6 +1981,11 @@ static void rasterize_stroke_poly(
     }
 }
 
+/* 角も端も丸い線を、点からの距離で描くか */
+static bool stroke_by_distance(const render_target_t *rt, uint8_t linecap, uint8_t linejoin, const screen_grad_t *sg) {
+    return linecap == IR_LINECAP_ROUND && linejoin == IR_LINEJOIN_ROUND && !rt->has_path_clip && rt->mask_buf == NULL && sg == NULL;
+}
+
 static void rasterize_stroke(
     path_builder_t *pb,
     const render_target_t *rt,
@@ -1934,8 +1997,7 @@ static void rasterize_stroke(
 ) {
     svg_render_scratch_t *ctx = pb->ctx;
     if ((stroke_rgba & 0xFFu) == 0u || stroke_width_px <= 0.0f || pb->seg_count == 0) return;
-    if (linecap != IR_LINECAP_ROUND || linejoin != IR_LINEJOIN_ROUND || rt->has_path_clip || rt->mask_buf != NULL ||
-        pb->stroke_sg != NULL) {
+    if (!stroke_by_distance(rt, linecap, linejoin, pb->stroke_sg)) {
         rasterize_stroke_poly(pb, rt, stroke_rgba, stroke_width_px, linecap, linejoin, miter_limit);
         return;
     }
@@ -3214,6 +3276,182 @@ static void pb_add_warped_line(path_builder_t *pb, float x0, float y0, float x1,
     pb->warp_to[1] = py;
 }
 
+/* -------------------------------------------------------------------------
+ * 取っておく形: 塗る範囲を、行ごとの濃さの変わり目として PSRAM に置き、同じ形をもう一度描くときに使う。
+ * 描いている間は読むだけで、作るのは次の svg_renderer_begin_changes の中。どのコアから描いても同じものが見える。
+ * ------------------------------------------------------------------------- */
+#define SHAPE_FILL   1u
+#define SHAPE_STROKE 2u
+#define SHAPE_WISHES 64u
+#define SHAPE_SEEN   1024u
+
+/* 塗る範囲を決めるもの全部。memcmp で比べるので、詰め物のできない並びにする */
+typedef struct {
+    uint32_t               start, end;   /* IR の範囲。終わりは DRAW_PATH の次 */
+    ir_matrix2d_t          xform;
+    viewport_xform_t       vp;
+    float                  width, miter; /* 線の幅 (画素) */
+    uint8_t                cap, join, fill_rule, parts;
+    float                  seed, inv[6], mx[4], step, pad; /* ゆがみ。なければ全部 0 */
+    uint8_t                channels, octaves, turbulence, warped;
+    ir_node_path_payload_t path;
+} shape_key_t;
+IR_STATIC_ASSERT(sizeof(shape_key_t) % 4u == 0u && sizeof(shape_key_t) == 140u, shape_key_has_no_padding);
+
+typedef struct {
+    shape_key_t key;
+    uint32_t    hash;
+    uint32_t    used;     /* 最後に使った clock */
+    uint32_t    at, size; /* data の中の場所 (4 バイト単位)。size = 0 なら、作れなかった形 */
+    int16_t     y0;
+    uint16_t    rows;
+} shape_t;
+
+/* 描いていて見つからなかった形。2 つのコアが同時に書いて混ざっても、check が合わないので捨てられる */
+typedef struct {
+    shape_key_t key;
+    uint32_t    hash;
+    int16_t     y0;
+    uint16_t    rows;
+    uint32_t    check;
+} shape_wish_t;
+
+struct svg_render_shapes {
+    uint32_t     clock;
+    uint32_t     count;
+    uint32_t     scene_id;                     /* どのシーンの形か */
+    uint32_t     slot;
+    uint32_t     top, cap;                     /* data の使った所と、全体 (4 バイト単位) */
+    uint32_t     full_at;                      /* 場所が足りなくなったときの clock。0 なら空きがある */
+    uint16_t     index[2u * SVG_RENDER_SHAPES]; /* hash から items の番号 + 1 */
+    uint32_t     seen[SHAPE_SEEN];             /* 前に見つからなかった形の hash */
+    shape_wish_t wishes[SHAPE_WISHES];
+    shape_t      items[SVG_RENDER_SHAPES];
+    uint32_t     data[];
+};
+IR_STATIC_ASSERT(sizeof(struct svg_render_shapes) + 16384u <= SVG_RENDER_SHAPE_MIN_BYTES, shape_tables_fit);
+
+static uint32_t shape_hash(const shape_key_t *k) {
+    uint32_t w[sizeof(shape_key_t) / 4u], h = 2166136261u;
+    memcpy(w, k, sizeof(w));
+    for (size_t i = 0u; i < sizeof(w) / 4u; ++i) {
+        h = (h ^ w[i]) * 16777619u;
+        h ^= h >> 15;
+    }
+    return h ? h : 1u;
+}
+
+static uint32_t wish_check(const shape_wish_t *w) {
+    return (w->hash ^ ((uint32_t)(uint16_t)w->y0 << 16 | w->rows)) * 2654435761u + 1u;
+}
+
+static shape_t *shape_find(struct svg_render_shapes *t, const shape_key_t *k, uint32_t hash) {
+    const uint32_t n = 2u * SVG_RENDER_SHAPES;
+    for (uint32_t i = hash % n; t->index[i] != 0u; i = (i + 1u) % n) {
+        shape_t *s = &t->items[t->index[i] - 1u];
+        if (s->hash == hash && memcmp(&s->key, k, sizeof(*k)) == 0) return s;
+    }
+    return NULL;
+}
+
+static void shape_index_add(struct svg_render_shapes *t, uint32_t item) {
+    const uint32_t n = 2u * SVG_RENDER_SHAPES;
+    uint32_t i = t->items[item].hash % n;
+    while (t->index[i] != 0u) i = (i + 1u) % n;
+    t->index[i] = (uint16_t)(item + 1u);
+}
+
+/* 次の begin_changes で作ってもらう */
+static void shape_wish(struct svg_render_shapes *t, const shape_key_t *k, uint32_t hash, int32_t y0, int32_t y1) {
+    shape_wish_t *w = &t->wishes[hash % SHAPE_WISHES];
+    if (w->hash == hash || y0 >= y1) return;
+    w->key = *k;
+    w->y0 = (int16_t)y0;
+    w->rows = (uint16_t)(y1 - y0);
+    w->hash = hash;
+    w->check = wish_check(w);
+}
+
+/* 取っておいた形を探す。なければ、次に作ってもらうために控えて NULL を返す。stroke_px = 0 なら線はない */
+static SVG_FX_NOINLINE const shape_t *shape_get(struct svg_render_shapes *t, uint32_t start, uint32_t end, const ir_matrix2d_t *xform,
+                                                const viewport_xform_t *vp, const fx_warp_t *w, const ir_node_path_payload_t *path,
+                                                bool fills, uint8_t fill_rule, float stroke_px, uint8_t cap, uint8_t join, float miter,
+                                                int32_t y0, int32_t y1) {
+    shape_key_t k;
+    memset(&k, 0, sizeof(k));
+    k.start = start;
+    k.end = end;
+    k.xform = *xform;
+    k.vp = *vp;
+    k.parts = (uint8_t)((fills ? SHAPE_FILL : 0u) | ((stroke_px > 0.0f) ? SHAPE_STROKE : 0u));
+    if (fills) k.fill_rule = fill_rule;
+    if (stroke_px > 0.0f) {
+        k.width = stroke_px;
+        k.miter = miter;
+        k.cap = cap;
+        k.join = join;
+    }
+    if (w) {
+        k.seed = w->seed;
+        memcpy(k.inv, w->inv, sizeof(k.inv));
+        memcpy(k.mx, w->mx, sizeof(k.mx));
+        k.step = w->step;
+        k.pad = w->pad;
+        k.channels = w->channels;
+        k.octaves = (uint8_t)w->octaves;
+        k.turbulence = w->turbulence;
+        k.warped = 1u;
+    }
+    if (path) k.path = *path;
+    const uint32_t hash = shape_hash(&k);
+    shape_t *const s = shape_find(t, &k, hash);
+    if (!s) {
+        shape_wish(t, &k, hash, y0, y1);
+        return NULL;
+    }
+    s->used = t->clock;
+    return s->size ? s : NULL;
+}
+
+/* 取っておいた形を塗る。rasterize_fill_aa が描くのと同じ画素を、同じ計算で塗る */
+static SVG_FX_NOINLINE void shape_fill(svg_render_scratch_t *ctx, const render_target_t *rt, const shape_t *shape, uint8_t part,
+                                       uint32_t fill_rgba, const screen_grad_t *sg) {
+    const int32_t y0 = shape->y0, rows = shape->rows;
+    const uint32_t *row_at = ctx->shapes->data + shape->at;
+    if (part == SHAPE_STROKE && (shape->key.parts & SHAPE_FILL)) row_at += (uint32_t)rows + 1u + (row_at[rows] + 1u) / 2u;
+    const uint16_t *const cover = (const uint16_t *)(const void *)(row_at + rows + 1);
+    const int32_t clip_x0 = (int32_t)rt->clip_x0;
+    const int32_t scan_end = ((int32_t)ctx->width < (int32_t)rt->clip_x1) ? (int32_t)ctx->width : (int32_t)rt->clip_x1;
+    const int32_t top = (y0 > (int32_t)rt->clip_y0) ? y0 : (int32_t)rt->clip_y0;
+    const int32_t bottom = (y0 + rows < (int32_t)rt->clip_y1) ? y0 + rows : (int32_t)rt->clip_y1;
+    const uint32_t base_a = sg ? 255u : (fill_rgba & 0xFFu), rgb_only = fill_rgba & 0xFFFFFF00u;
+    const uint16_t solid565 = encode_pixel(rgba8888_to_rgb565(fill_rgba), rt->swap);
+    for (int32_t y = top; y < bottom; ++y) {
+        const uint16_t *e = cover + row_at[y - y0], *const end = cover + row_at[y - y0 + 1];
+        if (e == end) continue;
+        uint16_t *row = rt->fb + (size_t)(y - (int32_t)rt->band_y) * (size_t)rt->stride_px;
+        const uint8_t *cm = rt->has_path_clip ? ensure_clip_row(ctx, y, rt) : NULL;
+        const uint8_t *mm = rt->mask_buf ? (rt->mask_buf + (size_t)(y - (int32_t)rt->band_y) * (size_t)rt->mask_stride) : NULL;
+        uint32_t eff_a = 0u;
+        int32_t x = 0, c = 0;
+        for (; e < end; ++e) {
+            const uint32_t step = *e >> 8, cov8 = *e & 0xFFu;
+            c += (int32_t)step;
+            if (c >= scan_end) break;
+            if (step == 255u) continue;
+            if (c > x && eff_a != 0u) {
+                fill_aa_run(ctx, row, (x < clip_x0) ? clip_x0 : x, c, y, eff_a, rgb_only, solid565, sg, rt->swap, cm, mm);
+            }
+            x = c + 1;
+            eff_a = (base_a == 255u) ? cov8 : div255_exact(base_a * cov8 + 127u);
+            if (c >= clip_x0) fill_aa_pixel(row, c, y, eff_a, rgb_only, solid565, sg, rt->swap, cm, mm);
+        }
+        if (x < scan_end && eff_a != 0u) {
+            fill_aa_run(ctx, row, (x < clip_x0) ? clip_x0 : x, scan_end, y, eff_a, rgb_only, solid565, sg, rt->swap, cm, mm);
+        }
+    }
+}
+
 typedef struct {
     ir_matrix2d_t xform;
     uint16_t      node_id;
@@ -3255,6 +3493,8 @@ static const svg_filter_t *find_filter(const svg_render_scratch_t *ctx, size_t o
     }
     return NULL;
 }
+
+static bool is_geom_op(uint8_t op);
 
 /* 中身を、重ねる順に描く。色を替えた絵 (recolor) を作っている途中なら、どの重ねもその色にする */
 static SVG_FX_NOINLINE bool draw_filter(svg_render_scratch_t *ctx, const svg_render_node_table_t *nt, const uint8_t *ir_buf,
@@ -3498,6 +3738,11 @@ static bool render_part(
     const int32_t *const pad = (sub && (sub->box_pad[0] | sub->box_pad[1] | sub->box_pad[2] | sub->box_pad[3])) ? sub->box_pad : NULL;
     svg_path_box_t moved_box;
 
+    /* 取っておいた形があるかもしれないパスは、形の命令を飛ばして DRAW_PATH から始める。なければ戻る */
+    const svg_path_box_t *shape_box = NULL; /* 飛ばしたパス */
+    size_t shape_from = 0u, shape_none = SIZE_MAX; /* その始まりと、取っておいた形がなかったパスの始まり */
+    int32_t shape_y0 = 0, shape_y1 = 0;
+
     path_morph_t morph;
     memset(&morph, 0, sizeof(morph));
 
@@ -3525,6 +3770,14 @@ static bool render_part(
                 (uint32_t)b->end_off <= draw_from || b->start_off >= draw_to) {
                 pos = (size_t)b->end_off;
                 continue;
+            }
+            if (ctx->shapes && pos != shape_none && is_geom_op(ir_buf[pos]) && ir_buf[b->end_off - 1u] == IR_OP_DRAW_PATH &&
+                (pb.warp || (size_t)b->end_off - pos >= SVG_RENDER_SHAPE_OPS)) {
+                shape_box = box - 1;
+                shape_from = pos;
+                shape_y0 = (b->y0 > 0) ? b->y0 : 0;
+                shape_y1 = (b->y1 < (int32_t)ctx->height) ? b->y1 : (int32_t)ctx->height;
+                pos = (size_t)b->end_off - 1u;
             }
         }
 
@@ -3968,20 +4221,43 @@ static bool render_part(
                 }
 
                 screen_grad_t sg;
-                if (use_grad) {
+                const float stroke_px = eff_sw * matrix_avg_scale(active_xform) * vp.scale;
+                const shape_t *shape = NULL;
+                if (shape_box) {
+                    const bool fills = use_grad || (eff_fill & 0xFFu) != 0u, strokes = (eff_stroke & 0xFFu) != 0u && stroke_px > 0.0f;
+                    if (fills || strokes) {
+                        if (!strokes || !stroke_by_distance(&rt, stroke_cap, stroke_join, use_stroke_grad ? &sg : NULL)) {
+                            shape = shape_get(ctx->shapes, (uint32_t)shape_from, (uint32_t)pos, active_xform, &vp, pb.warp,
+                                              node_table_find_path(nt, active_node), fills, fill_rule, strokes ? stroke_px : 0.0f,
+                                              stroke_cap, stroke_join, stroke_miter_limit, shape_y0, shape_y1);
+                        }
+                        if (!shape) { /* 形の命令から描く */
+                            shape_none = pos = shape_from;
+                            box = shape_box;
+                            shape_box = NULL;
+                            break;
+                        }
+                    }
+                    shape_box = NULL;
+                }
+                if (shape) {
+                    if (use_grad) build_screen_grad(ctx, &fill_grad, active_xform, &vp, (uint8_t)eff_op, rt.swap, &sg);
+                    if (shape->key.parts & SHAPE_FILL) shape_fill(ctx, &rt, shape, SHAPE_FILL, eff_fill, use_grad ? &sg : NULL);
+                    if (use_stroke_grad) build_screen_grad(ctx, &stroke_grad, active_xform, &vp, (uint8_t)eff_op, rt.swap, &sg);
+                    if (shape->key.parts & SHAPE_STROKE) shape_fill(ctx, &rt, shape, SHAPE_STROKE, eff_stroke, use_stroke_grad ? &sg : NULL);
+                } else if (use_grad) {
                     build_screen_grad(ctx, &fill_grad, active_xform, &vp, (uint8_t)eff_op, rt.swap, &sg);
                     rasterize_fill(&pb, &rt, eff_fill, fill_rule, &sg);
                 } else {
                     rasterize_fill(&pb, &rt, eff_fill, fill_rule, NULL);
                 }
-                float eff_xform_scale = matrix_avg_scale(active_xform);
-                if ((eff_stroke & 0xFFu) != 0u && eff_sw > 0.0f) {
+                if (!shape && (eff_stroke & 0xFFu) != 0u && eff_sw > 0.0f) {
                     if (use_stroke_grad) {
                         build_screen_grad(ctx, &stroke_grad, active_xform, &vp, (uint8_t)eff_op, rt.swap, &sg);
                         pb.stroke_sg = &sg;
                         eff_stroke |= 0xFFu; /* 濃さはグラデーションの側にある */
                     }
-                    rasterize_stroke(&pb, &rt, eff_stroke, eff_sw * eff_xform_scale * vp.scale, stroke_cap, stroke_join, stroke_miter_limit);
+                    rasterize_stroke(&pb, &rt, eff_stroke, stroke_px, stroke_cap, stroke_join, stroke_miter_limit);
                 }
 
                 pb_reset(&pb, ctx);
@@ -4566,7 +4842,207 @@ static void scratch_begin(const svg_renderer_ctx_t *ctx, svg_render_scratch_t *s
     s->filter_memory = ctx->filter_memory;
     s->noises = use_boxes ? ctx->noises : NULL;
     s->still = NULL;
+    s->shapes = NULL;
     memcpy(s->filter_vp, ctx->filter_vp, sizeof(s->filter_vp));
+}
+
+/* 形 k の一部 (SHAPE_FILL か SHAPE_STROKE) を書き出す。false: 辺が多すぎて、1 行ずつでも作れない */
+static bool shape_trace(svg_renderer_ctx_t *ctx, const uint8_t *buf, size_t len, const shape_key_t *k, int32_t y0, int32_t rows,
+                        uint8_t part, shape_sink_t *sink) {
+    svg_render_scratch_t *s = ctx->filter_scratch ? ctx->filter_scratch : &ctx->scratch;
+    fx_warp_t warp;
+    memset(&warp, 0, sizeof(warp));
+    if (k->warped) {
+        warp.noise = find_noise(ctx->noises, k->seed, k->channels);
+        warp.own = warp.noise ? NULL : &s->noise;
+        if (warp.own) warp.noise = warp.own;
+        warp.seed = k->seed;
+        memcpy(warp.inv, k->inv, sizeof(warp.inv));
+        memcpy(warp.mx, k->mx, sizeof(warp.mx));
+        warp.step = k->step;
+        warp.pad = k->pad;
+        warp.channels = k->channels;
+        warp.octaves = k->octaves;
+        warp.turbulence = k->turbulence != 0u;
+    }
+    render_target_t rt;
+    memset(&rt, 0, sizeof(rt));
+    rt.clip_x1 = ctx->width;
+    const ir_node_path_payload_t *const pov = (k->path.node_id != 0u) ? &k->path : NULL;
+    int32_t step = rows;
+    for (int32_t y = 0; y < rows;) {
+        const int32_t n = (rows - y < step) ? rows - y : step;
+        const uint32_t mark = sink->n;
+        const int32_t row = sink->row;
+        path_builder_t pb;
+        pb.warp = k->warped ? &warp : NULL;
+        pb.warp_pad = k->warped ? warp.pad : 0.0f;
+        pb.warp_at[0] = pb.warp_at[1] = NAN;
+        pb_reset(&pb, s);
+        pb.sink = sink;
+        pb.cull_y0 = (float)(y0 + y);
+        pb.cull_y1 = (float)(y0 + y + n);
+        const float reach = (k->join == IR_LINEJOIN_MITER && k->miter > 1.5f) ? k->miter : 1.5f;
+        pb.stroke_pad = (part == SHAPE_STROKE) ? k->width * 0.5f * reach + 2.0f : 0.0f;
+        rt.clip_y0 = (uint16_t)(y0 + y);
+        rt.clip_y1 = (uint16_t)(y0 + y + n);
+        path_morph_t morph;
+        memset(&morph, 0, sizeof(morph));
+        render_geom_state_t gs;
+        memset(&gs, 0, sizeof(gs));
+        gs.pb = &pb;
+        gs.vp = &k->vp;
+        gs.active_xform = &k->xform;
+        for (size_t pos = k->start; pos + 1u < k->end;) {
+            const uint8_t op = buf[pos++];
+            if (op == IR_OP_PATH_MORPH) {
+                if (!read_path_morph(buf, len, &pos, pov, &morph)) return false;
+            } else if (op == IR_OP_PATH_DASH) {
+                if (!read_path_dash(buf, len, &pos, pov, matrix_avg_scale(&k->xform) * k->vp.scale, &pb.dash)) return false;
+            } else if (op == IR_OP_REPLAY_PATH) {
+                if (pos + 12u > len) return false;
+                uint16_t from, bytes;
+                q16_16_t dx, dy;
+                memcpy(&from, buf + pos, 2);
+                memcpy(&bytes, buf + pos + 2u, 2);
+                memcpy(&dx, buf + pos + 4u, 4);
+                memcpy(&dy, buf + pos + 8u, 4);
+                if (bytes == 0u || (size_t)from + bytes > pos - 1u) return false;
+                pos += 12u;
+                for (size_t rpos = from, rend = (size_t)from + bytes; rpos < rend;) {
+                    const uint8_t rop = buf[rpos++];
+                    if (!exec_render_geom_op(rop, buf, rend, &rpos, dx, dy, &gs)) return false;
+                }
+            } else {
+                uint8_t mbuf[24];
+                const size_t mlen = (morph.n > 0u) ? morph_geom_op(&morph, op, buf, len, pos, mbuf) : 0u;
+                size_t mpos = 0u;
+                if (mlen > 0u) {
+                    if (!exec_render_geom_op(op, mbuf, mlen, &mpos, 0, 0, &gs)) return false;
+                    pos += mlen;
+                } else if (!exec_render_geom_op(op, buf, len, &pos, 0, 0, &gs)) {
+                    return false;
+                }
+            }
+        }
+        if (gs.has_subpath && !gs.subpath_closed) pb_add_line(&pb, gs.cur_x, gs.cur_y, gs.start_x, gs.start_y, false);
+        bool many = pb.edge_count >= SVG_RENDER_MAX_EDGES || pb.seg_count >= SVG_RENDER_MAX_SEGMENTS;
+        if (!many) {
+            if (part == SHAPE_FILL) rasterize_fill(&pb, &rt, 0xFFu, k->fill_rule, NULL);
+            else if (pb.seg_count > 0u) rasterize_stroke_poly(&pb, &rt, 0xFFu, k->width, k->cap, k->join, k->miter);
+            many = sink->too_many;
+        }
+        if (sink->no_room) return true;
+        if (many) {
+            if (n == 1) return false;
+            sink->too_many = false;
+            sink->n = mark;
+            sink->row = row;
+            step = n / 2;
+            continue;
+        }
+        y += n;
+    }
+    while (sink->row <= rows) sink->row_at[sink->row++] = sink->n;
+    return true;
+}
+
+/* 形を作って、表の最後に加える。false: 場所が足りない */
+static bool shape_make(svg_renderer_ctx_t *ctx, const uint8_t *buf, size_t len, const shape_wish_t *w) {
+    struct svg_render_shapes *t = ctx->shapes;
+    if (t->count >= SVG_RENDER_SHAPES) return false;
+    shape_t *s = &t->items[t->count];
+    s->key = w->key;
+    s->hash = w->hash;
+    s->y0 = w->y0;
+    s->rows = w->rows;
+    s->used = t->clock;
+    s->at = t->top;
+    s->size = 0u;
+    uint32_t size = 0u;
+    for (uint8_t part = SHAPE_FILL; part <= SHAPE_STROKE; ++part) {
+        if (!(w->key.parts & part)) continue;
+        const uint32_t head = (uint32_t)w->rows + 1u, left = t->cap - t->top - size;
+        if (left < head + 2u) return false;
+        shape_sink_t sink;
+        memset(&sink, 0, sizeof(sink));
+        sink.row_at = t->data + t->top + size;
+        sink.cover = (uint16_t *)(void *)(sink.row_at + head);
+        sink.cap = (left - head) * 2u;
+        sink.y0 = w->y0;
+        if (!shape_trace(ctx, buf, len, &w->key, w->y0, w->rows, part, &sink)) {
+            size = 0u;
+            break;
+        }
+        if (sink.no_room) return false;
+        size += head + (sink.n + 1u) / 2u;
+    }
+    s->size = size;
+    t->top += size;
+    shape_index_add(t, t->count++);
+    return true;
+}
+
+/* しばらく使っていない形を捨てて、詰める。空きが増えなければ、しばらく試さない */
+static void shapes_pack(struct svg_render_shapes *t) {
+    if (t->full_at != 0u && t->clock - t->full_at < SVG_RENDER_SHAPE_IDLE) return;
+    uint32_t kept = 0u, top = 0u;
+    for (uint32_t i = 0u; i < t->count; ++i) {
+        shape_t *s = &t->items[i];
+        if (t->clock - s->used > SVG_RENDER_SHAPE_IDLE) continue;
+        if (top != s->at) memmove(t->data + top, t->data + s->at, (size_t)s->size * sizeof(uint32_t));
+        s->at = top;
+        top += s->size;
+        if (kept != i) t->items[kept] = *s;
+        kept++;
+    }
+    t->full_at = (t->top - top >= t->cap / 8u || t->count - kept >= SVG_RENDER_SHAPES / 8u) ? 0u : t->clock;
+    t->count = kept;
+    t->top = top;
+    memset(t->index, 0, sizeof(t->index));
+    for (uint32_t i = 0u; i < kept; ++i) shape_index_add(t, i);
+}
+
+bool svg_renderer_set_shape_memory(svg_renderer_ctx_t *ctx, void *memory, size_t bytes) {
+    if (!ctx) return false;
+    ctx->shapes = NULL;
+    if (!memory || ((uintptr_t)memory & 3u) != 0u || bytes < SVG_RENDER_SHAPE_MIN_BYTES) return false;
+    ctx->shapes = (struct svg_render_shapes *)memory;
+    memset(ctx->shapes, 0, sizeof(*ctx->shapes));
+    ctx->shapes->cap = (uint32_t)((bytes - sizeof(*ctx->shapes)) / sizeof(uint32_t));
+    return true;
+}
+
+/* 前のコマで見つからなかった形のうち、2 度目のものを作る。毎回ちがう形 (動いているもの) は作らない */
+static void shapes_plan(svg_renderer_ctx_t *ctx, const uint8_t *buf, size_t len, uint8_t slot, uint32_t scene_id) {
+    struct svg_render_shapes *t = ctx->shapes;
+    if (!t) return;
+    if (t->slot != slot || t->scene_id != scene_id) {
+        const uint32_t cap = t->cap;
+        memset(t, 0, sizeof(*t));
+        t->cap = cap;
+        t->slot = slot;
+        t->scene_id = scene_id;
+    }
+    t->clock++;
+    scratch_begin(ctx, ctx->filter_scratch ? ctx->filter_scratch : &ctx->scratch, true);
+    uint32_t made = 0u;
+    for (uint32_t i = 0u; i < SHAPE_WISHES; ++i) {
+        shape_wish_t *w = &t->wishes[i];
+        if (w->hash == 0u) continue;
+        if (w->check == wish_check(w) && w->hash == shape_hash(&w->key) && w->key.end <= len &&
+            !shape_find(t, &w->key, w->hash)) {
+            uint32_t *seen = &t->seen[w->hash % SHAPE_SEEN];
+            if (*seen != w->hash) *seen = w->hash;
+            else if (made < SVG_RENDER_SHAPES_PER_FRAME && t->full_at == 0u) {
+                made++;
+                if (!shape_make(ctx, buf, len, w)) shapes_pack(t);
+            } else if (t->full_at != 0u && t->clock - t->full_at >= SVG_RENDER_SHAPE_IDLE) {
+                shapes_pack(t);
+            }
+        }
+        w->hash = 0u;
+    }
 }
 
 static bool compute_node_bboxes(
@@ -5716,6 +6192,7 @@ bool svg_renderer_begin_changes(
     }
     ctx->last_filter_rough = ctx->filter_rough;
     still_plan(ctx, buf, len, dirty_snap, need_full);
+    shapes_plan(ctx, buf, len, slot, scene_id);
 
     if (need_full) {
         ctx->has_last_frame = true;
@@ -5769,6 +6246,7 @@ bool svg_renderer_render_rect(svg_renderer_ctx_t *ctx, svg_render_scratch_t *scr
         scratch->still_end = ctx->still_end;
         scratch->still_plain = ctx->still_plain;
     }
+    if (ctx->antialias && ctx->width <= SVG_RENDER_MAX_WIDTH) scratch->shapes = ctx->shapes;
     return render_ir_rect_core(scratch, &ctx->frame_nodes, ctx->ir_slots[ctx->frame_slot],
                                ctx->ir_slot_len[ctx->frame_slot],
                                ctx->framebuffer + (size_t)rect.y * (size_t)ctx->width,
