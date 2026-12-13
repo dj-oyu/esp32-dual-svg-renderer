@@ -4801,24 +4801,33 @@ static SVG_NOINLINE void parse_anim_element(
         tr.additive_sum = false;
     }
 
-    /* keyTimes パース（省略時・個数不一致時は等間隔） */
+    /* keyTimes パース（省略時は等間隔） */
     bool has_kt = false;
     const xml_attr_t *a_kt = find_attr(attrs, attr_count, "keyTimes");
     if (a_kt && tr.key_count > 1u) {
         const char *kp = a_kt->val;
         const char *ke = a_kt->val + a_kt->val_len;
         uint8_t kc = 0u;
-        while (kp < ke && kc < tr.key_count) {
+        while (kp < ke && kc <= tr.key_count) {
             const char *semi = (const char *)memchr(kp, ';', (size_t)(ke - kp));
             const char *seg_end = semi ? semi : ke;
             const char *tp = kp;
             float tv = 0.0f;
             if (parse_float_token(&tp, seg_end, &tv)) {
-                tr.key_times[kc++] = tv;
+                if (kc < tr.key_count) tr.key_times[kc] = tv;
+                kc++;
             }
             kp = semi ? (semi + 1) : ke;
         }
         if (kc == tr.key_count) has_kt = true;
+        /* 値と個数が違えば、その動きは無効 (SVG 1.1)。paced では keyTimes を見ない。
+         * keyPoints のない animateMotion は、道のりの点の数と比べる決まりなので、等間隔のままにする */
+        const bool paced = a_cm && STREQ_CI_LIT(a_cm->val, a_cm->val_len, "paced");
+        const bool free_motion = prop == SVG_ANIM_MOTION && !find_attr(attrs, attr_count, "keyPoints");
+        if (!has_kt && !paced && !free_motion) {
+            tl->dropped_tracks++;
+            return;
+        }
     }
     if (!has_kt && tr.key_count > 1u) {
         if (tr.calc_mode == SVG_ANIM_CALC_DISCRETE) {
