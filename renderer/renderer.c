@@ -8,8 +8,10 @@
  * ========================================================================= */
 #if defined(__GNUC__) || defined(__clang__)
 #define SVG_FX_NOINLINE __attribute__((noinline))
+#define SVG_FX_INLINE inline __attribute__((always_inline))
 #else
 #define SVG_FX_NOINLINE
+#define SVG_FX_INLINE inline
 #endif
 
 static uint16_t bswap16(uint16_t v) {
@@ -1048,8 +1050,8 @@ static int32_t clip_run(const uint8_t *cm, int32_t x, int32_t end, uint8_t v) {
     return x;
 }
 
-/* 輪郭の 1 画素 */
-static void fill_grad_pixel(uint16_t *row, int32_t x, int32_t y, uint32_t sa, const screen_grad_t *sg, bool swap) {
+/* 輪郭の 1 画素。何度も通るので、呼び出しにしない */
+static SVG_FX_INLINE void fill_grad_pixel(uint16_t *row, int32_t x, int32_t y, uint32_t sa, const screen_grad_t *sg, bool swap) {
     const float t = sg->degenerate ? 1.0f : grad_block_t0(sg, x, (float)y + 0.5f - sg->y0);
     const uint32_t rgba = sg->lut[(uint32_t)(apply_grad_spread(t, sg->spread) * 255.0f + 0.5f)];
     sa = div255_exact((rgba & 0xFFu) * sa + 127u);
@@ -1262,7 +1264,7 @@ static void fill_aa_run(
 }
 
 /* 輪郭の上の 1 画素。濃さ eff_a で塗る */
-static inline void fill_aa_pixel(uint16_t *row, int32_t c, int32_t y, uint32_t eff_a, uint32_t rgb_only, uint16_t solid565,
+static SVG_FX_INLINE void fill_aa_pixel(uint16_t *row, int32_t c, int32_t y, uint32_t eff_a, uint32_t rgb_only, uint16_t solid565,
                                  const screen_grad_t *sg, bool swap, const uint8_t *cm, const uint8_t *mm) {
     if (eff_a == 0u || (cm && !cm[c])) return;
     if (sg && sg->mix && !mm && eff_a != 255u) {
