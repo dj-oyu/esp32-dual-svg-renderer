@@ -3305,6 +3305,7 @@ void svg_interpreter_init(svg_interpreter_ctx_t *ctx, uint8_t *out_buf, size_t o
     ctx->glyph_provider = NULL;
     ctx->glyph_user_arg = NULL;
     ctx->id_count = 0;
+    ctx->link_count = 0;
     ctx->glyph_cache_count = 0;
     ctx->anim_timeline = NULL;
     ctx->filter_count = 0u;
@@ -6585,7 +6586,14 @@ static bool compile_xml_fragment(
         }
 
         fmat2d_t anim_parent_xf = cur.xform;
-        if ((id_attr && id_attr->val_len > 0) || has_anim_child) {
+        /* 同じ文書の中を指す <a> は、触った所を返せるようにノードにする */
+        const xml_attr_t *link_href = NULL;
+        if (allow_anim && !is_clip_or_mask_root && use_depth == 0 && STREQ_CI_LIT(tag_start, tag_len, "a")) {
+            link_href = find_attr(attrs, attr_count, "href");
+            if (!link_href) link_href = find_attr(attrs, attr_count, "xlink:href");
+            if (link_href && (link_href->val_len < 2 || link_href->val[0] != '#')) link_href = NULL;
+        }
+        if ((id_attr && id_attr->val_len > 0) || has_anim_child || link_href) {
             uint16_t nid = 0u;
             if (id_attr && id_attr->val_len > 0) {
                 if (use_depth > 0) {
@@ -6603,6 +6611,7 @@ static bool compile_xml_fragment(
             } else if (ctx->next_node_id < IR_MAX_NODES) {
                 nid = ctx->next_node_id++;
             }
+            if (link_href && ctx->link_count < SVG_MAX_LINKS) ctx->link_node[ctx->link_count++] = nid;
             if (nid > 0) {
                 bool href_has_op = false;
                 bool is_anim_target = (ctx->anim_timeline != NULL) &&
@@ -7037,6 +7046,7 @@ bool svg_interpreter_compile_svg(svg_interpreter_ctx_t *ctx, const char *svg_xml
     ctx->out_len = 0;
     ctx->next_node_id = 1;
     ctx->id_count = 0;
+    ctx->link_count = 0;
     ctx->glyph_cache_count = 0;
     ctx->filter_count = 0u;
     ctx->effect_count = 0u;
