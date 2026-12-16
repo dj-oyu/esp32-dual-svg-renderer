@@ -4104,6 +4104,34 @@ static void test_kept_shapes(void) {
     printf("[PASS] Kept shapes draw the same picture, across scenes too.\n");
 }
 
+static void test_link_nodes_and_pick(void) {
+    /* 中を指す <a> だけがノードになり、文書の順に表に載る。外への URL・<defs> の中・<use> の href は数えない */
+    static uint8_t ir[IR_MAX_BUFFER_BYTES];
+    const char *svg = "<svg viewBox='0 0 320 240'><defs><a href='#x'><rect id='r' width='10' height='10'/></a></defs>"
+                      "<a href='#left'><rect x='20' y='20' width='60' height='40' fill='#f00'/></a>"
+                      "<a href='https://example.com'><rect x='100' y='20' width='60' height='40' fill='#0f0'/></a>"
+                      "<use href='#r' x='200' y='20'/>"
+                      "<a xlink:href='#right'><g><circle cx='260' cy='180' r='30' fill='#00f'/><text x='240' y='185'>ok</text></g></a></svg>";
+    svg_interpreter_ctx_t ic;
+    svg_interpreter_init(&ic, ir, sizeof(ir));
+    assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+    assert(ic.link_count == 2u && ic.link_node[0] > 0u && ic.link_node[1] > 0u && ic.link_node[0] != ic.link_node[1]);
+    svg_renderer_init(&g_rend, g_fb_320, 320, 240);
+    assert(svg_renderer_render_ir(&g_rend, ir, ic.out_len, 0x0000u));
+    assert(g_fb_320[40 * 320 + 50] != 0u && g_fb_320[180 * 320 + 260] != 0u); /* <a> の中身も描く */
+    uint16_t ids[8];
+    size_t n = svg_renderer_pick(&g_rend, 50, 40, 0, ids, 8);
+    assert(n == 1u && ids[0] == ic.link_node[0]);
+    n = svg_renderer_pick(&g_rend, 260, 180, 0, ids, 8);
+    bool found = false;
+    for (size_t i = 0; i < n; ++i) found = found || ids[i] == ic.link_node[1];
+    assert(found);
+    assert(svg_renderer_pick(&g_rend, 130, 40, 0, ids, 8) == 0u);     /* 外への URL はノードにならない */
+    assert(svg_renderer_pick(&g_rend, 85, 40, 0, ids, 8) == 0u);      /* 少し外れると当たらない */
+    assert(svg_renderer_pick(&g_rend, 85, 40, 8, ids, 8) == 1u);      /* 広げれば当たる */
+    printf("[PASS] Local <a> links become nodes in document order; pick returns the touched nodes.\n");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
@@ -4146,6 +4174,7 @@ int main(void) {
     test_fast_paths_keep_the_picture();
     test_opacity_groups_and_filters();
     test_kept_shapes();
+    test_link_nodes_and_pick();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }

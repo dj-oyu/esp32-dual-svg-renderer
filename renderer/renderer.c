@@ -6279,3 +6279,15 @@ bool svg_renderer_render_changes(
     if (changed && count > 0u) *changed = (svg_rect_t){ x0, y0, (uint16_t)(x1 - x0), (uint16_t)(y1 - y0) };
     return true;
 }
+
+size_t svg_renderer_pick(const svg_renderer_ctx_t *ctx, int32_t x, int32_t y, int32_t margin, uint16_t *ids, size_t cap) {
+    size_t n = 0u;
+    if (!ctx) return 0u;
+    for (uint16_t id = 1u; id < IR_MAX_NODES; ++id) {
+        const svg_node_bbox_t *b = &ctx->cur_node_bbox[id];
+        if (!b->valid || x < b->x0 - margin || x >= b->x1 + margin || y < b->y0 - margin || y >= b->y1 + margin) continue;
+        if (ids && n < cap) ids[n] = id;
+        n++;
+    }
+    return n;
+}

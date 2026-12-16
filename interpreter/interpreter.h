@@ -11,6 +11,7 @@ extern "C" {
 #endif
 
 #define SVG_MAX_ID_ENTRIES  64u
+#define SVG_MAX_LINKS       16u   /* <a href="#..."> を覚える数 */
 #define SVG_MAX_ID_NAME_LEN 32u
 #define SVG_MAX_GLYPH_CACHE 64u
 
@@ -97,6 +98,11 @@ typedef struct {
     /* SVG id="..." -> IR node_id バインディング表 (動的アニメーション用) */
     svg_id_binding_t id_table[SVG_MAX_ID_ENTRIES];
     size_t           id_count;
+
+    /* <a href="#..."> (同じ文書の中を指すリンク) を、文書の順に node_id にした表。触った所の node_id (svg_renderer_pick) を、
+     * 何番目のリンクかに直すのに使う。番号を振れなかったリンクは 0。<defs>・<use> の中のものは数えない */
+    uint16_t link_node[SVG_MAX_LINKS];
+    uint8_t  link_count;
 
     /* Issue #14: 既出グリフのバイナリ IR 位置キャッシュ (IR_OP_REPLAY_PATH 用) */
     struct {

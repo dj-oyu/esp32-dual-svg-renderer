@@ -511,6 +511,13 @@ bool svg_renderer_begin_changes(
 );
 bool svg_renderer_render_rect(svg_renderer_ctx_t *ctx, svg_render_scratch_t *scratch, svg_rect_t rect);
 
+/**
+ * 触った所 (x, y。画面の画素) を中身の範囲に含むノードを、番号の順に ids に書き、全部の数を返す (cap を超えた分は書かない)。
+ * 範囲は、最後に描いたフレームの中身を囲む四角 (svg_renderer_render_changes などが持つもの) を margin 画素だけ広げたもの。
+ * 形の外の角でも当たる。塗りも線もない形は、範囲に入らない。子のノードの形は、親の範囲にも入る
+ */
+size_t svg_renderer_pick(const svg_renderer_ctx_t *ctx, int32_t x, int32_t y, int32_t margin, uint16_t *ids, size_t cap);
+
 /** framebuffer の中身が前の絵でなくなったことを伝える。次の差分描画は全画面を描く。 */
 void svg_renderer_invalidate(svg_renderer_ctx_t *ctx);
 
