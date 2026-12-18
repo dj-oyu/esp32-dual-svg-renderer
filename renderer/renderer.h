@@ -52,6 +52,15 @@ typedef struct {
     int8_t   dir;
 } svg_render_crossing_t;
 
+/* 線を距離で塗るときに、線分ごとに 1 度だけ求めておく値 */
+typedef struct {
+    float   inv_len_sq;
+    float   slope, hx;   /* 斜めの帯の中心の傾きと、横の半幅 (diag のとき) */
+    int16_t x0, x1;      /* 線分を囲む列。描く範囲に収めてある */
+    int16_t y0, y1;      /* 掛かる行。y0 > y1 なら描かない */
+    uint8_t diag;
+} svg_render_stroke_pre_t;
+
 #define SVG_SEG_FLAG_SUBPATH_START (1u << 0)
 #define SVG_SEG_FLAG_SUBPATH_CLOSE (1u << 1)
 
@@ -218,7 +227,11 @@ typedef struct {
     size_t                path_box_count;
 
     /* ゼロヒープ・省スタック用スクラッチ領域 (スタック消費 < 1KB を保証) */
-    svg_render_edge_t     edges[SVG_RENDER_MAX_EDGES];
+    union {
+        svg_render_edge_t       edges[SVG_RENDER_MAX_EDGES];
+        /* 線を距離で塗るあいだだけ使う。そのときには、辺は使い終わっている */
+        svg_render_stroke_pre_t stroke_pre[SVG_RENDER_MAX_SEGMENTS];
+    };
     uint16_t              active_edges[SVG_RENDER_MAX_EDGES];
     uint16_t              edge_next[SVG_RENDER_MAX_EDGES];      /* 同じ行から始まる辺のつながり */
     uint16_t              edge_row[SVG_RENDER_EDGE_ROWS];       /* その行から始まる最初の辺 */
