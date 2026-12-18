@@ -27,6 +27,18 @@ static uint16_t rgba8888_to_rgb565(uint32_t rgba) {
                       ((uint16_t)(b >> 3)));
 }
 
+/* (int32_t)floorf(v) と (int32_t)ceilf(v) と同じ値を、関数を呼ばずに求める (FPU のあるチップでも floorf は呼び出しになる)。
+ * int32_t に入らない値と数でない値では、変換がそのチップで返す値のまま */
+static inline int32_t floor_i32(float v) {
+    const int32_t i = (int32_t)v;
+    return i - (int32_t)((float)i > v && i != INT32_MIN);
+}
+
+static inline int32_t ceil_i32(float v) {
+    const int32_t i = (int32_t)v;
+    return i + (int32_t)((float)i < v && i != INT32_MAX);
+}
+
 static inline uint32_t div255_exact(uint32_t x) {
     /* 0 <= x <= 65534 に対して floor(x / 255) とビット完全一致 */
     return ((x >> 8) + x + 1u) >> 8;
@@ -1329,8 +1341,8 @@ static void rasterize_fill_aa(
     const screen_grad_t *sg
 ) {
     svg_render_scratch_t *ctx = pb->ctx;
-    int32_t y_start = (int32_t)floorf(pb->min_y);
-    int32_t y_end   = (int32_t)ceilf(pb->max_y);
+    int32_t y_start = floor_i32(pb->min_y);
+    int32_t y_end   = ceil_i32(pb->max_y);
     if (y_start < (int32_t)rt->clip_y0) y_start = (int32_t)rt->clip_y0;
     if (y_end >= (int32_t)rt->clip_y1) y_end = (int32_t)rt->clip_y1 - 1;
     if (y_start > y_end) return;
@@ -1339,8 +1351,8 @@ static void rasterize_fill_aa(
     int32_t clip_x0 = (int32_t)rt->clip_x0;
     int32_t clip_x1 = (int32_t)rt->clip_x1;
     if (clip_x0 >= clip_x1) return;
-    int32_t x_min = (int32_t)floorf(pb->min_x);
-    int32_t x_max = (int32_t)ceilf(pb->max_x) + 1;
+    int32_t x_min = floor_i32(pb->min_x);
+    int32_t x_max = ceil_i32(pb->max_x) + 1;
     if (x_min < 0) x_min = 0;
     if (x_max > w) x_max = w;
     if (x_max <= clip_x0 || x_min >= clip_x1) return;
@@ -1687,8 +1699,8 @@ static void rasterize_stroke_aa(
         if (sy1 > max_yf) max_yf = sy1;
     }
 
-    int32_t y_start = (int32_t)floorf(min_yf - r_outer);
-    int32_t y_end   = (int32_t)ceilf(max_yf + r_outer);
+    int32_t y_start = floor_i32(min_yf - r_outer);
+    int32_t y_end   = ceil_i32(max_yf + r_outer);
     if (y_start < (int32_t)rt->clip_y0) y_start = (int32_t)rt->clip_y0;
     if (y_end >= (int32_t)rt->clip_y1) y_end = (int32_t)rt->clip_y1 - 1;
     if (y_start > y_end) return;
@@ -1704,8 +1716,8 @@ static void rasterize_stroke_aa(
         const float sy1 = (s->y0 > s->y1) ? s->y0 : s->y1;
         const float sx0 = (s->x0 < s->x1) ? s->x0 : s->x1;
         const float sx1 = (s->x0 > s->x1) ? s->x0 : s->x1;
-        int32_t x0 = (int32_t)floorf(sx0 - r_outer);
-        int32_t x1 = (int32_t)ceilf(sx1 + r_outer);
+        int32_t x0 = floor_i32(sx0 - r_outer);
+        int32_t x1 = ceil_i32(sx1 + r_outer);
         if (x0 < clip_x0) x0 = clip_x0;
         if (x1 >= clip_x1) x1 = clip_x1 - 1;
         p->y0 = (int16_t)stroke_first_row(sy0 - r_outer, y_start, y_end);
@@ -1755,8 +1767,8 @@ static void rasterize_stroke_aa(
             if (p->diag) {
                 float x_mid = s->x0 + (py - s->y0) * p->slope;
                 float hx = p->hx;
-                int32_t cx0 = (int32_t)floorf(x_mid - hx);
-                int32_t cx1 = (int32_t)ceilf(x_mid + hx);
+                int32_t cx0 = floor_i32(x_mid - hx);
+                int32_t cx1 = ceil_i32(x_mid + hx);
                 if (cx0 > x0) x0 = cx0;
                 if (cx1 < x1) x1 = cx1;
             }
@@ -3284,7 +3296,7 @@ static SVG_FX_NOINLINE void draw_image(svg_render_scratch_t *ctx, const render_t
 
     for (int32_t y = rt->clip_y0; y < (int32_t)rt->clip_y1; ++y) {
         const float v = v0 + du * (float)y;
-        const int32_t vi = (int32_t)floorf(v);
+        const int32_t vi = floor_i32(v);
         if (vi < -1 || vi >= (int32_t)im->h) continue;
         const uint32_t f = (uint32_t)((v - (float)vi) * 256.0f);
         const uint32_t all = adjust ? 256u : op, part[2] = { ((256u - f) * all) >> 1, (f * all) >> 1 };
