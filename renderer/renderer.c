@@ -2944,6 +2944,35 @@ static bool group_close(svg_render_scratch_t *ctx, render_target_t *rt, uint8_t 
     return false;
 }
 
+/* =========================================================================
+ * マスク: 絵の明るさを濃さにする
+ * ========================================================================= */
+/* 明るさ (54 R + 183 G + 19 B + 128) >> 8 の R, G, B は、5, 6, 5 bit を 8 bit に延ばした値。
+ * G = 32 gh + 4 gl + (gh >> 1) (gh, gl は上の 3 bit と下の 3 bit) なので、画素の上の 8 bit と下の 8 bit に分けて表を引ける */
+#define LUM_HI(i) (uint16_t)(54u * (((i) >> 3 << 3) | ((i) >> 5)) + 183u * (32u * ((i) & 7u) + (((i) & 7u) >> 1)))
+#define LUM_LO(i) (uint16_t)(732u * ((i) >> 5) + 19u * ((((i) & 31u) << 3) | (((i) & 31u) >> 2)))
+#define LUM_4(f, i)  f(i), f((i) + 1u), f((i) + 2u), f((i) + 3u)
+#define LUM_16(f, i) LUM_4(f, i), LUM_4(f, (i) + 4u), LUM_4(f, (i) + 8u), LUM_4(f, (i) + 12u)
+#define LUM_64(f, i) LUM_16(f, i), LUM_16(f, (i) + 16u), LUM_16(f, (i) + 32u), LUM_16(f, (i) + 48u)
+static const uint16_t k_lum_hi[256] = { LUM_64(LUM_HI, 0u), LUM_64(LUM_HI, 64u), LUM_64(LUM_HI, 128u), LUM_64(LUM_HI, 192u) };
+static const uint16_t k_lum_lo[256] = { LUM_64(LUM_LO, 0u), LUM_64(LUM_LO, 64u), LUM_64(LUM_LO, 128u), LUM_64(LUM_LO, 192u) };
+
+/* 列 [x0, x1) の絵 pic を濃さ dst にする。outer は外側のマスク (なければ NULL) */
+static void mask_from_picture(uint8_t *dst, const uint16_t *pic, const uint8_t *outer, uint32_t x0, uint32_t x1) {
+    if (!outer) {
+        for (uint32_t x = x0; x < x1; ++x) {
+            const uint32_t p = pic[x];
+            dst[x] = (uint8_t)(((uint32_t)k_lum_hi[p >> 8] + k_lum_lo[p & 0xFFu] + 128u) >> 8);
+        }
+        return;
+    }
+    for (uint32_t x = x0; x < x1; ++x) {
+        const uint32_t p = pic[x];
+        const uint32_t lum = ((uint32_t)k_lum_hi[p >> 8] + k_lum_lo[p & 0xFFu] + 128u) >> 8;
+        dst[x] = (uint8_t)div255_exact(lum * (uint32_t)outer[x] + 127u);
+    }
+}
+
 /* pos は命令の次。end は POP_GROUP の位置。taken: ノードの不透明度をここで使った */
 static bool read_group(const uint8_t *ir_buf, size_t ir_len, size_t pos, const svg_render_node_table_t *nt, uint16_t node,
                        uint32_t *opacity, size_t *end, bool *taken) {
@@ -4073,16 +4102,7 @@ static bool render_part(
                 for (uint16_t ry = 0; ry < eff_band_h; ++ry) {
                     const size_t row_off = (size_t)ry * (size_t)stride;
                     const uint8_t *prev_m = rt.mask_buf ? rt.mask_buf + (size_t)ry * (size_t)rt.mask_stride : NULL;
-                    for (uint16_t rx = rt.clip_x0; rx < rt.clip_x1; ++rx) {
-                        uint16_t p = picture[row_off + rx];
-                        uint32_t r = (p >> 11) & 0x1Fu; r = (r << 3) | (r >> 2);
-                        uint32_t g = (p >> 5)  & 0x3Fu; g = (g << 2) | (g >> 4);
-                        uint32_t b =  p        & 0x1Fu; b = (b << 3) | (b >> 2);
-                        uint32_t lum = (54u * r + 183u * g + 19u * b + 128u) >> 8;
-                        if (lum > 255u) lum = 255u;
-                        if (prev_m) lum = div255_exact(lum * (uint32_t)prev_m[rx] + 127u);
-                        dst_m[row_off + rx] = (uint8_t)lum;
-                    }
+                    mask_from_picture(dst_m + row_off, picture + row_off, prev_m, rt.clip_x0, rt.clip_x1);
                 }
                 ctx->pool_used = keep;
                 rt.mask_buf = dst_m;
