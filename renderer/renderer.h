@@ -20,9 +20,13 @@ extern "C" {
 #define SVG_RENDER_MASK_STRIP_H   8u
 #define SVG_RENDER_MAX_MASK_DEPTH 2u
 /* 描いている途中の画素を控えておく場所 (<mask> の濃さ、まとめて掛ける不透明度の下地、縮めた絵)。
- * 足りなければ、SVG_RENDER_MASK_STRIP_H 行ずつに分けて描く */
+ * 足りなければ、SVG_RENDER_MASK_STRIP_H 行ずつに分けて描く。ESP32-P4 では PSRAM に置く前提で、分けずに済む広さにする */
 #ifndef SVG_RENDER_POOL_BYTES
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+#define SVG_RENDER_POOL_BYTES     196608u
+#else
 #define SVG_RENDER_POOL_BYTES     (4u * SVG_RENDER_MASK_STRIP_H * SVG_RENDER_MAX_WIDTH)
+#endif
 #endif
 #define SVG_RENDER_MAX_IMAGE 1024u /* 縮めた絵の幅と高さの上限 */
 #ifndef SVG_RENDER_NOISE_TABLES
@@ -185,7 +189,11 @@ typedef void (*svg_renderer_lock_fn)(void *arg);
 
 /* グラデーションの色の表。作るのに 1 万命令ほどかかるので、同じ色・不透明度なら次の図形や次の帯でも使う */
 #ifndef SVG_RENDER_GRAD_LUTS
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+#define SVG_RENDER_GRAD_LUTS 16u
+#else
 #define SVG_RENDER_GRAD_LUTS 2u
+#endif
 #endif
 
 typedef struct {
