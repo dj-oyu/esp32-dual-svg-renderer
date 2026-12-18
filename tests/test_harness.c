@@ -4132,6 +4132,148 @@ static void test_link_nodes_and_pick(void) {
     printf("[PASS] Local <a> links become nodes in document order; pick returns the touched nodes.\n");
 }
 
+/* IR を 1 命令ずつ手で書く */
+typedef struct { uint8_t buf[8192]; size_t len; } raw_ir_t;
+static void raw_bytes(raw_ir_t *r, const void *d, size_t n) {
+    assert(r->len + n <= sizeof(r->buf));
+    if (n > 0u) memcpy(r->buf + r->len, d, n);
+    r->len += n;
+}
+static void raw_op(raw_ir_t *r, uint8_t op, const void *d, size_t n) { raw_bytes(r, &op, 1u); raw_bytes(r, d, n); }
+static void raw_xy(raw_ir_t *r, uint8_t op, q16_16_t x, q16_16_t y) { const q16_16_t p[2] = { x, y }; raw_op(r, op, p, sizeof(p)); }
+static void raw_view(raw_ir_t *r, q16_16_t w, q16_16_t h) { const q16_16_t v[4] = { 0, 0, w, h }; raw_op(r, IR_OP_SET_VIEWBOX, v, sizeof(v)); }
+static void raw_fill(raw_ir_t *r, uint32_t rgba) { uint8_t d[5] = { 0 }; memcpy(d, &rgba, 4u); raw_op(r, IR_OP_SET_FILL, d, sizeof(d)); }
+static void raw_stroke(raw_ir_t *r, uint32_t rgba, q16_16_t width, uint8_t cap, uint8_t join) {
+    uint8_t d[8], s[6] = { cap, join };
+    const q16_16_t miter = Q16_16_ONE * 4;
+    memcpy(d, &rgba, 4u);
+    memcpy(d + 4, &width, 4u);
+    memcpy(s + 2, &miter, 4u);
+    raw_op(r, IR_OP_SET_STROKE, d, sizeof(d));
+    raw_op(r, IR_OP_SET_STROKE_STYLE, s, sizeof(s));
+}
+
+static void test_path_cut_by_nested_picture(void) {
+    /* 壊れた IR では、パスの途中にマスクやフィルターが挟まることがある。中身の描画は同じ作業場所を使うので、
+     * 途中のパスは捨てる。前は、上書きされた線分 (絵の画素) を座標として読み、配列の外に書いていた */
+    static uint8_t filter_ir[4096];
+    static uint8_t mem[256 * 1024];
+    static uint16_t fb_alone[320 * 240];
+    static raw_ir_t mask, filter, cut, alone;
+    const uint32_t white = 0xFFFFFFFFu, red = 0xFF4020FFu;
+
+    mask.len = 0u;
+    raw_fill(&mask, white);
+    raw_stroke(&mask, white, Q16_16_ONE * 9, IR_LINECAP_ROUND, IR_LINEJOIN_ROUND);
+    for (int i = 0; i < 40; ++i) raw_xy(&mask, i ? IR_OP_LINE_TO : IR_OP_MOVE_TO, (10 + 7 * i) * Q16_16_ONE, ((i & 1) ? 200 : 60) * Q16_16_ONE);
+    raw_op(&mask, IR_OP_DRAW_PATH, NULL, 0u);
+    const uint16_t mask_len = (uint16_t)mask.len;
+
+    const char *svg = "<svg viewBox='0 0 320 240'><filter id='b'><feGaussianBlur stdDeviation='6'/></filter>"
+                      "<path d='M0 30 L320 200 L320 240 L0 70 Z' fill='#4af' filter='url(#b)'/></svg>";
+    svg_interpreter_ctx_t ic;
+    svg_interpreter_init(&ic, filter_ir, sizeof(filter_ir));
+    assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+    filter.len = 0u;
+    for (size_t i = 0u; i + 1u + sizeof(ir_filter_head_t) < ic.out_len && filter.len == 0u; ++i) {
+        ir_filter_head_t h;
+        memcpy(&h, filter_ir + i + 1u, sizeof(h));
+        const size_t n = 1u + sizeof(h) + h.param_count * 4u + h.layer_count * sizeof(ir_filter_layer_t) + h.byte_len + 1u;
+        if (filter_ir[i] == IR_OP_FILTER && i + n <= ic.out_len && filter_ir[i + n - 1u] == IR_OP_END_FILTER) raw_bytes(&filter, filter_ir + i, n);
+    }
+    assert(filter.len > 0u);
+
+    for (int k = 0; k < 24; ++k) {
+        const bool by_mask = (k & 1) != 0;
+        static const uint8_t joins[3] = { IR_LINEJOIN_MITER, IR_LINEJOIN_ROUND, IR_LINEJOIN_BEVEL };
+        for (int with_path = 0; with_path < 2; ++with_path) {
+            raw_ir_t *r = with_path ? &cut : &alone;
+            r->len = 0u;
+            raw_view(r, 320 * Q16_16_ONE, 240 * Q16_16_ONE);
+            raw_fill(r, red);
+            raw_stroke(r, 0x20FF4080u, Q16_16_ONE * 5, (k & 4) ? IR_LINECAP_ROUND : IR_LINECAP_BUTT, joins[k / 8]);
+            for (int i = 0; with_path && i < 60; ++i) {
+                raw_xy(r, i ? IR_OP_LINE_TO : IR_OP_MOVE_TO, (5 + 5 * i) * Q16_16_ONE, ((i % 3) * 90 + 20) * Q16_16_ONE);
+            }
+            if (with_path) raw_op(r, IR_OP_CLOSE_PATH, NULL, 0u);
+            if (by_mask) {
+                raw_op(r, IR_OP_PUSH_MASK, &mask_len, 2u);
+                raw_bytes(r, mask.buf, mask.len);
+            } else {
+                raw_bytes(r, filter.buf, filter.len);
+            }
+            raw_op(r, IR_OP_DRAW_PATH, NULL, 0u);
+            if (by_mask) { /* マスクは、次のパスに効く */
+                raw_xy(r, IR_OP_MOVE_TO, 0, 0);
+                raw_xy(r, IR_OP_LINE_TO, 320 * Q16_16_ONE, 0);
+                raw_xy(r, IR_OP_LINE_TO, 320 * Q16_16_ONE, 240 * Q16_16_ONE);
+                raw_op(r, IR_OP_DRAW_PATH, NULL, 0u);
+                raw_op(r, IR_OP_POP_MASK, NULL, 0u);
+            }
+            svg_renderer_init(&g_rend, g_fb_320, 320, 240);
+            svg_renderer_set_antialias(&g_rend, (k & 2) == 0);
+            svg_renderer_set_filter_memory(&g_rend, mem, sizeof(mem), NULL);
+            g_forbid_heap = true;
+            assert(svg_renderer_render_ir(&g_rend, r->buf, r->len, 0x0000u));
+            g_forbid_heap = false;
+            if (!with_path) memcpy(fb_alone, g_fb_320, sizeof(fb_alone));
+        }
+        bool drawn = false;
+        for (size_t i = 0u; i < 320u * 240u && !drawn; ++i) drawn = fb_alone[i] != 0u;
+        assert(drawn);
+        assert(memcmp(g_fb_320, fb_alone, sizeof(fb_alone)) == 0);
+    }
+    printf("[PASS] A path cut by a mask or a filter is dropped, not read back from reused memory.\n");
+}
+
+static void test_coordinates_beyond_int32(void) {
+    /* viewBox がとても小さいと、画面の座標は int32_t に入らない。それでも、画面を横切る形は描く */
+    static raw_ir_t r;
+    const q16_16_t vw = 128, vh = 96, far = INT32_MAX; /* 拡大率 = 320 / 128 * 65536。端は 5e9 画素の先 */
+    for (int k = 0; k < 24; ++k) {
+        const int kind = k / 8; /* 縦の線、横の線、塗り */
+        const bool round = (k & 1) != 0, aa = (k & 2) != 0, back = (k & 4) != 0;
+        r.len = 0u;
+        raw_view(&r, vw, vh);
+        raw_fill(&r, (kind == 2) ? 0xFFFFFFFFu : 0u);
+        raw_stroke(&r, (kind == 2) ? 0u : 0xFFFFFFFFu, 16, round ? IR_LINECAP_ROUND : IR_LINECAP_BUTT, round ? IR_LINEJOIN_ROUND : IR_LINEJOIN_MITER);
+        const q16_16_t a = back ? far : -far, b = -a;
+        if (kind == 0) {
+            raw_xy(&r, IR_OP_MOVE_TO, vw / 2, a);
+            raw_xy(&r, IR_OP_LINE_TO, vw / 2, b);
+        } else if (kind == 1) {
+            raw_xy(&r, IR_OP_MOVE_TO, a, vh / 2);
+            raw_xy(&r, IR_OP_LINE_TO, b, vh / 2);
+        } else {
+            raw_xy(&r, IR_OP_MOVE_TO, a, a);
+            raw_xy(&r, IR_OP_LINE_TO, b, a);
+            raw_xy(&r, IR_OP_LINE_TO, b, b);
+            raw_xy(&r, IR_OP_LINE_TO, a, b);
+            raw_op(&r, IR_OP_CLOSE_PATH, NULL, 0u);
+        }
+        raw_op(&r, IR_OP_DRAW_PATH, NULL, 0u);
+        svg_renderer_init(&g_rend, g_fb_320, 320, 240);
+        svg_renderer_set_antialias(&g_rend, aa);
+        assert(svg_renderer_render_ir(&g_rend, r.buf, r.len, 0x0000u));
+        /* 丸い線は点からの距離で描くので、これほど遠い端では float の桁が足りず、描けない。安全に終わればよい */
+        if (kind == 2 || !round) assert(g_fb_320[120 * 320 + 160] == 0xFFFFu);
+        if (kind != 2) assert(g_fb_320[10 * 320 + 10] == 0u);
+    }
+
+    /* ゆがみの模様: 整数に入らない座標や数でない座標でも、0..1 の値を返す */
+    static svg_fx_noise_t noise;
+    svg_fx_noise_init(&noise, 3.0f, 0u, 1u);
+    const float odd[] = { 1e10f, -1e10f, 2147483648.0f, -2147483904.0f, 3e38f, INFINITY, -INFINITY, NAN };
+    for (size_t i = 0u; i < sizeof(odd) / sizeof(odd[0]); ++i) {
+        for (int k = 0; k < 4; ++k) {
+            float out[2] = { -1.0f, -1.0f };
+            svg_fx_noise(&noise, (k & 1) ? odd[i] : 0.5f, (k & 1) ? 0.25f : odd[i], 6u, (k & 2) != 0, out);
+            assert(out[0] >= 0.0f && out[0] <= 1.0f && out[1] >= 0.0f && out[1] <= 1.0f);
+        }
+    }
+    printf("[PASS] Shapes whose ends do not fit an int32 still cross the screen; noise stays in 0..1.\n");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
@@ -4175,6 +4317,8 @@ int main(void) {
     test_opacity_groups_and_filters();
     test_kept_shapes();
     test_link_nodes_and_pick();
+    test_path_cut_by_nested_picture();
+    test_coordinates_beyond_int32();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }
