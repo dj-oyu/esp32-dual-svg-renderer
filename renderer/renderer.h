@@ -59,6 +59,11 @@ typedef struct {
     int16_t x0, x1;      /* 線分を囲む列。描く範囲に収めてある */
     int16_t y0, y1;      /* 掛かる行。y0 > y1 なら描かない */
     uint8_t diag;
+    uint8_t kind;        /* 行の上で、端より先 (丸い端) と線分の横がどう並ぶか */
+    uint8_t no_end_cap;  /* 終点が次の線分の始点。そこの丸い端は次の線分が塗る */
+    float nx, ny;        /* 線に直角で長さ 1 の向き。線からの距離は nx * (px - x0) + ny * (py - y0) */
+    float t_slope, t_span; /* 行の上で始点の真横に来る px は x0 - (py - y0) * t_slope、終点の真横はそこから t_span 先 */
+    int32_t nx_fx;       /* nx の固定小数点 */
 } svg_render_stroke_pre_t;
 
 #define SVG_SEG_FLAG_SUBPATH_START (1u << 0)
