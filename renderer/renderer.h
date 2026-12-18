@@ -20,8 +20,14 @@ extern "C" {
 #define SVG_RENDER_MASK_STRIP_H   8u
 #define SVG_RENDER_MAX_MASK_DEPTH 2u
 /* 描いている途中の画素を控えておく場所 (<mask> の濃さ、まとめて掛ける不透明度の下地、縮めた絵)。
- * 足りなければ、SVG_RENDER_MASK_STRIP_H 行ずつに分けて描く */
+ * 足りなければ、SVG_RENDER_MASK_STRIP_H 行ずつに分けて描く。ESP32-P4 では PSRAM に置く前提で、分けずに済む広さにする */
+#ifndef SVG_RENDER_POOL_BYTES
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+#define SVG_RENDER_POOL_BYTES     196608u
+#else
 #define SVG_RENDER_POOL_BYTES     (4u * SVG_RENDER_MASK_STRIP_H * SVG_RENDER_MAX_WIDTH)
+#endif
+#endif
 #define SVG_RENDER_MAX_IMAGE 1024u /* 縮めた絵の幅と高さの上限 */
 #ifndef SVG_RENDER_NOISE_TABLES
 #define SVG_RENDER_NOISE_TABLES 4u /* ゆがみの乱数表を残しておく数。1 つ約 2.3 KB。1 つのシーンの seed の種類がこれを超えると遅くなる */
@@ -49,6 +55,25 @@ typedef struct {
     uint16_t edge; /* edges の番号 */
     int8_t   dir;
 } svg_render_crossing_t;
+
+/* 線を距離で塗るときに、線分ごとに 1 度だけ求めておく値 */
+typedef struct {
+    float   inv_len_sq;
+    float   slope, hx;   /* 斜めの帯の中心の傾きと、横の半幅 (diag のとき) */
+    int16_t x0, x1;      /* 線分を囲む列。描く範囲に収めてある */
+    int16_t y0, y1;      /* 掛かる行。y0 > y1 なら描かない */
+    uint8_t diag;
+    uint8_t kind;        /* 行の上で、端より先 (丸い端) と線分の横がどう並ぶか */
+    uint8_t no_end_cap;  /* 終点が次の線分の始点。そこの丸い端は次の線分が塗る */
+    float nx, ny;        /* 線に直角で長さ 1 の向き。線からの距離は nx * (px - x0) + ny * (py - y0) */
+    float t_slope, t_span; /* 行の上で始点の真横に来る px は x0 - (py - y0) * t_slope、終点の真横はそこから t_span 先 */
+    int32_t nx_fx;       /* nx の固定小数点 */
+} svg_render_stroke_pre_t;
+
+/* 控えておく線分の数。edges の場所に収まるだけにして、作業場所を増やさない。これを超えた線分は、行ごとに求め直す */
+#ifndef SVG_RENDER_STROKE_PRE
+#define SVG_RENDER_STROKE_PRE (SVG_RENDER_MAX_EDGES * sizeof(svg_render_edge_t) / sizeof(svg_render_stroke_pre_t))
+#endif
 
 #define SVG_SEG_FLAG_SUBPATH_START (1u << 0)
 #define SVG_SEG_FLAG_SUBPATH_CLOSE (1u << 1)
@@ -164,7 +189,11 @@ typedef void (*svg_renderer_lock_fn)(void *arg);
 
 /* グラデーションの色の表。作るのに 1 万命令ほどかかるので、同じ色・不透明度なら次の図形や次の帯でも使う */
 #ifndef SVG_RENDER_GRAD_LUTS
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+#define SVG_RENDER_GRAD_LUTS 16u
+#else
 #define SVG_RENDER_GRAD_LUTS 2u
+#endif
 #endif
 
 typedef struct {
@@ -216,7 +245,11 @@ typedef struct {
     size_t                path_box_count;
 
     /* ゼロヒープ・省スタック用スクラッチ領域 (スタック消費 < 1KB を保証) */
-    svg_render_edge_t     edges[SVG_RENDER_MAX_EDGES];
+    union {
+        svg_render_edge_t       edges[SVG_RENDER_MAX_EDGES];
+        /* 線を距離で塗るあいだだけ使う。そのときには、辺は使い終わっている */
+        svg_render_stroke_pre_t stroke_pre[SVG_RENDER_STROKE_PRE];
+    };
     uint16_t              active_edges[SVG_RENDER_MAX_EDGES];
     uint16_t              edge_next[SVG_RENDER_MAX_EDGES];      /* 同じ行から始まる辺のつながり */
     uint16_t              edge_row[SVG_RENDER_EDGE_ROWS];       /* その行から始まる最初の辺 */
@@ -227,7 +260,6 @@ typedef struct {
         uint8_t cov[SVG_RENDER_MAX_WIDTH];
     } SVG_PIE_ALIGN16 aa_row;
     uint32_t aa_touched[(SVG_RENDER_MAX_WIDTH + 2u + 31u) / 32u]; /* area の 0 でないかもしれない列 */
-    uint8_t SVG_PIE_ALIGN16 aa_alpha[SVG_RENDER_MAX_WIDTH];
 
     /* Issue #19: clip-path 用のゼロヒープ・クリップスタック (未使用時 0 オーバーヘッド) */
     svg_render_edge_t clip_edges[SVG_RENDER_MAX_CLIP_EDGES];

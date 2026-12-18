@@ -1270,6 +1270,10 @@ static void fill_aa_run(
         fill_grad_span(row, x0, x1 - 1, y, (uint8_t)eff_a, sg, swap, cm, mm);
         return;
     }
+    if (mm && !cm) {
+        svg_pie_blend_cover_rgb565(row + x0, mm + x0, (size_t)(x1 - x0), rgb_only, eff_a, swap);
+        return;
+    }
     if (mm) {
         for (int32_t x = x0; x < x1; ++x) {
             if (cm && !cm[x]) continue;
@@ -1649,7 +1653,188 @@ static void rasterize_fill(
 /* =========================================================================
  * ストロークラスタライザ (カプセル距離判定による滑らかな線幅描画)
  * ========================================================================= */
-static void rasterize_stroke_aa(
+/* 行 y_start..y_end のうち、行の中央が lo より上にない最初の行。なければ y_end + 1。
+ * (float)y + 0.5f < lo で読み飛ばすのと同じ行になる (lo が数でなければ、読み飛ばさない) */
+static int32_t stroke_first_row(float lo, int32_t y_start, int32_t y_end) {
+    if (lo > (float)(y_end + 1)) return y_end + 1;
+    if (!(lo > (float)y_start)) return y_start;
+    int32_t y = (int32_t)lo - 1;
+    if (y < y_start) y = y_start;
+    while (y <= y_end && (float)y + 0.5f < lo) y++;
+    return y;
+}
+
+/* 行の中央が hi より下にない最後の行。なければ y_start - 1 */
+static int32_t stroke_last_row(float hi, int32_t y_start, int32_t y_end) {
+    if (!(hi < (float)(y_end + 1))) return y_end;
+    if (hi < (float)y_start) return y_start - 1;
+    int32_t y = (int32_t)hi + 1;
+    if (y > y_end) y = y_end;
+    while (y >= y_start && (float)y + 0.5f > hi) y--;
+    return y;
+}
+
+/* 列 [a, b) を、濃さ cov で塗る。cov は 0 に戻す */
+static void stroke_blend_run(uint16_t *row, uint8_t *cov, int32_t a, int32_t b, uint32_t base_a, uint32_t rgb_only, bool swap) {
+    svg_pie_blend_cover_rgb565(row + a, cov + a, (size_t)(b - a), rgb_only, base_a, swap);
+    memset(cov + a, 0, (size_t)(b - a));
+}
+
+enum { STROKE_POINT, STROKE_UPRIGHT, STROKE_SLANT };
+
+#ifndef SVG_STROKE_PARTS_MAX_R
+#define SVG_STROKE_PARTS_MAX_R 1000.0f /* これより太い線は、画素ごとに線分からの距離を求める (試験では 0 にして比べる相手にする) */
+#endif
+
+typedef struct {
+    float outer, outer_sq, inner_sq;
+    float one;      /* 固定小数点の 1.0 */
+    uint32_t outer_fx, one_fx, half_fx;
+    uint32_t frac;
+} stroke_radius_t;
+
+/* 端 (ex, ey) より先にある列 xa..xb。端からの距離で決まる */
+static inline void stroke_cap_row(uint8_t *cov_row, int32_t xa, int32_t xb, float ex, float cy, const stroke_radius_t *r) {
+    const float cy2 = cy * cy;
+    if (!(cy2 < r->outer_sq)) return;
+    float px = (float)xa + 0.5f;
+    for (int32_t x = xa; x <= xb; ++x, px += 1.0f) {
+        if (cov_row[x] == 255u) continue;
+        const float cx = ex - px;
+        const float d2 = cx * cx + cy2;
+        if (d2 >= r->outer_sq) continue;
+        uint8_t c;
+        if (d2 <= r->inner_sq) {
+            c = 255u;
+        } else {
+            float f = r->outer - sqrtf(d2);
+            if (f < 0.0f) f = 0.0f;
+            else if (f > 1.0f) f = 1.0f;
+            c = (uint8_t)(f * 255.0f + 0.5f);
+        }
+        if (c > cov_row[x]) cov_row[x] = c;
+    }
+}
+
+/* 線分 1 本が行 (中央 py) の列 x0..x1 に掛かる濃さ。
+ * 端の真横より外は端からの距離、あいだは線からの距離。線からの距離は列について 1 次式なので、平方根も画素ごとの掛け算もいらない。
+ * 固定小数点の値は、画面の端で止めた anchor の列から数える。描く範囲 (x0, x1) が変わっても、同じ画素は同じ値になる。
+ * 範囲: 半径 outer は 1000 未満 (呼ぶ側で確かめる)。距離は outer + 2 未満の列だけを通るので、frac が 20 でも 2^30 を超えない。
+ *       nx_fx は 2^frac 以下、anchor からの列数は画面の幅以下。途中の積は 64 bit で求める */
+static inline void stroke_seg_row(uint8_t *cov_row, const svg_render_seg_t *s, const svg_render_stroke_pre_t *p,
+                                  int32_t x0, int32_t x1, float py, float x_mid, int32_t w, const stroke_radius_t *r) {
+    const float vy = py - s->y0;
+    int32_t m0 = x0, m1 = x1; /* 線分の横にある列。その左が x0..m0-1、右が m1+1..x1 */
+    bool left_is_end = false; /* 左にあるのが終点 */
+    if (p->kind == STROKE_SLANT) {
+        const float t0 = s->x0 - vy * p->t_slope, t1 = t0 + p->t_span;
+        const float lo = ((t0 < t1) ? t0 : t1) - 0.5f, hi = ((t0 < t1) ? t1 : t0) - 0.5f;
+        left_is_end = p->t_span < 0.0f;
+        /* 数でなければ、あいだを空にして両方の端で塗る。端からの距離は線分からの距離より近くならないので、濃くなりすぎない */
+        if (!(lo <= (float)x0)) m0 = !(lo < (float)(x1 + 1)) ? x1 + 1 : ceil_i32(lo);
+        if (!(hi >= (float)x1)) m1 = !(hi > (float)(x0 - 1)) ? x0 - 1 : floor_i32(hi);
+    } else {
+        const float t = (p->kind == STROKE_UPRIGHT) ? vy * (s->y1 - s->y0) * p->inv_len_sq : -1.0f;
+        if (!(t >= 0.0f)) {
+            m0 = x1 + 1;
+        } else if (t > 1.0f) {
+            m0 = x1 + 1;
+            left_is_end = true;
+        }
+    }
+    /* 終点が次の線分の始点なら、終点より先は次の線分に任せる。そこは次の線分からの距離のほうが近いか同じで、
+     * 終点から届く画素のある行には、次の線分も必ず来ている (線分は stroke_pad だけ外の行まで集めてある) */
+    if (m0 > x0 && !(left_is_end && p->no_end_cap)) {
+        stroke_cap_row(cov_row, x0, m0 - 1, left_is_end ? s->x1 : s->x0, (left_is_end ? s->y1 : s->y0) - py, r);
+    }
+    if (m1 < x1 && !(!left_is_end && p->no_end_cap)) {
+        stroke_cap_row(cov_row, m1 + 1, x1, left_is_end ? s->x0 : s->x1, (left_is_end ? s->y0 : s->y1) - py, r);
+    }
+    if (m0 > m1) return;
+
+    /* 線がこの行を横切る列にいちばん近い、画面の中の列 */
+    const int32_t anchor = (!p->diag || !(x_mid > 0.0f)) ? 0 : !(x_mid < (float)(w - 1)) ? w - 1 : (int32_t)x_mid;
+    const float b = p->nx * ((float)anchor + 0.5f - s->x0) + vy * p->ny;
+    if (!(fabsf(b) < r->outer + 2.0f)) return; /* 画面のどの列も線から遠い */
+    uint32_t d = (uint32_t)(int32_t)((int64_t)(int32_t)(b * r->one) + (int64_t)p->nx_fx * (int64_t)(m0 - anchor));
+    const uint32_t step = (uint32_t)p->nx_fx, outer = r->outer_fx, one = r->one_fx, half = r->half_fx, frac = r->frac;
+    for (int32_t x = m0; x <= m1; ++x, d += step) {
+        const uint32_t dist = ((int32_t)d < 0) ? 0u - d : d;
+        if (dist >= outer) continue;
+        const uint32_t f = outer - dist;
+        const uint32_t c = (f >= one) ? 255u : (f * 255u + half) >> frac;
+        if (c > cov_row[x]) cov_row[x] = (uint8_t)c;
+    }
+}
+
+typedef struct {
+    int32_t x0, x1, y0, y1; /* 描く列と行。どちらも端を含む */
+    bool by_parts;
+} stroke_area_t;
+
+/* 線分 segs[i] (全部で count 本) について、行ごとに変わらない値を求める */
+static void stroke_prepare(const svg_render_seg_t *segs, size_t i, size_t count, const stroke_radius_t *r, const stroke_area_t *area, svg_render_stroke_pre_t *p) {
+    const svg_render_seg_t *s = &segs[i];
+    p->no_end_cap = i + 1u < count && s[1].x0 == s->x1 && s[1].y0 == s->y1;
+    const float sy0 = (s->y0 < s->y1) ? s->y0 : s->y1;
+    const float sy1 = (s->y0 > s->y1) ? s->y0 : s->y1;
+    const float sx0 = (s->x0 < s->x1) ? s->x0 : s->x1;
+    const float sx1 = (s->x0 > s->x1) ? s->x0 : s->x1;
+    int32_t x0 = floor_i32(sx0 - r->outer);
+    int32_t x1 = ceil_i32(sx1 + r->outer);
+    if (x0 < area->x0) x0 = area->x0;
+    if (x1 > area->x1) x1 = area->x1;
+    p->y0 = (int16_t)stroke_first_row(sy0 - r->outer, area->y0, area->y1);
+    p->y1 = (int16_t)stroke_last_row(sy1 + r->outer, area->y0, area->y1);
+    if (x0 > x1) { /* どの行でも塗る列がない */
+        p->y0 = 1;
+        p->y1 = 0;
+        return;
+    }
+    p->x0 = (int16_t)x0;
+    p->x1 = (int16_t)x1;
+    if (p->y0 > p->y1) return; /* 掛かる行がない */
+    const float dx = s->x1 - s->x0;
+    const float dy = s->y1 - s->y0;
+    const float len_sq = dx * dx + dy * dy;
+    if (!area->by_parts) {
+        p->inv_len_sq = (len_sq > 1e-6f) ? (1.0f / len_sq) : 0.0f;
+        p->diag = fabsf(dy) > 1e-5f;
+        if (p->diag) {
+            p->slope = dx / dy;
+            p->hx = r->outer * sqrtf(len_sq) / fabsf(dy);
+        }
+        return;
+    }
+    /* 割り算は 3 回まで: 長さ、dy、dx の逆数 */
+    p->kind = STROKE_POINT;
+    p->diag = 0u; /* 点は、囲む列をそのまま使う */
+    if (len_sq > 1e-6f) {
+        const float len = sqrtf(len_sq), inv_len = 1.0f / len;
+        p->ny = dx * inv_len;
+        p->nx = 0.0f;
+        p->nx_fx = 0;
+        p->diag = fabsf(dy) > 1e-5f;
+        if (p->diag) { /* ほぼ水平な線分は、横にいるあいだ距離が変わらないとみなす (差は 1e-5 画素より小さい) */
+            const float inv_dy = 1.0f / dy;
+            p->slope = dx * inv_dy;
+            p->hx = r->outer * len * fabsf(inv_dy);
+            p->nx = -dy * inv_len;
+            p->nx_fx = (int32_t)(p->nx * r->one);
+        }
+        if (fabsf(dx) > 1e-9f) {
+            const float inv_dx = 1.0f / dx;
+            p->kind = STROKE_SLANT;
+            p->t_slope = dy * inv_dx;
+            p->t_span = len_sq * inv_dx;
+        } else {
+            p->kind = STROKE_UPRIGHT;
+            p->inv_len_sq = inv_len * inv_len;
+        }
+    }
+}
+
+static SVG_FX_NOINLINE void rasterize_stroke_aa(
     path_builder_t *pb,
     const render_target_t *rt,
     uint32_t stroke_rgba,
@@ -1683,47 +1868,78 @@ static void rasterize_stroke_aa(
     if (y_start < (int32_t)rt->clip_y0) y_start = (int32_t)rt->clip_y0;
     if (y_end >= (int32_t)rt->clip_y1) y_end = (int32_t)rt->clip_y1 - 1;
     if (y_start > y_end) return;
+    const int32_t clip_x0 = (int32_t)rt->clip_x0, clip_x1 = (int32_t)rt->clip_x1;
+    if (clip_x0 >= clip_x1) return;
+
+    /* 太さが 2000 画素を超える線は、画素ごとに線分からの距離を求める元のやり方で塗る */
+    const bool by_parts = r_outer < SVG_STROKE_PARTS_MAX_R;
+    stroke_radius_t radius = { r_outer, r_outer_sq, r_inner_sq, 0.0f, 0u, 0u, 0u, (r_outer < 60.0f) ? 24u : 20u };
+    radius.one_fx = 1u << radius.frac;
+    radius.half_fx = radius.one_fx >> 1;
+    radius.one = (float)radius.one_fx;
+    radius.outer_fx = by_parts ? (uint32_t)(r_outer * radius.one) : 0u;
+
+    /* 行ごとに変わらない値は、線分ごとに 1 度だけ求める。控えに入りきらない線分は、下で行ごとに求める */
+    const stroke_area_t area = { clip_x0, clip_x1 - 1, y_start, y_end, by_parts };
+    svg_render_stroke_pre_t *const pre = ctx->stroke_pre;
+    const size_t kept = (pb->seg_count < SVG_RENDER_STROKE_PRE) ? pb->seg_count : SVG_RENDER_STROKE_PRE;
+    for (size_t i = 0; i < kept; ++i) stroke_prepare(ctx->stroke_segs, i, pb->seg_count, &radius, &area, &pre[i]);
 
     uint32_t rgb_only = stroke_rgba & 0xFFFFFF00u;
     uint8_t *cov_row = ctx->aa_row.cov;
     int32_t w = (int32_t)ctx->width;
     memset(cov_row, 0, (size_t)w);
+    /* 線分が掛かった列を 1 bit ずつ覚え、そこだけ塗って 0 に戻す。線のない列を読まずに済む */
+    uint32_t *touched = ctx->aa_touched;
+    memset(touched, 0, sizeof(ctx->aa_touched));
+    const int32_t first_word = clip_x0 >> 5, last_word = (clip_x1 - 1) >> 5;
 
     for (int32_t y = y_start; y <= y_end; ++y) {
         float py = (float)y + 0.5f;
-        int32_t dirty_x0 = w;
-        int32_t dirty_x1 = -1;
+        bool any = false;
 
         for (size_t i = 0; i < pb->seg_count; ++i) {
             const svg_render_seg_t *s = &ctx->stroke_segs[i];
-            float sy0 = (s->y0 < s->y1) ? s->y0 : s->y1;
-            float sy1 = (s->y0 > s->y1) ? s->y0 : s->y1;
-            if (py < sy0 - r_outer || py > sy1 + r_outer) continue;
+            const svg_render_stroke_pre_t *p;
+            svg_render_stroke_pre_t late;
+            if (i < kept) {
+                p = &pre[i];
+            } else {
+                stroke_prepare(ctx->stroke_segs, i, pb->seg_count, &radius, &area, &late);
+                p = &late;
+            }
+            if (y < p->y0 || y > p->y1) continue;
 
             float dx = s->x1 - s->x0;
             float dy = s->y1 - s->y0;
-            float len_sq = dx * dx + dy * dy;
-            float inv_len_sq = (len_sq > 1e-6f) ? (1.0f / len_sq) : 0.0f;
+            float inv_len_sq = p->inv_len_sq;
 
-            float sx0 = (s->x0 < s->x1) ? s->x0 : s->x1;
-            float sx1 = (s->x0 > s->x1) ? s->x0 : s->x1;
-            int32_t x0 = floor_i32(sx0 - r_outer);
-            int32_t x1 = ceil_i32(sx1 + r_outer);
-            if (fabsf(dy) > 1e-5f) {
-                float x_mid = s->x0 + (py - s->y0) * (dx / dy);
-                float hx = r_outer * sqrtf(len_sq) / fabsf(dy);
-                int32_t cx0 = floor_i32(x_mid - hx);
-                int32_t cx1 = ceil_i32(x_mid + hx);
-                if (cx0 > x0) x0 = cx0;
-                if (cx1 < x1) x1 = cx1;
+            int32_t x0 = p->x0;
+            int32_t x1 = p->x1;
+            float x_mid = 0.0f;
+            if (p->diag) {
+                x_mid = s->x0 + (py - s->y0) * p->slope;
+                /* 帯の両端 lo, hi で列をせばめる。整数に入らないほど遠い値や数でない値は、変換せずに比べて決める
+                 * (変換が上限で止まるチップでの結果と同じになる) */
+                const float lo = x_mid - p->hx, hi = x_mid + p->hx;
+                const int32_t x0_was = x0;
+                if (!(lo <= (float)x0)) x0 = !(lo < (float)(x1 + 1)) ? x1 + 1 : floor_i32(lo);
+                if (hi < (float)x1) x1 = !(hi > (float)(x0_was - 1)) ? x0_was - 1 : ceil_i32(hi);
             }
-            if (x0 < (int32_t)rt->clip_x0) x0 = (int32_t)rt->clip_x0;
-            if (x1 >= (int32_t)rt->clip_x1) x1 = (int32_t)rt->clip_x1 - 1;
             if (x0 > x1) continue;
 
-            if (x0 < dirty_x0) dirty_x0 = x0;
-            if (x1 > dirty_x1) dirty_x1 = x1;
+            any = true;
+            {
+                int32_t tw = x0 >> 5;
+                uint32_t from = ~0u << (x0 & 31);
+                for (; tw < x1 >> 5; ++tw, from = ~0u) touched[tw] |= from;
+                touched[tw] |= from & (~0u >> (31 - (x1 & 31)));
+            }
 
+            if (by_parts) {
+                stroke_seg_row(cov_row, s, p, x0, x1, py, x_mid, w, &radius);
+                continue;
+            }
             float vy = py - s->y0;
             float vy_dy = vy * dy;
             for (int32_t x = x0; x <= x1; ++x) {
@@ -1750,20 +1966,33 @@ static void rasterize_stroke_aa(
             }
         }
 
-        if (dirty_x1 < dirty_x0) continue;
+        if (!any) continue;
         uint16_t *row = rt->fb + (size_t)(y - (int32_t)rt->band_y) * (size_t)rt->stride_px;
-        size_t span_len = (size_t)(dirty_x1 - dirty_x0 + 1);
-        if (base_a == 255u) {
-            svg_pie_blend_alpha_rgb565(row + dirty_x0, cov_row + dirty_x0, span_len, rgb_only, rt->swap);
-        } else {
-            uint8_t *alpha_row = ctx->aa_alpha;
-            for (int32_t x = dirty_x0; x <= dirty_x1; ++x) {
-                uint32_t c = cov_row[x];
-                alpha_row[x] = (c == 0u) ? 0u : (uint8_t)div255_exact(base_a * c + 127u);
+        int32_t run = -1; /* 続いている列の始まり */
+        for (int32_t tw = first_word; tw <= last_word + 1; ++tw) {
+            uint32_t bits = 0u;
+            if (tw <= last_word) {
+                bits = touched[tw];
+                touched[tw] = 0u;
             }
-            svg_pie_blend_alpha_rgb565(row + dirty_x0, alpha_row + dirty_x0, span_len, rgb_only, rt->swap);
+            const int32_t base = tw << 5;
+            for (;;) {
+                int32_t a = run, b;
+                if (a < 0) {
+                    if (bits == 0u) break;
+                    a = base + low_bit(bits);
+                    bits |= bits - 1u; /* 始まりより下を 1 で埋める。次は最初の 0 を探す */
+                }
+                if (bits == ~0u) { /* この語の終わりまで続く */
+                    run = a;
+                    break;
+                }
+                b = base + low_bit(~bits);
+                bits &= bits + 1u; /* 終わりより下を 0 にする */
+                run = -1;
+                stroke_blend_run(row, cov_row, a, b, base_a, rgb_only, rt->swap);
+            }
         }
-        memset(cov_row + dirty_x0, 0, span_len);
     }
 }
 
@@ -2884,6 +3113,35 @@ static bool group_close(svg_render_scratch_t *ctx, render_target_t *rt, uint8_t 
     *io_each = g->outer;
     ctx->pool_used = g->pool_mark;
     return false;
+}
+
+/* =========================================================================
+ * マスク: 絵の明るさを濃さにする
+ * ========================================================================= */
+/* 明るさ (54 R + 183 G + 19 B + 128) >> 8 の R, G, B は、5, 6, 5 bit を 8 bit に延ばした値。
+ * G = 32 gh + 4 gl + (gh >> 1) (gh, gl は上の 3 bit と下の 3 bit) なので、画素の上の 8 bit と下の 8 bit に分けて表を引ける */
+#define LUM_HI(i) (uint16_t)(54u * (((i) >> 3 << 3) | ((i) >> 5)) + 183u * (32u * ((i) & 7u) + (((i) & 7u) >> 1)))
+#define LUM_LO(i) (uint16_t)(732u * ((i) >> 5) + 19u * ((((i) & 31u) << 3) | (((i) & 31u) >> 2)))
+#define LUM_4(f, i)  f(i), f((i) + 1u), f((i) + 2u), f((i) + 3u)
+#define LUM_16(f, i) LUM_4(f, i), LUM_4(f, (i) + 4u), LUM_4(f, (i) + 8u), LUM_4(f, (i) + 12u)
+#define LUM_64(f, i) LUM_16(f, i), LUM_16(f, (i) + 16u), LUM_16(f, (i) + 32u), LUM_16(f, (i) + 48u)
+static const uint16_t k_lum_hi[256] = { LUM_64(LUM_HI, 0u), LUM_64(LUM_HI, 64u), LUM_64(LUM_HI, 128u), LUM_64(LUM_HI, 192u) };
+static const uint16_t k_lum_lo[256] = { LUM_64(LUM_LO, 0u), LUM_64(LUM_LO, 64u), LUM_64(LUM_LO, 128u), LUM_64(LUM_LO, 192u) };
+
+/* 列 [x0, x1) の絵 pic を濃さ dst にする。outer は外側のマスク (なければ NULL) */
+static void mask_from_picture(uint8_t *dst, const uint16_t *pic, const uint8_t *outer, uint32_t x0, uint32_t x1) {
+    if (!outer) {
+        for (uint32_t x = x0; x < x1; ++x) {
+            const uint32_t p = pic[x];
+            dst[x] = (uint8_t)(((uint32_t)k_lum_hi[p >> 8] + k_lum_lo[p & 0xFFu] + 128u) >> 8);
+        }
+        return;
+    }
+    for (uint32_t x = x0; x < x1; ++x) {
+        const uint32_t p = pic[x];
+        const uint32_t lum = ((uint32_t)k_lum_hi[p >> 8] + k_lum_lo[p & 0xFFu] + 128u) >> 8;
+        dst[x] = (uint8_t)div255_exact(lum * (uint32_t)outer[x] + 127u);
+    }
 }
 
 /* pos は命令の次。end は POP_GROUP の位置。taken: ノードの不透明度をここで使った */
@@ -4017,16 +4275,7 @@ static bool render_part(
                 for (uint16_t ry = 0; ry < eff_band_h; ++ry) {
                     const size_t row_off = (size_t)ry * (size_t)stride;
                     const uint8_t *prev_m = rt.mask_buf ? rt.mask_buf + (size_t)ry * (size_t)rt.mask_stride : NULL;
-                    for (uint16_t rx = rt.clip_x0; rx < rt.clip_x1; ++rx) {
-                        uint16_t p = picture[row_off + rx];
-                        uint32_t r = (p >> 11) & 0x1Fu; r = (r << 3) | (r >> 2);
-                        uint32_t g = (p >> 5)  & 0x3Fu; g = (g << 2) | (g >> 4);
-                        uint32_t b =  p        & 0x1Fu; b = (b << 3) | (b >> 2);
-                        uint32_t lum = (54u * r + 183u * g + 19u * b + 128u) >> 8;
-                        if (lum > 255u) lum = 255u;
-                        if (prev_m) lum = div255_exact(lum * (uint32_t)prev_m[rx] + 127u);
-                        dst_m[row_off + rx] = (uint8_t)lum;
-                    }
+                    mask_from_picture(dst_m + row_off, picture + row_off, prev_m, rt.clip_x0, rt.clip_x1);
                 }
                 ctx->pool_used = keep;
                 rt.mask_buf = dst_m;
