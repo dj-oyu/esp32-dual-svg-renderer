@@ -4295,10 +4295,27 @@ static void raw_stroke(raw_ir_t *r, uint32_t rgba, q16_16_t width, uint8_t cap, 
     raw_op(r, IR_OP_SET_STROKE_STYLE, s, sizeof(s));
 }
 
+/* ぼかしの命令 (IR_OP_FILTER から IR_OP_END_FILTER まで) を、コンパイルした IR から取り出す */
+static void raw_take_filter(raw_ir_t *out) {
+    static uint8_t ir[4096];
+    const char *svg = "<svg viewBox='0 0 320 240'><filter id='b'><feGaussianBlur stdDeviation='6'/></filter>"
+                      "<path d='M-90 -60 L320 200 L320 240 L-90 70 Z' fill='#4af' filter='url(#b)'/></svg>";
+    svg_interpreter_ctx_t ic;
+    svg_interpreter_init(&ic, ir, sizeof(ir));
+    assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+    out->len = 0u;
+    for (size_t i = 0u; i + 1u + sizeof(ir_filter_head_t) < ic.out_len && out->len == 0u; ++i) {
+        ir_filter_head_t h;
+        memcpy(&h, ir + i + 1u, sizeof(h));
+        const size_t n = 1u + sizeof(h) + h.param_count * 4u + h.layer_count * sizeof(ir_filter_layer_t) + h.byte_len + 1u;
+        if (ir[i] == IR_OP_FILTER && i + n <= ic.out_len && ir[i + n - 1u] == IR_OP_END_FILTER) raw_bytes(out, ir + i, n);
+    }
+    assert(out->len > 0u);
+}
+
 static void test_path_cut_by_nested_picture(void) {
     /* 壊れた IR では、パスの途中にマスクやフィルターが挟まることがある。中身の描画は同じ作業場所を使うので、
      * 途中のパスは捨てる。前は、上書きされた線分 (絵の画素) を座標として読み、配列の外に書いていた */
-    static uint8_t filter_ir[4096];
     static uint8_t mem[256 * 1024];
     static uint16_t fb_alone[320 * 240];
     static raw_ir_t mask, filter, cut, alone;
@@ -4311,19 +4328,7 @@ static void test_path_cut_by_nested_picture(void) {
     raw_op(&mask, IR_OP_DRAW_PATH, NULL, 0u);
     const uint16_t mask_len = (uint16_t)mask.len;
 
-    const char *svg = "<svg viewBox='0 0 320 240'><filter id='b'><feGaussianBlur stdDeviation='6'/></filter>"
-                      "<path d='M0 30 L320 200 L320 240 L0 70 Z' fill='#4af' filter='url(#b)'/></svg>";
-    svg_interpreter_ctx_t ic;
-    svg_interpreter_init(&ic, filter_ir, sizeof(filter_ir));
-    assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
-    filter.len = 0u;
-    for (size_t i = 0u; i + 1u + sizeof(ir_filter_head_t) < ic.out_len && filter.len == 0u; ++i) {
-        ir_filter_head_t h;
-        memcpy(&h, filter_ir + i + 1u, sizeof(h));
-        const size_t n = 1u + sizeof(h) + h.param_count * 4u + h.layer_count * sizeof(ir_filter_layer_t) + h.byte_len + 1u;
-        if (filter_ir[i] == IR_OP_FILTER && i + n <= ic.out_len && filter_ir[i + n - 1u] == IR_OP_END_FILTER) raw_bytes(&filter, filter_ir + i, n);
-    }
-    assert(filter.len > 0u);
+    raw_take_filter(&filter);
 
     for (int k = 0; k < 24; ++k) {
         const bool by_mask = (k & 1) != 0;
@@ -4366,6 +4371,28 @@ static void test_path_cut_by_nested_picture(void) {
         assert(memcmp(g_fb_320, fb_alone, sizeof(fb_alone)) == 0);
     }
     printf("[PASS] A path cut by a mask or a filter is dropped, not read back from reused memory.\n");
+}
+
+static void test_filter_between_viewboxes(void) {
+    /* 壊れた IR では、フィルターの間で viewBox が変わることがある。用意した絵と描く先の倍率が大きく違っても、
+     * 引き伸ばす刻みが 0 になって 0 で割ったり、あふれたりしない */
+    static uint8_t mem[256 * 1024];
+    static raw_ir_t filter, r;
+    raw_take_filter(&filter);
+    for (int a = 4; a < 31; ++a) {
+        for (int b = 4; b < 31; ++b) {
+            r.len = 0u;
+            raw_view(&r, 1 << a, 1 << a);
+            raw_bytes(&r, filter.buf, filter.len);
+            raw_view(&r, 1 << b, 1 << b);
+            raw_bytes(&r, filter.buf, filter.len);
+            svg_renderer_init(&g_rend, g_fb_320, 320, 240);
+            svg_renderer_set_antialias(&g_rend, true);
+            svg_renderer_set_filter_memory(&g_rend, mem, sizeof(mem), NULL);
+            assert(svg_renderer_render_ir(&g_rend, r.buf, r.len, 0x0000u));
+        }
+    }
+    printf("[PASS] Blurred pictures survive a viewBox that changes between filters.\n");
 }
 
 static void test_coordinates_beyond_int32(void) {
@@ -4463,6 +4490,7 @@ int main(void) {
     test_mask_brightness();
     test_round_strokes();
     test_path_cut_by_nested_picture();
+    test_filter_between_viewboxes();
     test_coordinates_beyond_int32();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;

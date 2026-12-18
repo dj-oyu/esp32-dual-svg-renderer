@@ -3397,7 +3397,7 @@ static bool fx_stretch(const svg_filter_image_t *im, const uint8_t *row, bool ti
     }
     io_x[0] = x0;
     io_x[1] = x1;
-    int32_t u = u0_q + du_q * x0;
+    int32_t u = (int32_t)(u0_q + (int64_t)du_q * x0); /* 絵の幅に収まる */
     if (du_q == 0x10000 && (u & 0xFFFF) == 0 && (u >> 16) >= 0 && (u >> 16) + (x1 - x0) <= w) { /* 等倍 */
         const int32_t ui = u >> 16;
         if (im->tint) {
@@ -3438,6 +3438,9 @@ static SVG_FX_NOINLINE void draw_image(svg_render_scratch_t *ctx, const render_t
                                        float u0, float v0, float du, bool tint, uint32_t color, uint32_t opacity, float gain, float bias) {
     fx_rows_t *const rows = fx_rows(ctx);
     const uint8_t *pixels = ctx->filter_memory + im->off;
+    /* 絵を用意したときと倍率が違いすぎれば描かない。壊れた IR で、途中で viewBox が変わったときだけ起きる。
+     * 刻み du_q が 0 になると 0 で割り、大きすぎると絵の位置 (端数 16 bit) があふれる */
+    if (!(du >= 1.0f / 1024.0f && du <= 4096.0f && fabsf(u0) <= 30000.0f)) return;
     /* 端数の端数は落とす。どの画素から始めても同じ値になる */
     const int32_t du_q = (int32_t)lrintf(du * 1024.0f) * 64, u0_q = (int32_t)lrintf(u0 * 1024.0f) * 64;
     const bool adjust = gain != 1.0f || bias != 0.0f;
