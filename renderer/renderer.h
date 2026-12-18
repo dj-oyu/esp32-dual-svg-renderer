@@ -21,7 +21,9 @@ extern "C" {
 #define SVG_RENDER_MAX_MASK_DEPTH 2u
 /* 描いている途中の画素を控えておく場所 (<mask> の濃さ、まとめて掛ける不透明度の下地、縮めた絵)。
  * 足りなければ、SVG_RENDER_MASK_STRIP_H 行ずつに分けて描く */
+#ifndef SVG_RENDER_POOL_BYTES
 #define SVG_RENDER_POOL_BYTES     (4u * SVG_RENDER_MASK_STRIP_H * SVG_RENDER_MAX_WIDTH)
+#endif
 #define SVG_RENDER_MAX_IMAGE 1024u /* 縮めた絵の幅と高さの上限 */
 #ifndef SVG_RENDER_NOISE_TABLES
 #define SVG_RENDER_NOISE_TABLES 4u /* ゆがみの乱数表を残しておく数。1 つ約 2.3 KB。1 つのシーンの seed の種類がこれを超えると遅くなる */
