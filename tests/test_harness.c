@@ -4132,6 +4132,148 @@ static void test_link_nodes_and_pick(void) {
     printf("[PASS] Local <a> links become nodes in document order; pick returns the touched nodes.\n");
 }
 
+/* 濃さに倍率を掛けて混ぜる: どの境界・長さ・倍率でも、1 画素ずつの式と同じになり、範囲の外には書かない */
+static void test_blend_cover(void) {
+    static uint16_t SVG_PIE_ALIGN16 from[176], dst[176];
+    static uint8_t SVG_PIE_ALIGN16 alpha[176];
+    uint32_t seed = 11u;
+    g_forbid_heap = true;
+    for (int round = 0; round < 6000; ++round) {
+        for (int i = 0; i < 176; ++i) {
+            seed = seed * 1103515245u + 12345u;
+            from[i] = dst[i] = (uint16_t)(seed >> 16);
+            seed = seed * 1103515245u + 12345u;
+            alpha[i] = (seed >> 28) == 0u ? 0u : (seed >> 28) == 1u ? 255u : (uint8_t)(seed >> 16);
+        }
+        seed = seed * 1103515245u + 12345u;
+        const uint32_t rgb = round == 0 ? 0xFFFFFF00u : round == 1 ? 0u : seed & 0xFFFFFF00u;
+        const size_t off = (size_t)round % 8u, aoff = (round & 8) ? off : (size_t)(seed >> 3) % 8u, len = (size_t)(seed >> 9) % 161u;
+        const uint32_t scale = round % 3 == 0 ? 255u : round % 3 == 1 ? (uint32_t)(round / 3) % 256u : (seed >> 20) % 256u;
+        const bool swap = (round & 16) != 0;
+        svg_pie_blend_cover_rgb565(dst + off, alpha + aoff, len, rgb, scale, swap);
+        for (size_t i = 0; i < 176u; ++i) {
+            uint16_t want = from[i];
+            if (i >= off && i < off + len) {
+                if (swap) want = (uint16_t)((want >> 8) | (want << 8));
+                want = ref_blend_rgb565_native(want, (uint8_t)(rgb >> 24), (uint8_t)(rgb >> 16), (uint8_t)(rgb >> 8),
+                                               (uint8_t)((alpha[i - off + aoff] * scale + 127u) / 255u));
+                if (swap) want = (uint16_t)((want >> 8) | (want << 8));
+            }
+            assert(dst[i] == want);
+        }
+    }
+    g_forbid_heap = false;
+    printf("[PASS] Coverage with a scale blends like the formula at every alignment, length and scale.\n");
+}
+
+/* マスクの明るさ: 1 色のマスクを通した白が、明るさの式の濃さになる */
+static void test_mask_brightness(void) {
+    static uint8_t ir[2048];
+    uint32_t seed = 5u;
+    for (int round = 0; round < 600; ++round) {
+        seed = seed * 1103515245u + 12345u;
+        const uint32_t rgb = round == 0 ? 0u : round == 1 ? 0xFFFFFFu : seed >> 8;
+        char svg[320];
+        snprintf(svg, sizeof(svg), "<svg viewBox='0 0 16 16'><defs><mask id='m'><rect width='16' height='16' fill='#%06x'/></mask></defs>"
+                 "<rect width='16' height='16' fill='#fff' mask='url(#m)'/></svg>", (unsigned)rgb);
+        svg_interpreter_ctx_t ic;
+        svg_interpreter_init(&ic, ir, sizeof(ir));
+        assert(svg_interpreter_compile_svg(&ic, svg, strlen(svg)));
+        svg_renderer_init(&g_rend, g_fb_128, 16, 16);
+        svg_renderer_set_antialias(&g_rend, true);
+        assert(svg_renderer_render_ir(&g_rend, ir, ic.out_len, 0u));
+        uint32_t r = (rgb >> 19) & 31u, g = (rgb >> 10) & 63u, b = (rgb >> 3) & 31u; /* マスクの絵は RGB565 */
+        r = (r << 3) | (r >> 2);
+        g = (g << 2) | (g >> 4);
+        b = (b << 3) | (b >> 2);
+        const uint16_t want = ref_blend_rgb565_native(0u, 255u, 255u, 255u, (uint8_t)((54u * r + 183u * g + 19u * b + 128u) >> 8));
+        for (int i = 0; i < 256; ++i) assert(g_fb_128[i] == want);
+    }
+    printf("[PASS] Mask brightness from tables matches the formula.\n");
+}
+
+/* 端も角も丸い線。距離の式から求めた濃さと比べ、帯に分けても同じ絵になることを確かめる */
+static double segment_distance(double px, double py, const float *a, const float *b) {
+    const double dx = (double)b[0] - a[0], dy = (double)b[1] - a[1], len = dx * dx + dy * dy;
+    double t = len > 0.0 ? ((px - a[0]) * dx + (py - a[1]) * dy) / len : 0.0;
+    t = t < 0.0 ? 0.0 : t > 1.0 ? 1.0 : t;
+    return hypot(px - a[0] - t * dx, py - a[1] - t * dy);
+}
+
+static void check_round_stroke(float pt[][2], int points, float width) {
+    enum { W = 160, H = 120 };
+    static uint16_t full[W * H], bands[W * H];
+    static char svg[64 * 1024];
+    static svg_interpreter_ctx_t ic;
+    size_t n = (size_t)snprintf(svg, sizeof(svg), "<svg viewBox='0 0 160 120'><path fill='none' stroke='#fff' stroke-linecap='round' stroke-linejoin='round' stroke-width='%g' d='", (double)width);
+    for (int i = 0; i < points; ++i) n += (size_t)snprintf(svg + n, sizeof(svg) - n, "%c%.3f %.3f", i ? 'L' : 'M', (double)pt[i][0], (double)pt[i][1]);
+    n += (size_t)snprintf(svg + n, sizeof(svg) - n, "'/></svg>");
+    assert(n < sizeof(svg));
+    svg_interpreter_init(&ic, g_ir_buf, sizeof(g_ir_buf));
+    assert(svg_interpreter_compile_svg(&ic, svg, n));
+    svg_renderer_init(&g_rend, full, W, H);
+    svg_renderer_set_antialias(&g_rend, true);
+    g_forbid_heap = true;
+    assert(svg_renderer_render_ir(&g_rend, g_ir_buf, ic.out_len, 0u));
+    for (uint16_t y = 0; y < H; y = (uint16_t)(y + 7u)) {
+        const uint16_t h = (uint16_t)(H - y < 7 ? H - y : 7);
+        assert(svg_renderer_render_ir_band(&g_rend, g_ir_buf, ic.out_len, bands + (size_t)y * W, y, h, W, 0u));
+    }
+    g_forbid_heap = false;
+    assert(memcmp(full, bands, sizeof(full)) == 0);
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            double d = 1e9;
+            for (int i = 1; i < points; ++i) {
+                const double v = segment_distance(x + 0.5, y + 0.5, pt[i - 1], pt[i]);
+                if (v < d) d = v;
+            }
+            double c = width * 0.5 + 0.5 - d;
+            c = c < 0.0 ? 0.0 : c > 1.0 ? 1.0 : c;
+            const int want = (int)(c * 255.0 + 0.5) >> 2, got = (full[y * W + x] >> 5) & 63;
+            if (abs(want - got) > 1) {
+                printf("[FAIL] round stroke, %d points, width %g: %d,%d is %d, not %d (of 63)\n", points, (double)width, x, y, got, want);
+                assert(false);
+            }
+        }
+    }
+}
+
+static void test_round_strokes(void) {
+    static float pt[1600][2];
+    uint32_t seed = 2026u;
+    for (int round = 0; round < 400; ++round) {
+        const int points = 2 + round % 5, kind = round % 8;
+        for (int i = 0; i < points; ++i) {
+            for (int k = 0; k < 2; ++k) {
+                seed = seed * 1103515245u + 12345u;
+                pt[i][k] = (float)(seed >> 16) / 65536.0f * (k ? 160.0f : 200.0f) - 20.0f;
+            }
+            if (i > 0 && kind == 0) pt[i][1] = pt[0][1];                       /* 水平 */
+            if (i > 0 && kind == 1) pt[i][0] = pt[0][0];                       /* 垂直 */
+            if (i > 0 && kind == 2) pt[i][1] = pt[0][1] + (float)i * 0.01f;    /* ほぼ水平 */
+            if (i > 0 && kind == 3) pt[i][0] = pt[0][0] + (float)i * 0.01f;    /* ほぼ垂直 */
+            if (i > 0 && kind == 4) {                                          /* 短い */
+                pt[i][0] = pt[0][0] + (float)(seed >> 20 & 7u) * 0.3f;
+                pt[i][1] = pt[0][1] + (float)(seed >> 24 & 7u) * 0.3f;
+            }
+            if (i > 0 && kind == 5) pt[i][0] *= 60.0f;                         /* 画面のずっと外まで */
+            for (int k = 0; k < 2; ++k) pt[i][k] = roundf(pt[i][k] * 1000.0f) / 1000.0f;
+        }
+        static const float WIDTH[6] = { 1.0f, 1.5f, 3.0f, 9.0f, 40.0f, 130.0f };
+        check_round_stroke(pt, points, WIDTH[round / 8 % 6]);
+    }
+    /* 控えに入りきらない数の線分 */
+    for (int i = 0; i < 1600; ++i) {
+        pt[i][0] = roundf((80.0f + 0.045f * (float)i * cosf((float)i * 0.05f)) * 1000.0f) / 1000.0f;
+        pt[i][1] = roundf((60.0f + 0.035f * (float)i * sinf((float)i * 0.05f)) * 1000.0f) / 1000.0f;
+    }
+    assert(1599u > SVG_RENDER_STROKE_PRE);
+    check_round_stroke(pt, 1600, 2.5f);
+    assert(sizeof(g_rend.scratch.stroke_pre) <= sizeof(g_rend.scratch.edges));
+    printf("[PASS] Round strokes match the distance to the line, whole and in bands, with more segments than are kept.\n");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== ESP32 Dual-Node SVG Renderer: Laboratory Harness v2 ===\n");
@@ -4175,6 +4317,9 @@ int main(void) {
     test_opacity_groups_and_filters();
     test_kept_shapes();
     test_link_nodes_and_pick();
+    test_blend_cover();
+    test_mask_brightness();
+    test_round_strokes();
     printf("=== ALL ORACLE CHECKS PASSED (Zero-Heap Verified!) ===\n");
     return 0;
 }
