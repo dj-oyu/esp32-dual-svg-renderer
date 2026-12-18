@@ -35,6 +35,9 @@ description: ゼロヒープ・省スタック(<1KB)制約下でバイナリIR�
 9. **ESP32-S3 PIE (128-bit SIMD) 合成カーネル (`renderer/renderer_pie.c`):**
    - `#if defined(__XTENSA__) && defined(CONFIG_IDF_TARGET_ESP32S3)` 下で、背景クリア/不透明スパン (`svg_pie_fill_u16`)、半透明定数スパン (`svg_pie_blend_const_rgb565`)、AA 行合成 (`svg_pie_blend_alpha_rgb565`) を 8 ピクセル/反復で実行する。
    - `SAR=11` 固定・`16847`/`8290` 展開・40-bit `QACC` 2 パス `EE.SRCMB.S16.QACC` により、全 6,291,456 通りでスカラー除算とビット単位完全一致。`EE.VLD.128.IP`/`EE.VST.128.IP` の 16B アラインおよび `EE.VLD.L.64.IP` の 8B アライン制約はヘッド/テールと 64B スタックステージングで安全に吸収する。
+10. **作業場所の使い回しと、整数への変換:**
+   - `edges` と `stroke_segs` は、フィルターとマスクの中身を描くときに上書きされる（`stroke_segs` には絵の行も置く）。中身を描く命令の前に、集めかけのパスを `pb_drop_pending()` で捨てる。正しい IR では挟まらないが、壊れた IR では挟まる。
+   - 座標を画素の番号にするときは `floor_i32()` / `ceil_i32()` を使う。整数に入らない値と NaN の変換は C では決まっておらず、チップごとに違う。個数や添字は、整数にする前に float のまま上限と比べる。
 
 ## 検証オラクル
 - `make test` が `-Wl,--wrap=malloc/calloc/realloc` 下でアボートせず、全5スイートおよび異常IR途中切断ファズテストを通過すること。

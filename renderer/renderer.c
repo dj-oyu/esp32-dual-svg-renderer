@@ -27,16 +27,20 @@ static uint16_t rgba8888_to_rgb565(uint32_t rgba) {
                       ((uint16_t)(b >> 3)));
 }
 
-/* (int32_t)floorf(v) と (int32_t)ceilf(v) と同じ値を、関数を呼ばずに求める (FPU のあるチップでも floorf は呼び出しになる)。
- * int32_t に入らない値と数でない値では、変換がそのチップで返す値のまま */
+/* 座標を画素の番号にする。(int32_t)floorf(v) と (int32_t)ceilf(v) と同じ値を、関数を呼ばずに求める。
+ * int32_t に入らない値の変換は、C では決まっておらず、チップごとに違う値になる。画面より十分に遠い所で止め、
+ * 結果に画面の大きさくらいを足しても引いてもあふれないようにする。数でない値は、右 (下) の端の外とみなす */
+#define PX_FAR 1000000000
 static inline int32_t floor_i32(float v) {
+    if (!(v > -(float)PX_FAR && v < (float)PX_FAR)) return (v < 0.0f) ? -PX_FAR : PX_FAR;
     const int32_t i = (int32_t)v;
-    return i - (int32_t)((float)i > v && i != INT32_MIN);
+    return i - (int32_t)((float)i > v);
 }
 
 static inline int32_t ceil_i32(float v) {
+    if (!(v > -(float)PX_FAR && v < (float)PX_FAR)) return (v < 0.0f) ? -PX_FAR : PX_FAR;
     const int32_t i = (int32_t)v;
-    return i + (int32_t)((float)i < v && i != INT32_MAX);
+    return i + (int32_t)((float)i < v);
 }
 
 static inline uint32_t div255_exact(uint32_t x) {
@@ -135,6 +139,12 @@ static inline float q32_to_float(int64_t v) {
     return (float)n * (1.0f / 65536.0f);
 }
 
+/* 壊れた IR の大きすぎる値でも、足し算があふれない */
+static inline q16_16_t q16_add(q16_16_t a, q16_16_t b) {
+    const int64_t v = (int64_t)a + b;
+    return (v > INT32_MAX) ? INT32_MAX : (v < INT32_MIN) ? INT32_MIN : (q16_16_t)v;
+}
+
 static void transform_to_screen(
     const ir_matrix2d_t *m,
     const viewport_xform_t *vp,
@@ -218,6 +228,12 @@ static void pb_reset(path_builder_t *pb, svg_render_scratch_t *ctx) {
     pb->subpath_seg = 0u;
     pb->stroke_pad = -1.0f; /* まだ決めていない */
     pb->dash.count = 0u;
+}
+
+/* フィルターとマスクの中身は、同じ作業場所 (辺と線分) を使って描く。まだ描いていないパスが集めてあれば、ここで捨てる。
+ * 正しい IR ではパスの途中に挟まらない。壊れた IR で残しておくと、上書きされた線分を座標として読んでしまう */
+static void pb_drop_pending(path_builder_t *pb) {
+    if (pb->edge_count > 0u || pb->seg_count > 0u) pb_reset(pb, pb->ctx);
 }
 
 static void pb_push_stroke_seg(path_builder_t *pb, float x0, float y0, float x1, float y1, bool subpath_start) {
@@ -492,8 +508,8 @@ static const uint8_t *ensure_clip_row(svg_render_scratch_t *ctx, int32_t y, cons
             winding += (int32_t)cr[i].dir;
             bool inside = (rule == IR_FILL_EVENODD) ? (((i + 1) & 1u) != 0u) : (winding != 0);
             if (!inside) continue;
-            int32_t s0 = (int32_t)ceilf(cr[i].x - 0.5f);
-            int32_t s1 = (int32_t)floorf(cr[i + 1].x - 0.5f) + 1;
+            int32_t s0 = ceil_i32(cr[i].x - 0.5f);
+            int32_t s1 = floor_i32(cr[i + 1].x - 0.5f) + 1;
             if (s0 < cx0) s0 = cx0;
             if (s1 > cx1) s1 = cx1;
             if (s0 >= s1) continue;
@@ -709,8 +725,8 @@ static void build_screen_grad(
         float scx, scy, sfx, sfy, spx, spy, sqx, sqy;
         transform_to_screen(m, vp, fg->x0, fg->y0, &scx, &scy);
         transform_to_screen(m, vp, fg->x1, fg->y1, &sfx, &sfy);
-        transform_to_screen(m, vp, fg->x0 + fg->ax, fg->y0 + fg->ay, &spx, &spy);
-        transform_to_screen(m, vp, fg->x0 + fg->bx, fg->y0 + fg->by, &sqx, &sqy);
+        transform_to_screen(m, vp, q16_add(fg->x0, fg->ax), q16_add(fg->y0, fg->ay), &spx, &spy);
+        transform_to_screen(m, vp, q16_add(fg->x0, fg->bx), q16_add(fg->y0, fg->by), &sqx, &sqy);
         float a00 = spx - scx, a10 = spy - scy;
         float a01 = sqx - scx, a11 = sqy - scy;
         float det = a00 * a11 - a01 * a10;
@@ -1523,8 +1539,8 @@ static void rasterize_fill(
     if (clip_x0 >= clip_x1) return;
     if (pb->max_x < (float)clip_x0 || pb->min_x > (float)clip_x1) return;
 
-    int32_t y_start = (int32_t)floorf(pb->min_y);
-    int32_t y_end   = (int32_t)ceilf(pb->max_y);
+    int32_t y_start = floor_i32(pb->min_y);
+    int32_t y_end   = ceil_i32(pb->max_y);
     if (y_start < (int32_t)rt->clip_y0) y_start = (int32_t)rt->clip_y0;
     if (y_end >= (int32_t)rt->clip_y1) y_end = (int32_t)rt->clip_y1 - 1;
     if (y_start > y_end) return;
@@ -1588,8 +1604,8 @@ static void rasterize_fill(
             bool inside = (fill_rule == IR_FILL_EVENODD) ? (((i + 1) & 1u) != 0u) : (winding != 0);
             if (!inside) continue;
 
-            int32_t x0 = (int32_t)ceilf(ctx->crossings[i].x - 0.5f);
-            int32_t x1 = (int32_t)floorf(ctx->crossings[i + 1].x - 0.5f);
+            int32_t x0 = ceil_i32(ctx->crossings[i].x - 0.5f);
+            int32_t x1 = floor_i32(ctx->crossings[i + 1].x - 0.5f);
             if (x0 < clip_x0) x0 = clip_x0;
             if (x1 >= clip_x1) x1 = clip_x1 - 1;
             if (x0 > x1) continue;
@@ -2036,8 +2052,9 @@ static void stroke_emit_round_fan(
     float ex, float ey,
     float da
 ) {
-    int steps = (int)(fabsf(da) * (1.0f / 0.35f)) + 1;
-    if (steps > 13) steps = 13;
+    /* 整数にする前に比べる。数でない値も 13 になり、px からはみ出さない */
+    const float parts = fabsf(da) * (1.0f / 0.35f);
+    const int steps = (parts < 12.0f) ? (int)parts + 1 : 13;
     const float a = da / (float)steps, a2 = a * a;
     const float sn = a * (1.0f - a2 * (1.0f / 6.0f) * (1.0f - a2 * (1.0f / 20.0f)));
     const float cs = 1.0f - a2 * 0.5f * (1.0f - a2 * (1.0f / 12.0f));
@@ -2261,10 +2278,10 @@ static void rasterize_stroke(
         float min_y_f = (s->y0 < s->y1 ? s->y0 : s->y1) - half_w;
         float max_y_f = (s->y0 > s->y1 ? s->y0 : s->y1) + half_w;
 
-        int32_t x0 = (int32_t)floorf(min_x_f);
-        int32_t x1 = (int32_t)ceilf(max_x_f);
-        int32_t y0 = (int32_t)floorf(min_y_f);
-        int32_t y1 = (int32_t)ceilf(max_y_f);
+        int32_t x0 = floor_i32(min_x_f);
+        int32_t x1 = ceil_i32(max_x_f);
+        int32_t y0 = floor_i32(min_y_f);
+        int32_t y1 = ceil_i32(max_y_f);
 
         if (x0 < (int32_t)rt->clip_x0) x0 = (int32_t)rt->clip_x0;
         if (y0 < (int32_t)rt->clip_y0) y0 = (int32_t)rt->clip_y0;
@@ -2286,8 +2303,8 @@ static void rasterize_stroke(
             int32_t rx1 = x1;
             if (use_diag_bounds) {
                 float x_mid = s->x0 + (py - s->y0) * slope_x;
-                int32_t cx0 = (int32_t)floorf(x_mid - hx);
-                int32_t cx1 = (int32_t)ceilf(x_mid + hx);
+                int32_t cx0 = floor_i32(x_mid - hx);
+                int32_t cx1 = ceil_i32(x_mid + hx);
                 if (cx0 > rx0) rx0 = cx0;
                 if (cx1 < rx1) rx1 = cx1;
                 if (rx0 > rx1) continue;
@@ -3370,7 +3387,7 @@ static bool fx_stretch(const svg_filter_image_t *im, const uint8_t *row, bool ti
     }
     if (t0 == w) return false;
     /* 絵の t0 - 1 から t1 + 1 までにあたる画素 */
-    int32_t x0 = (int32_t)ceilf(((float)(t0 - 1) - u0) / du), x1 = (int32_t)ceilf(((float)(t1 + 1) - u0) / du);
+    int32_t x0 = ceil_i32(((float)(t0 - 1) - u0) / du), x1 = ceil_i32(((float)(t1 + 1) - u0) / du);
     if (x0 < cx0) x0 = cx0;
     if (x1 > cx1) x1 = cx1;
     if (x0 >= x1) return false;
@@ -3526,8 +3543,8 @@ static void pb_add_warped_line(path_builder_t *pb, float x0, float y0, float x1,
     }
     if (w->own) svg_fx_noise_init(w->own, w->seed, (w->channels >> 1) & 3u, (w->channels >> 3) & 3u); /* 同じ表なら何もしない */
     const float dx = x1 - x0, dy = y1 - y0, len = sqrtf(dx * dx + dy * dy);
-    uint32_t n = (uint32_t)(len / w->step) + 1u;
-    if (n > 512u) n = 512u;
+    const float parts = len / w->step;
+    const uint32_t n = (parts < 511.0f) ? (uint32_t)parts + 1u : 512u; /* 整数にする前に比べる */
     float px = pb->warp_to[0], py = pb->warp_to[1];
     if (x0 != pb->warp_at[0] || y0 != pb->warp_at[1]) warp_point(w, x0, y0, &px, &py);
     const float inv = 1.0f / (float)n;
@@ -3734,7 +3751,7 @@ static inline int16_t clamp_i16(int32_t v) {
 
 /* 箱を広げる画素数。壊れた IR の大きすぎる値でも、足し算があふれない */
 static inline int32_t pad_px(float v) {
-    return (v > -20000.0f && v < 20000.0f) ? (int32_t)ceilf(v) : (v < 0.0f) ? -20000 : 20000;
+    return (v > -20000.0f && v < 20000.0f) ? ceil_i32(v) : (v < 0.0f) ? -20000 : 20000;
 }
 
 /* IR の一部だけを、外側の状態を引き継いで描く */
@@ -3780,8 +3797,8 @@ static SVG_FX_NOINLINE bool draw_filter(svg_render_scratch_t *ctx, const svg_ren
         const float ox = vp->off_x - ctx->filter_vp[1] / to_main, oy = vp->off_y - ctx->filter_vp[2] / to_main;
         const float r[4] = { (float)made->region.x0 / to_main + ox, (float)made->region.y0 / to_main + oy,
                              (float)made->region.x1 / to_main + ox, (float)made->region.y1 / to_main + oy };
-        const int32_t x0 = (int32_t)floorf(r[0] + 0.5f), y0 = (int32_t)floorf(r[1] + 0.5f);
-        const int32_t x1 = (int32_t)floorf(r[2] + 0.5f), y1 = (int32_t)floorf(r[3] + 0.5f);
+        const int32_t x0 = floor_i32(r[0] + 0.5f), y0 = floor_i32(r[1] + 0.5f);
+        const int32_t x1 = floor_i32(r[2] + 0.5f), y1 = floor_i32(r[3] + 0.5f);
         if (x0 > (int32_t)rt.clip_x0) rt.clip_x0 = (uint16_t)((x0 < (int32_t)rt.clip_x1) ? x0 : rt.clip_x1);
         if (y0 > (int32_t)rt.clip_y0) rt.clip_y0 = (uint16_t)((y0 < (int32_t)rt.clip_y1) ? y0 : rt.clip_y1);
         if (x1 < (int32_t)rt.clip_x1) rt.clip_x1 = (uint16_t)((x1 > (int32_t)rt.clip_x0) ? x1 : rt.clip_x0);
@@ -4130,6 +4147,7 @@ static bool render_part(
                 break;
             }
             case IR_OP_FILTER: {
+                pb_drop_pending(&pb);
                 if (!filter_at(ctx, nt, ir_buf, ir_len, &pos, op_off, &rt, &vp, sub, node_stack, nsp,
                                (box < box_end) ? box : NULL, pb.warp, each)) return false;
                 break;
@@ -4162,15 +4180,15 @@ static bool render_part(
                                        fabsf(ctx->edges[1].x0 - ctx->edges[1].x1) < 1e-4f &&
                                        fabsf(ctx->edges[0].y0 - ctx->edges[1].y0) < 1e-4f &&
                                        fabsf(ctx->edges[0].y1 - ctx->edges[1].y1) < 1e-4f);
-                    int32_t rx0 = (int32_t)ceilf(pb.min_x - 0.5f);
-                    int32_t rx1 = (int32_t)floorf(pb.max_x - 0.5f) + 1;
-                    int32_t ry0 = (int32_t)ceilf(pb.min_y - 0.5f);
-                    int32_t ry1 = (int32_t)floorf(pb.max_y - 0.5f) + 1;
+                    int32_t rx0 = ceil_i32(pb.min_x - 0.5f);
+                    int32_t rx1 = floor_i32(pb.max_x - 0.5f) + 1;
+                    int32_t ry0 = ceil_i32(pb.min_y - 0.5f);
+                    int32_t ry1 = floor_i32(pb.max_y - 0.5f) + 1;
                     if (!is_aa_rect) {
-                        rx0 = (int32_t)floorf(pb.min_x);
-                        rx1 = (int32_t)ceilf(pb.max_x);
-                        ry0 = (int32_t)floorf(pb.min_y);
-                        ry1 = (int32_t)ceilf(pb.max_y);
+                        rx0 = floor_i32(pb.min_x);
+                        rx1 = ceil_i32(pb.max_x);
+                        ry0 = floor_i32(pb.min_y);
+                        ry1 = ceil_i32(pb.max_y);
                     }
                     if (rx0 < (int32_t)rt.clip_x0) rx0 = (int32_t)rt.clip_x0;
                     if (rx1 > (int32_t)rt.clip_x1) rx1 = (int32_t)rt.clip_x1;
@@ -4231,6 +4249,7 @@ static bool render_part(
                 pos += 2u;
                 const size_t mask_end = pos + (size_t)mask_len;
                 if (mask_end > ir_len || mask_n >= SVG_RENDER_MAX_MASK_DEPTH) return false;
+                pb_drop_pending(&pb);
                 /* 描く範囲の幅だけを使う。8 画素ずつの命令が使えるように、左端は画面の 8 の倍数に合わせる */
                 const uint32_t left = rt.clip_x0 & ~7u, stride = ((uint32_t)rt.clip_x1 - left + 15u) & ~15u;
                 masks[mask_n].outer = rt.mask_buf;
@@ -5726,10 +5745,10 @@ static bool compute_node_bboxes(
                     if (has_fill || has_stroke) {
                         float m_mul = (stroke_join == IR_LINEJOIN_MITER) ? stroke_miter_limit : 1.5f;
                         float pad = has_stroke ? (eff_sw * matrix_avg_scale(active_xform) * vp.scale * 0.5f * m_mul + 2.0f) : 2.0f;
-                        int32_t bx0 = (int32_t)floorf(bs.pmin_x - pad);
-                        int32_t by0 = (int32_t)floorf(bs.pmin_y - pad);
-                        int32_t bx1 = (int32_t)ceilf(bs.pmax_x + pad) + 1;
-                        int32_t by1 = (int32_t)ceilf(bs.pmax_y + pad) + 1;
+                        int32_t bx0 = floor_i32(bs.pmin_x - pad);
+                        int32_t by0 = floor_i32(bs.pmin_y - pad);
+                        int32_t bx1 = ceil_i32(bs.pmax_x + pad) + 1;
+                        int32_t by1 = ceil_i32(bs.pmax_y + pad) + 1;
                         bbox_expand(&path_box, bx0, by0, bx1, by1);
                         /* 祖先 (親グループの移動)、クリップ、マスクのどれが変わっても、ここを描き直す */
                         uint16_t touch[IR_MAX_PATH_DEPTH + 8u * (SVG_RENDER_MAX_CLIP_DEPTH + SVG_RENDER_MAX_MASK_DEPTH)];
@@ -5811,8 +5830,8 @@ static bool image_place(const svg_renderer_ctx_t *ctx, const svg_filter_t *o, co
     if (x0 >= x1 || y0 >= y1) return false;
     const float s = (float)(1u << p->shift);
     /* 升目は画面に固定し、左上はディザの模様 (8 × 8) の境目に置く。中身が動いても、動かない部分の絵は変わらない */
-    const int32_t ix0 = (int32_t)floorf(x0 / s) & ~7, iy0 = (int32_t)floorf(y0 / s) & ~7;
-    const int32_t w = (int32_t)ceilf(x1 / s) - ix0, h = (int32_t)ceilf(y1 / s) - iy0;
+    const int32_t ix0 = floor_i32(x0 / s) & ~7, iy0 = floor_i32(y0 / s) & ~7;
+    const int32_t w = ceil_i32(x1 / s) - ix0, h = ceil_i32(y1 / s) - iy0;
     if (w <= 0 || h <= 0) return false;
     im->x0 = ix0 * (int32_t)(1u << p->shift);
     im->y0 = iy0 * (int32_t)(1u << p->shift);
