@@ -1254,6 +1254,17 @@ static void fill_aa_run(
         fill_grad_span(row, x0, x1 - 1, y, (uint8_t)eff_a, sg, swap, cm, mm);
         return;
     }
+    if (mm && !cm) {
+        /* 濃さの列を先に作って、まとめて混ぜる */
+        const uint8_t *a = mm;
+        if (eff_a != 255u) {
+            uint8_t *scaled = ctx->aa_alpha;
+            for (int32_t x = x0; x < x1; ++x) scaled[x] = (uint8_t)div255_exact(eff_a * (uint32_t)mm[x] + 127u);
+            a = scaled;
+        }
+        svg_pie_blend_alpha_rgb565(row + x0, a + x0, (size_t)(x1 - x0), rgb_only, swap);
+        return;
+    }
     if (mm) {
         for (int32_t x = x0; x < x1; ++x) {
             if (cm && !cm[x]) continue;

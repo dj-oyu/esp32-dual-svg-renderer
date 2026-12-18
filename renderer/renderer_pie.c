@@ -794,13 +794,99 @@ __asm__(
     "    nop\n"
     "1:  esp.vst.128.ip q0, a0, 16\n"
     "    ret\n"
+    ".align 4\n"
+    /* a0 dst, a1 blocks, a2 濃さ (8 バイト境界), a3 k_cover_consts, a4 色 3 つ (それぞれ << 8)。
+     * SAR は 8。積 >> 8 はどれも 16 bit に収まり、C の式と同じ値になる (PC ですべての入力を比べてある) */
+    "svg_p4_blend_cover:\n"
+    "    li a5, 8\n"
+    "    esp.movx.w.sar a5\n"
+    "    esp.vldbc.16.ip q7, a3, 2\n"            /* q7 = 1 */
+    "    esp.lp.setup 0, a1, 1f\n"
+    "    esp.zero.q q4\n"
+    "    esp.vld.l.64.ip q1, a2, 8\n"
+    "    esp.vld.128.ip q0, a0, 0\n"
+    "    esp.vzip.8 q1, q4\n"                    /* q1 = 濃さ */
+    "    esp.vldbc.16.ip q5, a3, 2\n"            /* 255 */
+    "    esp.xorq q2, q1, q5\n"                  /* q2 = 255 - 濃さ */
+    "    esp.vldbc.16.ip q5, a3, 2\n"            /* 4096 */
+    "    esp.vmul.u16 q3, q2, q5\n"              /* q3 = q2 * 16 */
+    "    esp.vmul.u16 q4, q0, q7\n"              /* 赤 */
+    "    esp.vldbc.16.ip q5, a3, 2\n"            /* 00F8 */
+    "    esp.andq q4, q4, q5\n"
+    "    esp.vldbc.16.ip q5, a3, 2\n"            /* 4212 */
+    "    esp.vmul.u16 q4, q4, q5\n"
+    "    esp.vldbc.16.ip q5, a3, 2\n"            /* FFF0 */
+    "    esp.andq q4, q4, q5\n"                  /* 8 bit の赤 * 16 */
+    "    esp.vldbc.16.ip q5, a4, 2\n"            /* 色の赤 << 8 */
+    "    esp.vmul.u16 q4, q4, q3\n"
+    "    esp.vmul.u16 q5, q1, q5\n"
+    "    esp.vldbc.16.ip q6, a3, 2\n"            /* 127 */
+    "    esp.vadd.u16 q4, q4, q6\n"
+    "    esp.vadd.u16 q4, q4, q5\n"
+    "    esp.vmul.u16 q5, q4, q7\n"              /* 255 で割る: (x + (x >> 8) + 1) >> 8 */
+    "    esp.vadd.u16 q4, q4, q7\n"
+    "    esp.vadd.u16 q4, q4, q5\n"
+    "    esp.vldbc.16.ip q5, a3, 2\n"            /* F800 */
+    "    esp.andq q6, q4, q5\n"                  /* q6 = 赤 */
+    "    esp.vldbc.16.ip q5, a3, 2\n"            /* 07E0。緑 */
+    "    esp.andq q4, q0, q5\n"
+    "    esp.vldbc.16.ip q5, a3, 2\n"            /* 8290 */
+    "    esp.vmul.u16 q4, q4, q5\n"
+    "    esp.vldbc.16.ip q5, a3, 2\n"            /* FF00 */
+    "    esp.andq q4, q4, q5\n"                  /* 8 bit の緑 * 256 */
+    "    esp.vldbc.16.ip q5, a4, 2\n"            /* 色の緑 << 8 */
+    "    esp.vmul.u16 q4, q4, q2\n"
+    "    esp.vmul.u16 q5, q1, q5\n"
+    "    esp.vldbc.16.ip q0, a3, 2\n"            /* 127 */
+    "    esp.vadd.u16 q4, q4, q0\n"
+    "    esp.vadd.u16 q4, q4, q5\n"
+    "    esp.vmul.u16 q5, q4, q7\n"
+    "    esp.vadd.u16 q4, q4, q7\n"
+    "    esp.vadd.u16 q4, q4, q5\n"
+    "    esp.vldbc.16.ip q5, a3, 2\n"            /* FC00 */
+    "    esp.andq q4, q4, q5\n"
+    "    esp.vldbc.16.ip q5, a3, 2\n"            /* 8 */
+    "    esp.vmul.u16 q4, q4, q5\n"
+    "    esp.vld.128.ip q0, a0, 0\n"             /* 青。下地をもう一度読む */
+    "    esp.vldbc.16.ip q5, a3, 2\n"            /* 001F */
+    "    esp.andq q0, q0, q5\n"
+    "    esp.orq q6, q6, q4\n"                   /* q6 |= 緑 */
+    "    esp.vldbc.16.ip q5, a3, 2\n"            /* 33694 */
+    "    esp.vmul.u16 q0, q0, q5\n"
+    "    esp.vldbc.16.ip q5, a3, 2\n"            /* FFF0 */
+    "    esp.andq q0, q0, q5\n"                  /* 8 bit の青 * 16 */
+    "    esp.vldbc.16.ip q5, a4, -4\n"           /* 色の青 << 8 */
+    "    esp.vmul.u16 q0, q0, q3\n"
+    "    esp.vmul.u16 q5, q1, q5\n"
+    "    esp.vldbc.16.ip q4, a3, 2\n"            /* 127 */
+    "    esp.vadd.u16 q0, q0, q4\n"
+    "    esp.vadd.u16 q0, q0, q5\n"
+    "    esp.vmul.u16 q5, q0, q7\n"
+    "    esp.vadd.u16 q0, q0, q7\n"
+    "    esp.vadd.u16 q0, q0, q5\n"
+    "    esp.vldbc.16.ip q5, a3, -34\n"          /* 32 */
+    "    esp.vmul.u16 q0, q0, q7\n"
+    "    nop\n"
+    "    esp.vmul.u16 q0, q0, q5\n"
+    "    nop\n"
+    "    esp.orq q6, q6, q0\n"
+    "1:  esp.vst.128.ip q6, a0, 16\n"
+    "    ret\n"
     ".previous\n"
 );
+
+/* svg_p4_blend_cover が読む順。最初の 1 は 1 回だけ */
+static const uint16_t k_cover_consts[19] = {
+    1u, 255u, 4096u, 0x00F8u, 4212u, 0xFFF0u, 127u, 0xF800u,
+    0x07E0u, 8290u, 0xFF00u, 127u, 0xFC00u, 8u,
+    0x001Fu, 33694u, 0xFFF0u, 127u, 32u,
+};
 
 extern void svg_p4_mix_line(uint16_t *dst, size_t blocks, const uint16_t *const *ends, const void *row);
 extern void svg_p4_mix_line_opaque(uint16_t *dst, size_t blocks, const uint16_t *const *ends, const void *row);
 extern void svg_p4_mix_flat(uint16_t *dst, size_t blocks, const void *f);
 extern void svg_p4_fill(uint16_t *dst, size_t blocks, const uint16_t *color);
+extern void svg_p4_blend_cover(uint16_t *dst, size_t blocks, const uint8_t *alpha, const uint16_t *consts, const uint16_t *color);
 #endif
 
 void svg_pie_mix_line(uint16_t *dst, size_t blocks, const uint16_t *const *ends, uint32_t y, bool opaque) {
@@ -943,6 +1029,22 @@ void svg_pie_blend_alpha_rgb565(
     uint32_t sg = (src_rgb >> 16) & 0xFFu;
     uint32_t sb = (src_rgb >> 8)  & 0xFFu;
 
+#if defined(SVG_PIE_P4)
+    /* 8 画素ずつ。dst が 16 バイト境界に来たところで、濃さも 8 バイト境界にあるときだけ */
+    if (!swap && count >= 16u && ((uintptr_t)dst & 1u) == 0u) {
+        const size_t head = ((0u - (uintptr_t)dst) & 15u) >> 1;
+        if (((uintptr_t)(alpha + head) & 7u) == 0u) {
+            const size_t blocks = (count - head) >> 3;
+            const uint16_t color[3] = { (uint16_t)(sr << 8), (uint16_t)(sg << 8), (uint16_t)(sb << 8) };
+            svg_p4_blend_cover(dst + head, blocks, alpha + head, k_cover_consts, color);
+            /* 残りは、前の head 画素と後ろの 7 画素まで */
+            if (head > 0u) svg_pie_blend_alpha_rgb565(dst, alpha, head, src_rgb, false);
+            dst += head + (blocks << 3);
+            alpha += head + (blocks << 3);
+            count -= head + (blocks << 3);
+        }
+    }
+#endif
 #if defined(__XTENSA__) && defined(CONFIG_IDF_TARGET_ESP32S3)
     while (count > 0u && (((uintptr_t)dst) & 15u) != 0u) {
         uint32_t sa = *alpha++;
