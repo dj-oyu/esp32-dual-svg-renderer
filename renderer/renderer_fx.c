@@ -482,15 +482,22 @@ void svg_fx_noise_init(svg_fx_noise_t *n, float seed, uint8_t channel_x, uint8_t
     }
 }
 
-/* floorf は関数の呼び出しになる */
+/* floorf は関数の呼び出しになる。v は int32_t に入る値 */
 static inline int32_t floor_i32(float v) {
     const int32_t i = (int32_t)v;
     return i - ((float)i > v);
 }
 
+/* 整数に入らないほど遠い所では、目盛り 1 つも float で表せず、模様に意味がない。0 にしておく。数でない値も 0 になる */
+static inline float noise_coord(float v) {
+    return (v > -2147483648.0f && v < 2147483648.0f) ? v : 0.0f;
+}
+
 void svg_fx_noise(const svg_fx_noise_t *n, float x, float y, uint32_t octaves, bool turbulence, float out[2]) {
     float sum[2] = { 0.0f, 0.0f }, amp = 1.0f;
     for (uint32_t o = 0u; o < octaves; ++o, amp *= 0.5f, x *= 2.0f, y *= 2.0f) {
+        x = noise_coord(x);
+        y = noise_coord(y);
         const int32_t ix = floor_i32(x), iy = floor_i32(y);
         const float rx0 = x - (float)ix, ry0 = y - (float)iy, rx1 = rx0 - 1.0f, ry1 = ry0 - 1.0f;
         const uint32_t bx = (uint32_t)ix, by = (uint32_t)iy; /* 仕様の +4096 は、256 で割った余りには効かない */
