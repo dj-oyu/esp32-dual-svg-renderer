@@ -247,7 +247,6 @@ typedef struct {
         uint8_t cov[SVG_RENDER_MAX_WIDTH];
     } SVG_PIE_ALIGN16 aa_row;
     uint32_t aa_touched[(SVG_RENDER_MAX_WIDTH + 2u + 31u) / 32u]; /* area の 0 でないかもしれない列 */
-    uint8_t SVG_PIE_ALIGN16 aa_alpha[SVG_RENDER_MAX_WIDTH];
 
     /* Issue #19: clip-path 用のゼロヒープ・クリップスタック (未使用時 0 オーバーヘッド) */
     svg_render_edge_t clip_edges[SVG_RENDER_MAX_CLIP_EDGES];

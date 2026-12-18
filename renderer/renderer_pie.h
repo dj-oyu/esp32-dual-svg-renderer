@@ -39,6 +39,12 @@ void svg_pie_fill_u16(uint16_t *dst, size_t count, uint16_t val);
 void svg_pie_blend_const_rgb565(uint16_t *dst, size_t count, uint32_t src_rgba, bool swap);
 
 /**
+ * The same as svg_pie_blend_alpha_rgb565 with each alpha[i] first scaled: (alpha[i] * scale + 127) / 255.
+ * scale in [0..255]; 255 leaves alpha as it is.
+ */
+void svg_pie_blend_cover_rgb565(uint16_t *dst, const uint8_t *alpha, size_t count, uint32_t src_rgb, uint32_t scale, bool swap);
+
+/**
  * Per-pixel alpha RGB565 blend over a contiguous span (bit-exact with scalar).
  * alpha[i] in [0..255], src_rgb: 0xRRGGBB00 (low 8 bits ignored).
  * swap: true for Big-Endian (byte-swapped) RGB565 framebuffers (SPI LCD).

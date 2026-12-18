@@ -1255,14 +1255,7 @@ static void fill_aa_run(
         return;
     }
     if (mm && !cm) {
-        /* 濃さの列を先に作って、まとめて混ぜる */
-        const uint8_t *a = mm;
-        if (eff_a != 255u) {
-            uint8_t *scaled = ctx->aa_alpha;
-            for (int32_t x = x0; x < x1; ++x) scaled[x] = (uint8_t)div255_exact(eff_a * (uint32_t)mm[x] + 127u);
-            a = scaled;
-        }
-        svg_pie_blend_alpha_rgb565(row + x0, a + x0, (size_t)(x1 - x0), rgb_only, swap);
+        svg_pie_blend_cover_rgb565(row + x0, mm + x0, (size_t)(x1 - x0), rgb_only, eff_a, swap);
         return;
     }
     if (mm) {
@@ -1666,18 +1659,8 @@ static int32_t stroke_last_row(float hi, int32_t y_start, int32_t y_end) {
 }
 
 /* 列 [a, b) を、濃さ cov で塗る。cov は 0 に戻す */
-static void stroke_blend_run(svg_render_scratch_t *ctx, uint16_t *row, uint8_t *cov, int32_t a, int32_t b,
-                             uint32_t base_a, uint32_t rgb_only, bool swap) {
-    if (base_a == 255u) {
-        svg_pie_blend_alpha_rgb565(row + a, cov + a, (size_t)(b - a), rgb_only, swap);
-    } else {
-        uint8_t *alpha_row = ctx->aa_alpha;
-        for (int32_t x = a; x < b; ++x) {
-            uint32_t c = cov[x];
-            alpha_row[x] = (c == 0u) ? 0u : (uint8_t)div255_exact(base_a * c + 127u);
-        }
-        svg_pie_blend_alpha_rgb565(row + a, alpha_row + a, (size_t)(b - a), rgb_only, swap);
-    }
+static void stroke_blend_run(uint16_t *row, uint8_t *cov, int32_t a, int32_t b, uint32_t base_a, uint32_t rgb_only, bool swap) {
+    svg_pie_blend_cover_rgb565(row + a, cov + a, (size_t)(b - a), rgb_only, base_a, swap);
     memset(cov + a, 0, (size_t)(b - a));
 }
 
@@ -1975,7 +1958,7 @@ static void rasterize_stroke_aa(
                 b = base + low_bit(~bits);
                 bits &= bits + 1u; /* 終わりより下を 0 にする */
                 run = -1;
-                stroke_blend_run(ctx, row, cov_row, a, b, base_a, rgb_only, rt->swap);
+                stroke_blend_run(row, cov_row, a, b, base_a, rgb_only, rt->swap);
             }
         }
     }
