@@ -1751,7 +1751,74 @@ static inline void stroke_seg_row(uint8_t *cov_row, const svg_render_seg_t *s, c
     }
 }
 
-static void rasterize_stroke_aa(
+typedef struct {
+    int32_t x0, x1, y0, y1; /* 描く列と行。どちらも端を含む */
+    bool by_parts;
+} stroke_area_t;
+
+/* 線分 segs[i] (全部で count 本) について、行ごとに変わらない値を求める */
+static void stroke_prepare(const svg_render_seg_t *segs, size_t i, size_t count, const stroke_radius_t *r, const stroke_area_t *area, svg_render_stroke_pre_t *p) {
+    const svg_render_seg_t *s = &segs[i];
+    p->no_end_cap = i + 1u < count && s[1].x0 == s->x1 && s[1].y0 == s->y1;
+    const float sy0 = (s->y0 < s->y1) ? s->y0 : s->y1;
+    const float sy1 = (s->y0 > s->y1) ? s->y0 : s->y1;
+    const float sx0 = (s->x0 < s->x1) ? s->x0 : s->x1;
+    const float sx1 = (s->x0 > s->x1) ? s->x0 : s->x1;
+    int32_t x0 = floor_i32(sx0 - r->outer);
+    int32_t x1 = ceil_i32(sx1 + r->outer);
+    if (x0 < area->x0) x0 = area->x0;
+    if (x1 > area->x1) x1 = area->x1;
+    p->y0 = (int16_t)stroke_first_row(sy0 - r->outer, area->y0, area->y1);
+    p->y1 = (int16_t)stroke_last_row(sy1 + r->outer, area->y0, area->y1);
+    if (x0 > x1) { /* どの行でも塗る列がない */
+        p->y0 = 1;
+        p->y1 = 0;
+        return;
+    }
+    p->x0 = (int16_t)x0;
+    p->x1 = (int16_t)x1;
+    if (p->y0 > p->y1) return; /* 掛かる行がない */
+    const float dx = s->x1 - s->x0;
+    const float dy = s->y1 - s->y0;
+    const float len_sq = dx * dx + dy * dy;
+    if (!area->by_parts) {
+        p->inv_len_sq = (len_sq > 1e-6f) ? (1.0f / len_sq) : 0.0f;
+        p->diag = fabsf(dy) > 1e-5f;
+        if (p->diag) {
+            p->slope = dx / dy;
+            p->hx = r->outer * sqrtf(len_sq) / fabsf(dy);
+        }
+        return;
+    }
+    /* 割り算は 3 回まで: 長さ、dy、dx の逆数 */
+    p->kind = STROKE_POINT;
+    p->diag = 0u; /* 点は、囲む列をそのまま使う */
+    if (len_sq > 1e-6f) {
+        const float len = sqrtf(len_sq), inv_len = 1.0f / len;
+        p->ny = dx * inv_len;
+        p->nx = 0.0f;
+        p->nx_fx = 0;
+        p->diag = fabsf(dy) > 1e-5f;
+        if (p->diag) { /* ほぼ水平な線分は、横にいるあいだ距離が変わらないとみなす (差は 1e-5 画素より小さい) */
+            const float inv_dy = 1.0f / dy;
+            p->slope = dx * inv_dy;
+            p->hx = r->outer * len * fabsf(inv_dy);
+            p->nx = -dy * inv_len;
+            p->nx_fx = (int32_t)(p->nx * r->one);
+        }
+        if (fabsf(dx) > 1e-9f) {
+            const float inv_dx = 1.0f / dx;
+            p->kind = STROKE_SLANT;
+            p->t_slope = dy * inv_dx;
+            p->t_span = len_sq * inv_dx;
+        } else {
+            p->kind = STROKE_UPRIGHT;
+            p->inv_len_sq = inv_len * inv_len;
+        }
+    }
+}
+
+static SVG_FX_NOINLINE void rasterize_stroke_aa(
     path_builder_t *pb,
     const render_target_t *rt,
     uint32_t stroke_rgba,
@@ -1796,69 +1863,11 @@ static void rasterize_stroke_aa(
     radius.one = (float)radius.one_fx;
     radius.outer_fx = by_parts ? (uint32_t)(r_outer * radius.one) : 0u;
 
-    /* 行ごとに変わらない値は、線分ごとに 1 度だけ求める */
+    /* 行ごとに変わらない値は、線分ごとに 1 度だけ求める。控えに入りきらない線分は、下で行ごとに求める */
+    const stroke_area_t area = { clip_x0, clip_x1 - 1, y_start, y_end, by_parts };
     svg_render_stroke_pre_t *const pre = ctx->stroke_pre;
-    for (size_t i = 0; i < pb->seg_count; ++i) {
-        const svg_render_seg_t *s = &ctx->stroke_segs[i];
-        svg_render_stroke_pre_t *p = &pre[i];
-        p->no_end_cap = i + 1 < pb->seg_count && s[1].x0 == s->x1 && s[1].y0 == s->y1;
-        const float sy0 = (s->y0 < s->y1) ? s->y0 : s->y1;
-        const float sy1 = (s->y0 > s->y1) ? s->y0 : s->y1;
-        const float sx0 = (s->x0 < s->x1) ? s->x0 : s->x1;
-        const float sx1 = (s->x0 > s->x1) ? s->x0 : s->x1;
-        int32_t x0 = floor_i32(sx0 - r_outer);
-        int32_t x1 = ceil_i32(sx1 + r_outer);
-        if (x0 < clip_x0) x0 = clip_x0;
-        if (x1 >= clip_x1) x1 = clip_x1 - 1;
-        p->y0 = (int16_t)stroke_first_row(sy0 - r_outer, y_start, y_end);
-        p->y1 = (int16_t)stroke_last_row(sy1 + r_outer, y_start, y_end);
-        if (x0 > x1) { /* どの行でも塗る列がない */
-            p->y0 = 1;
-            p->y1 = 0;
-            continue;
-        }
-        p->x0 = (int16_t)x0;
-        p->x1 = (int16_t)x1;
-        if (p->y0 > p->y1) continue; /* 掛かる行がない */
-        const float dx = s->x1 - s->x0;
-        const float dy = s->y1 - s->y0;
-        const float len_sq = dx * dx + dy * dy;
-        if (!by_parts) {
-            p->inv_len_sq = (len_sq > 1e-6f) ? (1.0f / len_sq) : 0.0f;
-            p->diag = fabsf(dy) > 1e-5f;
-            if (p->diag) {
-                p->slope = dx / dy;
-                p->hx = r_outer * sqrtf(len_sq) / fabsf(dy);
-            }
-            continue;
-        }
-        /* 割り算は 3 回まで: 長さ、dy、dx の逆数 */
-        p->kind = STROKE_POINT;
-        p->diag = 0u; /* 点は、囲む列をそのまま使う */
-        if (len_sq > 1e-6f) {
-            const float len = sqrtf(len_sq), inv_len = 1.0f / len;
-            p->ny = dx * inv_len;
-            p->nx = 0.0f;
-            p->nx_fx = 0;
-            p->diag = fabsf(dy) > 1e-5f;
-            if (p->diag) { /* ほぼ水平な線分は、横にいるあいだ距離が変わらないとみなす (差は 1e-5 画素より小さい) */
-                const float inv_dy = 1.0f / dy;
-                p->slope = dx * inv_dy;
-                p->hx = r_outer * len * fabsf(inv_dy);
-                p->nx = -dy * inv_len;
-                p->nx_fx = (int32_t)(p->nx * radius.one);
-            }
-            if (fabsf(dx) > 1e-9f) {
-                const float inv_dx = 1.0f / dx;
-                p->kind = STROKE_SLANT;
-                p->t_slope = dy * inv_dx;
-                p->t_span = len_sq * inv_dx;
-            } else {
-                p->kind = STROKE_UPRIGHT;
-                p->inv_len_sq = inv_len * inv_len;
-            }
-        }
-    }
+    const size_t kept = (pb->seg_count < SVG_RENDER_STROKE_PRE) ? pb->seg_count : SVG_RENDER_STROKE_PRE;
+    for (size_t i = 0; i < kept; ++i) stroke_prepare(ctx->stroke_segs, i, pb->seg_count, &radius, &area, &pre[i]);
 
     uint32_t rgb_only = stroke_rgba & 0xFFFFFF00u;
     uint8_t *cov_row = ctx->aa_row.cov;
@@ -1874,9 +1883,16 @@ static void rasterize_stroke_aa(
         bool any = false;
 
         for (size_t i = 0; i < pb->seg_count; ++i) {
-            const svg_render_stroke_pre_t *p = &pre[i];
-            if (y < p->y0 || y > p->y1) continue;
             const svg_render_seg_t *s = &ctx->stroke_segs[i];
+            const svg_render_stroke_pre_t *p;
+            svg_render_stroke_pre_t late;
+            if (i < kept) {
+                p = &pre[i];
+            } else {
+                stroke_prepare(ctx->stroke_segs, i, pb->seg_count, &radius, &area, &late);
+                p = &late;
+            }
+            if (y < p->y0 || y > p->y1) continue;
 
             float dx = s->x1 - s->x0;
             float dy = s->y1 - s->y0;

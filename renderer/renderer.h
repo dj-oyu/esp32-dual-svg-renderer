@@ -66,6 +66,11 @@ typedef struct {
     int32_t nx_fx;       /* nx の固定小数点 */
 } svg_render_stroke_pre_t;
 
+/* 控えておく線分の数。edges の場所に収まるだけにして、作業場所を増やさない。これを超えた線分は、行ごとに求め直す */
+#ifndef SVG_RENDER_STROKE_PRE
+#define SVG_RENDER_STROKE_PRE (SVG_RENDER_MAX_EDGES * sizeof(svg_render_edge_t) / sizeof(svg_render_stroke_pre_t))
+#endif
+
 #define SVG_SEG_FLAG_SUBPATH_START (1u << 0)
 #define SVG_SEG_FLAG_SUBPATH_CLOSE (1u << 1)
 
@@ -235,7 +240,7 @@ typedef struct {
     union {
         svg_render_edge_t       edges[SVG_RENDER_MAX_EDGES];
         /* 線を距離で塗るあいだだけ使う。そのときには、辺は使い終わっている */
-        svg_render_stroke_pre_t stroke_pre[SVG_RENDER_MAX_SEGMENTS];
+        svg_render_stroke_pre_t stroke_pre[SVG_RENDER_STROKE_PRE];
     };
     uint16_t              active_edges[SVG_RENDER_MAX_EDGES];
     uint16_t              edge_next[SVG_RENDER_MAX_EDGES];      /* 同じ行から始まる辺のつながり */
